@@ -144,6 +144,7 @@ class GridDetector:
 
         # 3.5. 顶层容器弹窗 Z-Order 分层检测（如 钥匙收纳/物品箱 叠在背包或仓库上方时先抠出顶层弹窗防跨层粘连）
         popup_regions: list[DetectedGridRegion] = []
+        active_popup_rects: list[tuple[int, int, int, int]] = []
         bg_h_mask = h_mask
         bg_v_mask = v_mask
         popups = self._detect_popup_windows(bgr_frame, gray, rv_h, rv_v, cell_px, w, h)
@@ -163,6 +164,7 @@ class GridDetector:
                     )
                     if sub_regs:
                         popup_regions.extend(sub_regs)
+                        active_popup_rects.append((px, py, pw, ph))
                         # 从背景层挖空弹窗覆盖区，彻底杜绝底层背包/仓库格线穿透弹窗！
                         bg_h_mask[py : py + ph, px : px + pw] = 0
                         bg_v_mask[py : py + ph, px : px + pw] = 0
@@ -173,8 +175,7 @@ class GridDetector:
         )
         regions = popup_regions + bg_regions
 
-        # 5. 在每个容器网格内使用区域自适应边线 + 矩形闭包合并多格物品，并过滤空格网格纹理
-        items: list[GridCellBox] = []
+        # 5. 按 Z-Order 分层提取物品：先保留顶层弹窗全部物品，再剔除被弹窗遮挡的底层伪大框，防止底层吞并顶层！
         quickbar_y = int(round(h * 0.885)) if h >= 700 else h
         top_quickbar_y = int(round(h * 0.045)) if h >= 700 else 0
         # 4:3 屏快捷栏横向覆盖更宽，宽屏限定居中以免截断右侧仓库底行
@@ -183,21 +184,45 @@ class GridDetector:
         # 左侧左下角角色负重/血量/水分/能量 HUD 状态条区域（如 43.1/86 kg  440/440），绝非物品格
         status_hud_y = int(round(h * 0.815)) if h >= 700 else h
         status_hud_x = int(round(w * 0.34)) if w >= 1000 else 0
-        for reg in regions:
-            for box in self._extract_items_in_region(
-                bgr_frame, gray, gray_f, rv_h, rv_v, reg, cell_px
-            ):
-                cy = box.y + box.h * 0.5
-                cx = box.x + box.w * 0.5
-                if box.y < top_quickbar_y:
-                    continue
-                if cy >= quickbar_y and (qb_x_min <= cx <= qb_x_max):
-                    continue
-                if reg.rows <= 2 and cy >= status_hud_y and cx <= status_hud_x:
-                    continue
-                items.append(box)
 
-        items = self._deduplicate_boxes(items)
+        def _extract_layer(layer_regs: list[DetectedGridRegion]) -> list[GridCellBox]:
+            layer_items: list[GridCellBox] = []
+            for reg in layer_regs:
+                for box in self._extract_items_in_region(
+                    bgr_frame, gray, gray_f, rv_h, rv_v, reg, cell_px
+                ):
+                    cy = box.y + box.h * 0.5
+                    cx = box.x + box.w * 0.5
+                    if box.y < top_quickbar_y:
+                        continue
+                    if cy >= quickbar_y and (qb_x_min <= cx <= qb_x_max):
+                        continue
+                    if reg.rows <= 2 and cy >= status_hud_y and cx <= status_hud_x:
+                        continue
+                    layer_items.append(box)
+            return self._deduplicate_boxes(layer_items)
+
+        popup_items = _extract_layer(popup_regions)
+        bg_items_raw = _extract_layer(bg_regions)
+        if active_popup_rects:
+            bg_items: list[GridCellBox] = []
+            for box in bg_items_raw:
+                bx0, by0, bx1, by1 = box.x, box.y, box.x + box.w, box.y + box.h
+                b_area = max(1, box.w * box.h)
+                occluded = False
+                for px, py, pw, ph in active_popup_rects:
+                    inter = max(0, min(bx1, px + pw) - max(bx0, px)) * max(
+                        0, min(by1, py + ph) - max(by0, py)
+                    )
+                    if inter > 0 and inter / min(b_area, max(1, pw * ph)) > 0.15:
+                        occluded = True
+                        break
+                if not occluded:
+                    bg_items.append(box)
+        else:
+            bg_items = bg_items_raw
+
+        items = popup_items + bg_items
         return GridDetectionOutput(cell_px=cell_px, regions=regions, items=items)
 
     @staticmethod
@@ -221,9 +246,11 @@ class GridDetector:
         b, g, r = cv2.split(bgr)
         max_c = np.maximum(np.maximum(b, g), r)
         min_c = np.minimum(np.minimum(b, g), r)
-        bright_frame = (gray >= 85) & (gray <= 170) & ((max_c - min_c) <= 24)
-        fh_mask = (bright_frame & (rv_h >= 18.0)).astype(np.uint8) * 255
-        fv_mask = (bright_frame & (rv_v >= 18.0)).astype(np.uint8) * 255
+        # 放宽色度上限至 <=42（兼容 720p H.264 4:2:0 压缩暖灰边框如钥匙收纳 median=27）与亮度上限至 200（兼容垃圾箱 172~182 亮框）
+        rv_min = 14.0 if cell_px <= 52.0 else 18.0
+        bright_frame = (gray >= 75) & (gray <= 200) & ((max_c - min_c) <= 42)
+        fh_mask = (bright_frame & (rv_h >= rv_min)).astype(np.uint8) * 255
+        fv_mask = (bright_frame & (rv_v >= rv_min)).astype(np.uint8) * 255
 
         min_span = max(60, int(round(cell_px * 1.9)))
         fh_lines = cv2.morphologyEx(

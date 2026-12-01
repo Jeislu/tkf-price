@@ -212,17 +212,22 @@ class TarkovApiClient:
         zh_map: dict[str, str] = zh_resp.json().get("data", {})
 
         en_map: dict[str, str] = {}
+        en_ok = True
         if lang.lower() != "en":
+            en_ok = False
             try:
                 en_url = f"{JSON_CDN_BASE}/{game_mode}/items_en"
                 en_resp = self._get_with_polite_backoff(client, en_url)
                 if en_resp.status_code == 200:
                     en_map = en_resp.json().get("data", {})
+                    en_ok = bool(en_map)
             except Exception as exc:
                 logger.warning("拉取英文简称补充字典失败，继续仅使用中文词库: %s", exc)
 
         raw_items_dict: dict[str, dict[str, Any]] = raw_root.get("data", {}).get("items", {})
-        records = self._parse_json_cdn_items(raw_items_dict, zh_map, en_map)
+        records = self._parse_json_cdn_items(raw_items_dict, zh_map, en_map, lang=lang)
+        # 若英文双语词库拉取失败则不落盘 ETag，避免后续同步永久 304 无法自愈英文简称
+        effective_etag = etag if en_ok else ""
         usd_rate = self.cfg.fallback_usd_to_rub
         eur_rate = self.cfg.fallback_eur_to_rub
         for rec in records:
@@ -236,7 +241,7 @@ class TarkovApiClient:
             usd_to_rub=usd_rate,
             eur_to_rub=eur_rate,
             synced_at=synced_at,
-            etag=etag,
+            etag=effective_etag,
             not_modified=False,
         )
 
@@ -245,8 +250,10 @@ class TarkovApiClient:
         raw_items_dict: dict[str, dict[str, Any]],
         zh_map: dict[str, str],
         en_map: dict[str, str] | None = None,
+        lang: str = "zh",
     ) -> list[ItemRecord]:
         en_dict = en_map or {}
+        is_en_lang = lang.lower() == "en"
         records: list[ItemRecord] = []
         for uid_key, raw in raw_items_dict.items():
             uid = str(raw.get("id") or uid_key)
@@ -257,8 +264,8 @@ class TarkovApiClient:
             short_key = str(raw.get("shortName") or "")
             name = str(zh_map.get(name_key, name_key)).strip()
             short_name = str(zh_map.get(short_key, short_key)).strip()
-            en_name = str(en_dict.get(name_key, "")).strip()
-            en_short_name = str(en_dict.get(short_key, "")).strip()
+            en_name = name if is_en_lang else str(en_dict.get(name_key, "")).strip()
+            en_short_name = short_name if is_en_lang else str(en_dict.get(short_key, "")).strip()
 
             types = [str(t) for t in (raw.get("types") or [])]
             flea_allowed = "noFlea" not in types

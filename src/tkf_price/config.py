@@ -108,7 +108,7 @@ class VisionConfig:
     low_confidence_floor: float = 0.40
     hover_dwell_ms: int = 150
     stable_frames_required: int = 2
-    max_ocr_per_frame: int = 16
+    max_ocr_per_frame: int = 8
     manual_scan_hotkey: str = "F2"
 
 

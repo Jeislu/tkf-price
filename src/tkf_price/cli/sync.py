@@ -76,7 +76,12 @@ def main(argv: list[str] | None = None) -> int:
 
     for mode in modes:
         db.reload(mode)
-        if not args.force and db.is_cache_fresh(cfg.data.min_refresh_interval_minutes, mode=mode):
+        needs_bilingual = db.item_count > 0 and not db.has_bilingual_names()
+        if (
+            not args.force
+            and not needs_bilingual
+            and db.is_cache_fresh(cfg.data.min_refresh_interval_minutes, mode=mode)
+        ):
             logger.info(
                 "本地 %s 物价库仍在 %d 分钟保鲜期内，跳过远端请求（可加 --force 强制刷新）",
                 mode.upper(),
@@ -84,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             continue
 
-        etag = None if args.force else db.last_etag(mode)
+        etag = None if (args.force or needs_bilingual) else db.last_etag(mode)
         logger.info("正在同步 %s 模式简体中文物价...", mode.upper())
         payload = api.fetch_items(mode=mode, lang=cfg.game.lang, if_none_match=etag)
         count = db.save_sync_payload(payload, mode=mode)

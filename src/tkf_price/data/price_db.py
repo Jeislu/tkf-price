@@ -288,6 +288,10 @@ class PriceDatabase:
         m = (mode or self.mode).lower()
         return self.get_meta(f"last_synced_at:{m}")
 
+    def has_bilingual_names(self) -> bool:
+        """检查当前已加载物价库是否包含英文双语简称（用于旧库升级后自动穿透 304 自愈）。"""
+        return any(bool(it.en_short_name) for it in self._by_uid.values())
+
     def last_etag(self, mode: str | None = None) -> str | None:
         m = (mode or self.mode).lower()
         val = self.get_meta(f"etag:{m}")
@@ -388,6 +392,7 @@ class PriceDatabase:
         if candidate_uids is not None:
             scored: list[tuple[ItemRecord, float]] = []
             by_uid = self._by_uid
+            has_cjk_q = any("\u4e00" <= ch <= "\u9fff" for ch in query)
             for uid in candidate_uids:
                 item = by_uid.get(uid)
                 if item is None:
@@ -404,32 +409,39 @@ class PriceDatabase:
                     elif len(sn) == 1:
                         # 单字简称（如 "P" / "T" / "药"）必须精确相等，绝不允许 WRatio 子串匹配污染 Humpback/Compass/CPU！
                         s_cur = 0.0
-                    elif len(query) >= 4 and sn.startswith(query):
-                        # 塔科夫格子右边缘常截断长简称（如 军用波纹软->军用波纹软管 / NF735x5->NF735x56 / MaxEnerg->MaxEnergy）
-                        s_cur = 95.0 + 4.0 * (len(query) / max(1, len(sn)))
+                    elif (
+                        sn.startswith(query)
+                        and ((has_cjk_q and len(query) >= 4) or (not has_cjk_q and len(query) >= 6))
+                        and (len(query) / max(1, len(sn))) >= 0.72
+                    ):
+                        # 仅对真正被格子右缘截断的长简称给前缀高分（上限 93.5 必须过视觉核验，
+                        # 彻底杜绝 Blac->Black 579万 / glock17->glock17viper / rpk16->rpk16drum / mp153->mp153660mm！）
+                        s_cur = 89.5 + 4.0 * (len(query) / max(1, len(sn)))
                     elif len(sn) <= 4 or len(query) <= 4:
-                        # 短词（含 3~4 字英文简称如 CST / BT / CPU）禁用 WRatio 的 partial_ratio，
+                        # 短词（含 3~4 字英文简称如 CST / BT / CPU / Blac）禁用 WRatio 的 partial_ratio，
                         # 彻底杜绝 "CST"->"STM缓冲管"(77.8万) 或 "LBT-1961A"->"BT" 的子串投毒！
                         s_cur = float(fuzz.ratio(query, sn))
                     elif len(query) >= 3 and query in sn:
-                        s_cur = 90.0 * (min(len(query), len(sn)) / max(len(query), len(sn))) + 8.0
+                        s_cur = 86.0 * (min(len(query), len(sn)) / max(len(query), len(sn))) + 6.0
                     else:
                         s_cur = float(fuzz.WRatio(query, sn))
                     if s_cur > score:
                         score = s_cur
-                # 兼容旧版汉化/英文简称/截断简称直接来自物品全名的情况（如 "香烟" / "卫生纸" / "螺旋" / "3-24x42"）
+                # 兼容旧版汉化/英文简称/截断简称直接来自物品全名的情况（严禁 2~5 字符短 ASCII 前缀投毒，
+                # 彻底杜绝 BL:->BloodSample 286万 / Bla->BlankRFID 53.4万 / .Tac->TacticalIdeas！）
                 if full_forms and score < 92.0 and len(query) >= 2:
-                    has_cjk_q = any("\u4e00" <= ch <= "\u9fff" for ch in query)
                     for fn in full_forms:
                         name_score = 0.0
                         if query == fn:
                             name_score = 94.0
-                        elif fn.startswith(query) or (has_cjk_q and query in fn):
+                        elif (has_cjk_q and (fn.startswith(query) or query in fn)) or (
+                            (not has_cjk_q) and len(query) >= 6 and fn.startswith(query)
+                        ):
                             name_score = 84.0 + 8.0 * (len(query) / max(1, len(fn)))
-                        elif len(query) >= 5 and query in fn:
-                            # 英文型号子串（如 324x42 -> March Tactical 3-24x42）
+                        elif (not has_cjk_q) and len(query) >= 6 and query in fn:
+                            # 长英文型号子串（如 324x42 -> March Tactical 3-24x42）
                             name_score = 84.0 + 6.0 * (len(query) / max(1, len(fn)))
-                        elif len(query) >= 3:
+                        elif len(query) >= 4:
                             name_score = float(fuzz.ratio(query, fn)) * 0.88
                         if name_score > score:
                             score = name_score

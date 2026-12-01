@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -205,41 +206,45 @@ class IconIndex:
         if not index_path.exists():
             return cls({})
 
-        data = np.load(index_path, allow_pickle=False)
-        manifest = json.loads(str(data["manifest_json"].item()))
-        version = int(manifest.get("version", 1))
-        if version < 2:
-            logger.warning(
-                "检测到旧版视觉索引 v%d (%s)，请运行 `tkf-sync` 重建 v2 索引以启用高精度匹配",
-                version,
-                index_path,
-            )
-            return cls({})
+        try:
+            with np.load(index_path, allow_pickle=False) as data:
+                manifest = json.loads(str(data["manifest_json"].item()))
+                version = int(manifest.get("version", 1))
+                if version < 2:
+                    logger.warning(
+                        "检测到旧版视觉索引 v%d (%s)，请运行 `tkf-sync` 重建 v2 索引以启用高精度匹配",
+                        version,
+                        index_path,
+                    )
+                    return cls({})
 
-        buckets: dict[tuple[int, int], BucketData] = {}
-        for key_str, meta in manifest["buckets"].items():
-            cols = int(meta["cols"])
-            rows = int(meta["rows"])
-            tw = int(meta["tw"])
-            th = int(meta["th"])
-            uids = list(meta["uids"])
-            twin_map = {str(k): list(v) for k, v in meta.get("twin_map", {}).items()}
-            buckets[(cols, rows)] = BucketData(
-                cols=cols,
-                rows=rows,
-                tw=tw,
-                th=th,
-                uids=uids,
-                a_l=data[f"{key_str}_a_l"].astype(np.float32, copy=False),
-                p_l=data[f"{key_str}_p_l"].astype(np.float32, copy=False),
-                w_ab=data[f"{key_str}_w_ab"].astype(np.float32, copy=False),
-                ab_norm2=data[f"{key_str}_ab_norm2"].astype(np.float32, copy=False),
-                a_g=data[f"{key_str}_a_g"].astype(np.float32, copy=False),
-                p_g=data[f"{key_str}_p_g"].astype(np.float32, copy=False),
-                has_twin=data[f"{key_str}_has_twin"].astype(bool, copy=False),
-                twin_map=twin_map,
-            )
-        return cls(buckets)
+                buckets: dict[tuple[int, int], BucketData] = {}
+                for key_str, meta in manifest["buckets"].items():
+                    cols = int(meta["cols"])
+                    rows = int(meta["rows"])
+                    tw = int(meta["tw"])
+                    th = int(meta["th"])
+                    uids = list(meta["uids"])
+                    twin_map = {str(k): list(v) for k, v in meta.get("twin_map", {}).items()}
+                    buckets[(cols, rows)] = BucketData(
+                        cols=cols,
+                        rows=rows,
+                        tw=tw,
+                        th=th,
+                        uids=uids,
+                        a_l=np.array(data[f"{key_str}_a_l"], dtype=np.float32, copy=True),
+                        p_l=np.array(data[f"{key_str}_p_l"], dtype=np.float32, copy=True),
+                        w_ab=np.array(data[f"{key_str}_w_ab"], dtype=np.float32, copy=True),
+                        ab_norm2=np.array(data[f"{key_str}_ab_norm2"], dtype=np.float32, copy=True),
+                        a_g=np.array(data[f"{key_str}_a_g"], dtype=np.float32, copy=True),
+                        p_g=np.array(data[f"{key_str}_p_g"], dtype=np.float32, copy=True),
+                        has_twin=np.array(data[f"{key_str}_has_twin"], dtype=bool, copy=True),
+                        twin_map=twin_map,
+                    )
+                return cls(buckets)
+        except Exception as exc:
+            logger.warning("加载像素视觉索引失败 (%s)，将降级为空索引: %s", index_path, exc)
+            return cls({})
 
     @staticmethod
     def _combine_scores(
@@ -690,7 +695,14 @@ class IconIndexBuilder:
         tmp_path = self.index_path.with_suffix(".npz.tmp")
         with tmp_path.open("wb") as fh:
             np.savez_compressed(fh, **save_dict)
-        tmp_path.replace(self.index_path)
+        for attempt in range(5):
+            try:
+                tmp_path.replace(self.index_path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.12)
         logger.info(
             "视觉索引 v2 构建完成：%d 个分桶，共 %d 件物品 -> %s",
             len(runtime_buckets),

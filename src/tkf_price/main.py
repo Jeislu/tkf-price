@@ -207,6 +207,7 @@ class TarkovPriceApp(QObject):
         self.overlay = PriceOverlayWindow(cfg.display)
         self._data_dir = data_dir
         self._sync_lock = threading.Lock()
+        self._reload_lock = threading.Lock()
         # 使用极小负值初始化，防止 Windows 刚开机 < 120s 时首次手动刷新误判冷却中
         self._last_sync_attempt_ts = -1e9
         self._paused = False
@@ -287,37 +288,70 @@ class TarkovPriceApp(QObject):
         self.tray.update_status(base)
 
     def _try_reload_icon_index(self) -> None:
-        """若用户事后运行了 tkf-sync.exe / 一键更新物价与图标.bat 生成或更新了视觉索引，允许热加载无需重启。"""
-        idx_path = self._data_dir / "icon_index.npz"
-        if idx_path.exists():
-            try:
-                cur_mtime = idx_path.stat().st_mtime
-                if self.icon_index.total_indexed == 0 or cur_mtime > self._icon_index_mtime + 1e-6:
-                    reloaded = IconIndex.load(idx_path)
-                    if reloaded.total_indexed > 0:
-                        self.icon_index = reloaded
-                        self.pipeline.icon_index = reloaded
-                        self._icon_index_mtime = cur_mtime
-                        self.worker.request_reset()
-                        logger.info("检测到新增/更新的视觉索引并已热加载 (%d 条)", reloaded.total_indexed)
-            except OSError:
-                pass
+        """在后台线程检测并热加载新生成/更新的视觉索引（不阻塞 Qt 主线程，复用已预热的 ONNX 会话）。"""
+        if not self._reload_lock.acquire(blocking=False):
+            return
 
-        deep_path = self._data_dir / "deep_index.npz"
-        model_path = self._data_dir / "models" / DINOV2_MODEL_FILENAME
-        if deep_path.exists() and model_path.exists():
+        def _reload_bg() -> None:
             try:
-                cur_dmtime = deep_path.stat().st_mtime
-                if (not self.deep_index.enabled) or cur_dmtime > self._deep_index_mtime + 1e-6:
-                    reloaded_deep = DeepVisualIndex.load(deep_path, model_path)
-                    if reloaded_deep.enabled:
-                        self.deep_index = reloaded_deep
-                        self.pipeline.deep_index = reloaded_deep
-                        self._deep_index_mtime = cur_dmtime
-                        self.worker.request_reset()
-                        logger.info("检测到新增/更新的 DINOv2 深度视觉索引并已热加载 (%d 条)", reloaded_deep.total_indexed)
-            except OSError:
-                pass
+                idx_path = self._data_dir / "icon_index.npz"
+                if idx_path.exists():
+                    try:
+                        cur_mtime = idx_path.stat().st_mtime
+                        if self.icon_index.total_indexed == 0 or cur_mtime > self._icon_index_mtime + 1e-6:
+                            reloaded = IconIndex.load(idx_path)
+                            if reloaded.total_indexed > 0:
+                                self.icon_index = reloaded
+                                self.pipeline.icon_index = reloaded
+                                self._icon_index_mtime = cur_mtime
+                                self.worker.request_reset()
+                                logger.info("检测到新增/更新的视觉索引并已热加载 (%d 条)", reloaded.total_indexed)
+                    except Exception as exc:
+                        logger.warning("热加载像素视觉索引失败: %s", exc)
+
+                deep_path = self._data_dir / "deep_index.npz"
+                model_path = self._data_dir / "models" / DINOV2_MODEL_FILENAME
+                if deep_path.exists() and model_path.exists():
+                    try:
+                        cur_dmtime = deep_path.stat().st_mtime
+                        cur_mmtime = model_path.stat().st_mtime
+                        old_emb = self.deep_index.embedder if self.deep_index is not None else None
+                        # 若 ONNX 模型损坏已标记失败且模型文件未更新，则不再无限重试
+                        if (
+                            old_emb is not None
+                            and old_emb.init_failed
+                            and abs(cur_mmtime - old_emb.model_mtime) < 1e-6
+                        ):
+                            return
+                        if (not self.deep_index.enabled) or cur_dmtime > self._deep_index_mtime + 1e-6:
+                            reuse = (
+                                old_emb
+                                if (old_emb is not None and abs(cur_mmtime - old_emb.model_mtime) < 1e-6)
+                                else None
+                            )
+                            reloaded_deep = DeepVisualIndex.load(
+                                deep_path, model_path, reuse_embedder=reuse
+                            )
+                            if reloaded_deep.enabled:
+                                reloaded_deep.warm_up()
+                                if reloaded_deep.enabled:
+                                    self.deep_index = reloaded_deep
+                                    self.pipeline.deep_index = reloaded_deep
+                                    self._deep_index_mtime = cur_dmtime
+                                    self.worker.request_reset()
+                                    logger.info(
+                                        "检测到新增/更新的 DINOv2 深度视觉索引并已热加载 (%d 条)",
+                                        reloaded_deep.total_indexed,
+                                    )
+                                else:
+                                    # 记录已损坏模型的 init_failed 状态，避免定时轮询反复重试
+                                    self.deep_index = reloaded_deep
+                    except Exception as exc:
+                        logger.warning("热加载 DINOv2 深度视觉索引失败: %s", exc)
+            finally:
+                self._reload_lock.release()
+
+        threading.Thread(target=_reload_bg, daemon=True).start()
 
     def _on_sync_finished(self, note: str) -> None:
         self._try_reload_icon_index()
@@ -376,7 +410,8 @@ class TarkovPriceApp(QObject):
             self._last_sync_attempt_ts = time.monotonic()
             try:
                 mode = self.cfg.game.mode
-                etag = self.db.last_etag(mode)
+                # 若旧库升级后尚无英文双语简称，忽略 ETag 触发一次完整同步自动补全双语词库
+                etag = self.db.last_etag(mode) if self.db.has_bilingual_names() else None
                 payload = self.api.fetch_items(
                     mode=mode,
                     lang=self.cfg.game.lang,

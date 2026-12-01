@@ -275,13 +275,92 @@ def test_db_bilingual_en_and_right_truncation_prefix(tmp_path: Path) -> None:
         mode="pve",
     )
 
+    assert db.has_bilingual_names() is True
+
     en_hit = db.match_short_name("Compass", limit=1)
     assert en_hit and en_hit[0][0].uid == "compass" and en_hit[0][1] == 100.0
 
+    # 右边缘截断前缀命中但严格低于 96.0，避免绕过视觉校验触发 exact_short 误报
     trunc_zh = db.match_short_name("军用波纹软", candidate_uids=["m_hose", "compass"], limit=1)
-    assert trunc_zh and trunc_zh[0][0].uid == "m_hose" and trunc_zh[0][1] >= 95.0
+    assert trunc_zh and trunc_zh[0][0].uid == "m_hose" and 89.5 <= trunc_zh[0][1] < 96.0
 
     trunc_en = db.match_short_name("MaxEnerg", candidate_uids=["max_energy", "compass"], limit=1)
-    assert trunc_en and trunc_en[0][0].uid == "max_energy" and trunc_en[0][1] >= 95.0
+    assert trunc_en and trunc_en[0][0].uid == "max_energy" and 89.5 <= trunc_en[0][1] < 96.0
+
+
+def test_db_pass4_no_prefix_or_fn_poisoning(tmp_path: Path) -> None:
+    """回归测试 Pass-4 P0-3：短残字前缀（Blac/glock17/BL）绝不能跨界污染高价钥匙卡、改枪或血液样本。"""
+    db = PriceDatabase(tmp_path / "no_poison.db", mode="pve")
+    items = [
+        ItemRecord(
+            uid="black_card",
+            name="实验室黑卡",
+            short_name="Black",
+            en_name="TerraGroup Labs keycard (Black)",
+            en_short_name="Black",
+            width=1,
+            height=1,
+            best_price=5_790_000,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="blood_sample",
+            name="血液样本",
+            short_name="血液样本",
+            en_name="Blood sample",
+            en_short_name="Blood",
+            width=1,
+            height=1,
+            best_price=2_860_000,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="glock_stock",
+            name="GLOCK 17 9x19 手枪",
+            short_name="GLOCK17",
+            en_name="GLOCK 17 9x19 pistol",
+            en_short_name="GLOCK17",
+            width=2,
+            height=1,
+            best_price=40_000,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="glock_viper",
+            name="GLOCK 17 9x19 手枪 Viper",
+            short_name="GLOCK17 Viper",
+            en_name="GLOCK 17 9x19 pistol Viper",
+            en_short_name="GLOCK17 Viper",
+            width=2,
+            height=1,
+            best_price=194_000,
+            best_source=PriceSource.FLEA,
+        ),
+    ]
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
+        mode="pve",
+    )
+
+    # 1) "Blac" (4 chars) 绝不能因前缀匹配以高分命中 579万 Black 钥匙卡
+    blac_hits = db.match_short_name("Blac", min_score=89.0)
+    assert not any(it.uid == "black_card" for it, _ in blac_hits), f"Blac poisoned: {blac_hits}"
+
+    # 2) "BL" (2 chars) 绝不能命中 "Blood sample" (286万)
+    bl_hits = db.match_short_name("BL", min_score=60.0)
+    assert not any(it.uid == "blood_sample" for it, _ in bl_hits), f"BL poisoned: {bl_hits}"
+
+    # 3) "GLOCK17" 精确命中白板 GLOCK17，不得把改枪 GLOCK17 Viper 抬到 >= 90
+    g_hits = db.match_short_name("GLOCK17", min_score=89.0)
+    assert g_hits and g_hits[0][0].uid == "glock_stock"
+    assert not any(it.uid == "glock_viper" for it, _ in g_hits), f"GLOCK17 poisoned Viper: {g_hits}"
+
+    # 4) 验证无英文名的旧库能被 has_bilingual_names() 检出以触发一次性 304 绕过自愈
+    legacy_db = PriceDatabase(tmp_path / "legacy.db", mode="pve")
+    legacy_db.save_sync_payload(
+        SyncPayload(items=_sample_items(1), source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
+        mode="pve",
+    )
+    assert legacy_db.has_bilingual_names() is False
 
 

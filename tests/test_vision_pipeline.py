@@ -393,7 +393,7 @@ def test_pipeline_suppresses_contradicted_and_low_conf_red_fallbacks(tmp_path: P
 
     # 1) 强 OCR 读出 "Commando" 与视觉 top1 "Everclear" (118万) 矛盾 -> 必须抑制，不得误报大红！
     p1 = HybridVisionPipeline(cfg=cfg, db=db, icon_index=idx, ocr=_FixedOcr("Commando", 0.85))
-    rec1, _, _ = p1._finalize_cell_recognition(
+    rec1, _, _, _ = p1._finalize_cell_recognition(
         cell=GridCellBox(x=0, y=0, w=126, h=126, cols=2, rows=2),
         bgr_crop=dummy_crop,
         visual_cands=[
@@ -413,7 +413,7 @@ def test_pipeline_suppresses_contradicted_and_low_conf_red_fallbacks(tmp_path: P
 
     # 2) 无 OCR 时低置信度视觉孪生 2331万 符号钥匙 -> 必须抑制，留待悬停精查！
     p2 = HybridVisionPipeline(cfg=cfg, db=db, icon_index=idx, ocr=_FixedOcr("", 0.0))
-    rec2, _, _ = p2._finalize_cell_recognition(
+    rec2, _, _, _ = p2._finalize_cell_recognition(
         cell=GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1),
         bgr_crop=dummy_crop[:63, :63],
         visual_cands=[
@@ -433,7 +433,7 @@ def test_pipeline_suppresses_contradicted_and_low_conf_red_fallbacks(tmp_path: P
 
     # 3) 左侧 2×1 USEC 狗牌槽 -> 绝不匹配成 1×2 USEC 干员玩偶 (10.3万)
     p3 = HybridVisionPipeline(cfg=cfg, db=db, icon_index=idx, ocr=_FixedOcr("USEC", 0.92))
-    rec3, _, _ = p3._finalize_cell_recognition(
+    rec3, _, _, _ = p3._finalize_cell_recognition(
         cell=GridCellBox(x=0, y=0, w=126, h=63, cols=2, rows=1),
         bgr_crop=dummy_crop[:63, :],
         visual_cands=[
@@ -472,7 +472,18 @@ def test_dogtag_high_visual_not_suppressed_by_player_username(tmp_path: Path) ->
                     height=1,
                     best_price=459,
                     best_source=PriceSource.TRADER,
-                )
+                ),
+                ItemRecord(
+                    uid="dogtag_en_only",
+                    name="Dogtag BEAR",
+                    short_name="Dogtag",
+                    en_name="Dogtag BEAR",
+                    en_short_name="Dogtag",
+                    width=1,
+                    height=1,
+                    best_price=459,
+                    best_source=PriceSource.TRADER,
+                ),
             ],
             source_endpoint="test",
             usd_to_rub=150.0,
@@ -490,24 +501,25 @@ def test_dogtag_high_visual_not_suppressed_by_player_username(tmp_path: Path) ->
             return "x01xico", 0.94
 
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=_UserOcr(enabled=True))
-    rec, _, _ = pipe._finalize_cell_recognition(
-        cell=GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1),
-        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
-        visual_cands=[
-            VisualCandidate(
-                uid="dogtag_usec",
-                score=0.86,
-                color_score=0.86,
-                edge_score=0.86,
-                rotated=False,
-                has_visual_twin=False,
-                twin_uids=(),
-            )
-        ],
-        allow_ocr=True,
-    )
-    assert rec.item is not None and rec.item.uid == "dogtag_usec"
-    assert rec.is_low_confidence is False
+    for uid in ("dogtag_usec", "dogtag_en_only"):
+        rec, _, _, _ = pipe._finalize_cell_recognition(
+            cell=GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1),
+            bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+            visual_cands=[
+                VisualCandidate(
+                    uid=uid,
+                    score=0.86,
+                    color_score=0.86,
+                    edge_score=0.86,
+                    rotated=False,
+                    has_visual_twin=False,
+                    twin_uids=(),
+                )
+            ],
+            allow_ocr=True,
+        )
+        assert rec.item is not None and rec.item.uid == uid
+        assert rec.is_low_confidence is False
 
 
 def test_deep_visual_index_letterbox_and_equip_bucket_scoring() -> None:
@@ -546,6 +558,234 @@ def test_deep_visual_index_letterbox_and_equip_bucket_scoring() -> None:
     scores = didx.score_specific_uids_from_emb((v_f5, None, None), cols=2, rows=2, uids=["f5_bp", "other_rig"])
     assert abs(scores["f5_bp"] - 1.0) < 1e-5
     assert abs(scores["other_rig"] - 0.0) < 1e-5
+
+
+def test_index_load_closes_handles_and_survives_corruption(tmp_path: Path) -> None:
+    """回归测试 Pass-4 P0-1 & P1-5：损坏 .npz 不得崩溃；正常加载必须立即关闭句柄以防 Windows 覆盖失败。"""
+    from tkf_price.data.deep_embedder import DeepVisualIndex
+    from tkf_price.data.icon_index import IconIndex
+
+    bad_icon = tmp_path / "corrupt_icon.npz"
+    bad_icon.write_bytes(b"NOT_A_VALID_NPZ_ARCHIVE_123456")
+    loaded_icon = IconIndex.load(bad_icon)
+    assert loaded_icon.total_indexed == 0
+
+    bad_deep = tmp_path / "corrupt_deep.npz"
+    bad_deep.write_bytes(b"NOT_A_VALID_NPZ_ARCHIVE_789012")
+    loaded_deep = DeepVisualIndex.load(bad_deep, model_path=tmp_path / "missing.onnx")
+    assert loaded_deep.total_indexed == 0
+
+
+def test_fmj_loose_ammo_beats_ammobox_on_visual_score(tmp_path: Path) -> None:
+    """回归测试 Pass-4 P0-4：25+ 个同名 FMJ 弹药盒与散弹共存时，高视觉散弹不得被按价排名的弹药盒挤出或覆盖。"""
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "fmj.db", mode="pve")
+    items: list[ItemRecord] = [
+        ItemRecord(
+            uid=f"box_fmj_{i}",
+            name=f"9x19 FMJ 弹药盒 #{i}",
+            short_name="FMJ",
+            en_name=f"9x19 FMJ ammo pack #{i}",
+            en_short_name="FMJ",
+            width=1,
+            height=1,
+            best_price=35_000 + i * 1_000,
+            best_source=PriceSource.FLEA,
+        )
+        for i in range(18)
+    ]
+    items.append(
+        ItemRecord(
+            uid="loose_fmj",
+            name="5.56x45毫米 FMJ",
+            short_name="FMJ",
+            en_name="5.56x45mm FMJ",
+            en_short_name="FMJ",
+            width=1,
+            height=1,
+            stack_max_size=60,
+            best_price=195,
+            best_source=PriceSource.TRADER,
+        )
+    )
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
+        mode="pve",
+    )
+
+    class _FmjOcr(OcrEngine):
+        def read_short_name(self, bgr_crop: np.ndarray, cols: int = 1, rows: int = 1, allow_det_fallback: bool = True):
+            return "FMJ", 0.95
+
+        def read_short_name_precise(self, bgr_crop: np.ndarray, cols: int = 1, rows: int = 1):
+            return "FMJ", 0.95
+
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=_FmjOcr(enabled=True))
+    rec, _, _, _ = pipe._finalize_cell_recognition(
+        cell=GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate(
+                uid="loose_fmj",
+                score=0.84,
+                color_score=0.84,
+                edge_score=0.84,
+                rotated=False,
+                has_visual_twin=True,
+                twin_uids=("loose_fmj", "box_fmj_0"),
+            ),
+            VisualCandidate(
+                uid="box_fmj_0",
+                score=0.45,
+                color_score=0.45,
+                edge_score=0.45,
+                rotated=False,
+                has_visual_twin=False,
+                twin_uids=(),
+            ),
+        ],
+        allow_ocr=True,
+    )
+    assert rec.item is not None and rec.item.uid == "loose_fmj"
+    assert rec.is_low_confidence is False
+
+
+def test_punctuation_ocr_not_distinctive_and_high_price_exact_short_requires_visual(tmp_path: Path) -> None:
+    """回归测试 Pass-4 P0-3：纯标点掺杂短词('BL:')与低视觉高价卡片绝不能强行转正高价误报。"""
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "high_price_guard.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="blue_marked_card",
+                    name="蓝色记号钥匙卡",
+                    short_name="钥匙卡",
+                    en_name="Keycard with a blue marking",
+                    en_short_name="Keycard",
+                    width=1,
+                    height=1,
+                    best_price=808_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="white_labs_card",
+                    name="实验室进入钥匙卡",
+                    short_name="实验室卡",
+                    en_name="TerraGroup Labs access keycard",
+                    en_short_name="Access",
+                    width=1,
+                    height=1,
+                    best_price=160_000,
+                    best_source=PriceSource.FLEA,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-01",
+        ),
+        mode="pve",
+    )
+
+    class _CardOcr(OcrEngine):
+        def read_short_name(self, bgr_crop: np.ndarray, cols: int = 1, rows: int = 1, allow_det_fallback: bool = True):
+            return "钥匙卡", 0.96
+
+        def read_short_name_precise(self, bgr_crop: np.ndarray, cols: int = 1, rows: int = 1):
+            return "钥匙卡", 0.96
+
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=_CardOcr(enabled=True))
+    # 视觉上只有 0.18 匹配度（完全不像蓝色记号卡），即便精确命中 80.8万 "钥匙卡" 简称也不得强行转正！
+    rec, _, _, _ = pipe._finalize_cell_recognition(
+        cell=GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate(
+                uid="white_labs_card",
+                score=0.52,
+                color_score=0.52,
+                edge_score=0.52,
+                rotated=False,
+                has_visual_twin=False,
+                twin_uids=(),
+            ),
+            VisualCandidate(
+                uid="blue_marked_card",
+                score=0.18,
+                color_score=0.18,
+                edge_score=0.18,
+                rotated=False,
+                has_visual_twin=False,
+                twin_uids=(),
+            ),
+        ],
+        allow_ocr=True,
+    )
+    assert rec.item is None or rec.item.uid != "blue_marked_card" or rec.is_low_confidence is True
+
+
+def test_grid_detector_popup_zorder_blocks_background_swallowing() -> None:
+    """回归测试 Pass-4 P1-1：浮动容器弹窗（如钥匙收纳）叠加在底层背包上时，顶层弹窗物品不得被底层伪大框吞并。"""
+    from tkf_price.vision.grid_detector import GridDetector
+
+    canvas = Image.new("RGB", (1280, 720), (14, 15, 17))
+    draw = ImageDraw.Draw(canvas)
+    pitch = 42
+
+    # 1) 底层 7×7 背包（(420, 140)）和右侧常规 6×6 仓库确保 cell_px 稳定在 42px
+    def draw_grid(gx: int, gy: int, cols: int, rows: int, border=(82, 88, 94)) -> None:
+        w = cols * pitch + 1
+        h = rows * pitch + 1
+        draw.rectangle([gx, gy, gx + w - 1, gy + h - 1], fill=(20, 22, 25), outline=border, width=1)
+        for c in range(1, cols):
+            draw.line([(gx + c * pitch, gy), (gx + c * pitch, gy + h - 1)], fill=border, width=1)
+        for r in range(1, rows):
+            draw.line([(gx, gy + r * pitch), (gx + w - 1, gy + r * pitch)], fill=border, width=1)
+
+    draw_grid(420, 140, 7, 7)
+    draw_grid(860, 140, 6, 6)
+
+    # 2) 在底层背包正上方绘制一个带 20px 暗色标题栏 + 亮灰外框的 4×4 浮动弹窗（模拟钥匙收纳）
+    px, py = 490, 200
+    hdr_h = 20
+    inner_w = 4 * pitch + 1
+    inner_h = 4 * pitch + 1
+    pw = inner_w + 6
+    ph = hdr_h + inner_h + 6
+    # 弹窗外黑阴影 + 亮灰外框 (135, 132, 128) + 暗色标题栏 + 黑分隔线
+    draw.rectangle([px - 4, py - 4, px + pw + 3, py + ph + 3], fill=(4, 4, 5))
+    draw.rectangle([px, py, px + pw - 1, py + ph - 1], fill=(32, 34, 36), outline=(135, 132, 128), width=2)
+    draw.line([(px + 2, py + hdr_h), (px + pw - 3, py + hdr_h)], fill=(6, 6, 6), width=2)
+
+    gx, gy = px + 3, py + hdr_h + 2
+    draw_grid(gx, gy, 4, 4, border=(86, 92, 98))
+
+    # 在弹窗内放入 3 个 1×1 合成图标（缩放至 42px 格子尺寸）
+    sp_med = _make_sprite(1, 1, "medkit").resize((pitch + 1, pitch + 1))
+    sp_bolt = _make_sprite(1, 1, "bolt").resize((pitch + 1, pitch + 1))
+    expected_centers: list[tuple[int, int]] = []
+    for c0, r0, sp in [(0, 0, sp_med), (2, 0, sp_bolt), (1, 2, sp_med)]:
+        b = _paste_item(canvas, gx, gy, c0, r0, sp, cell_px=pitch)
+        expected_centers.append((b[0] + b[2] // 2, b[1] + b[3] // 2))
+
+    frame_bgr = cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR)
+    out = GridDetector().detect(frame_bgr)
+    assert abs(out.cell_px - pitch) <= 2.5
+
+    # 验证弹窗内全部 3 个 1×1 物品均被精准检出，且没有任何背景超大框吞并弹窗区域！
+    for cx, cy in expected_centers:
+        hits = [b for b in out.items if b.x <= cx <= b.x + b.w and b.y <= cy <= b.y + b.h]
+        assert len(hits) == 1, f"Popup item at ({cx},{cy}) missing or swallowed: {hits}"
+        assert hits[0].cols == 1 and hits[0].rows == 1, f"Popup item merged into background: {hits[0]}"
+
+
 
 
 

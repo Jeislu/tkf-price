@@ -80,6 +80,6 @@ vision:
   # 搜索转圈稳定帧数（连续多少帧画面静止才视为搜索完成）
   stable_frames_required: 2
   # 单帧最多执行的简称 OCR 次数（防止满仓首帧阻塞 8FPS 预算，未及格的会在后续 1~2 帧渐进补齐；0 表示不限）
-  max_ocr_per_frame: 16
+  max_ocr_per_frame: 8
   # 手动强制精查光标处的快捷键（空字符串表示禁用）
   manual_scan_hotkey: "F2"

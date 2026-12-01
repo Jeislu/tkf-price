@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,8 +37,9 @@ DINOV2_DOWNLOAD_URLS: tuple[str, ...] = (
 )
 
 # 穿戴到角色装备栏（固定 2×2 槽位）时与仓库占格不同的大类标签
+# 严禁放入 container（避免 Gamma 变注射器盒）和长枪（width>=3 步枪/冲锋枪不会出现在 2×2 槽位！）
 EQUIP_SLOT_TAGS = frozenset(
-    {"rig", "backpack", "armor", "helmet", "glasses", "headphones", "gun", "preset", "container"}
+    {"rig", "backpack", "armor", "helmet", "glasses", "headphones", "wearable"}
 )
 
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
@@ -132,14 +134,25 @@ class DeepVisualEmbedder:
         self._input_name: str = ""
         self._init_failed = False
         self._lock = threading.Lock()
+        try:
+            st = model_path.stat()
+            self._file_valid = st.st_size >= DINOV2_MIN_BYTES
+            self._model_mtime = st.st_mtime
+        except OSError:
+            self._file_valid = False
+            self._model_mtime = 0.0
 
     @property
     def available(self) -> bool:
-        return (
-            not self._init_failed
-            and self.model_path.exists()
-            and self.model_path.stat().st_size >= DINOV2_MIN_BYTES
-        )
+        return self._session is not None or (not self._init_failed and self._file_valid)
+
+    @property
+    def init_failed(self) -> bool:
+        return self._init_failed
+
+    @property
+    def model_mtime(self) -> float:
+        return self._model_mtime
 
     def warm_up(self) -> bool:
         return self._ensure_loaded() is not None
@@ -252,38 +265,53 @@ class DeepVisualIndex:
             self.embedder.warm_up()
 
     @classmethod
-    def load(cls, index_path: Path, model_path: Path) -> DeepVisualIndex:
-        embedder = DeepVisualEmbedder(model_path) if model_path.exists() else None
+    def load(
+        cls,
+        index_path: Path,
+        model_path: Path,
+        reuse_embedder: DeepVisualEmbedder | None = None,
+    ) -> DeepVisualIndex:
+        if (
+            reuse_embedder is not None
+            and reuse_embedder.model_path == model_path
+            and not reuse_embedder.init_failed
+        ):
+            embedder: DeepVisualEmbedder | None = reuse_embedder
+        else:
+            embedder = DeepVisualEmbedder(model_path) if model_path.exists() else None
         if not index_path.exists() or embedder is None or not embedder.available:
             return cls({}, None, embedder)
         try:
-            data = np.load(index_path, allow_pickle=False)
-            manifest = json.loads(str(data["manifest_json"].item()))
+            with np.load(index_path, allow_pickle=False) as data:
+                manifest = json.loads(str(data["manifest_json"].item()))
+                buckets: dict[tuple[int, int], DeepBucket] = {}
+                for entry in manifest.get("buckets", []):
+                    key = entry["key"]
+                    cols, rows = int(entry["cols"]), int(entry["rows"])
+                    uids = [str(u) for u in data[f"{key}_uids"].tolist()]
+                    embs = np.array(data[f"{key}_emb"], dtype=np.float32, copy=True)
+                    if embs.ndim != 2 or embs.shape[0] != len(uids) or embs.shape[1] != DINOV2_EMBED_DIM:
+                        continue
+                    buckets[(cols, rows)] = DeepBucket(
+                        uids=uids,
+                        embeddings=embs,
+                        uid_to_idx={u: i for i, u in enumerate(uids)},
+                    )
+
+                equip_bucket: DeepBucket | None = None
+                if "equip_uids" in data and "equip_emb" in data:
+                    euids = [str(u) for u in data["equip_uids"].tolist()]
+                    eembs = np.array(data["equip_emb"], dtype=np.float32, copy=True)
+                    if eembs.ndim == 2 and eembs.shape[0] == len(euids) and eembs.shape[1] == DINOV2_EMBED_DIM:
+                        equip_bucket = DeepBucket(
+                            uids=euids,
+                            embeddings=eembs,
+                            uid_to_idx={u: i for i, u in enumerate(euids)},
+                        )
         except Exception as exc:
-            logger.warning("加载 DINOv2 视觉索引失败 (%s): %s", index_path, exc)
+            logger.warning("加载 DINOv2 视觉索引失败 (%s)，已安全降级: %s", index_path, exc)
             return cls({}, None, embedder)
 
-        buckets: dict[tuple[int, int], DeepBucket] = {}
-        for entry in manifest.get("buckets", []):
-            key = entry["key"]
-            cols, rows = int(entry["cols"]), int(entry["rows"])
-            uids = [str(u) for u in data[f"{key}_uids"].tolist()]
-            embs = data[f"{key}_emb"].astype(np.float32)
-            buckets[(cols, rows)] = DeepBucket(
-                uids=uids,
-                embeddings=embs,
-                uid_to_idx={u: i for i, u in enumerate(uids)},
-            )
-
-        equip_bucket: DeepBucket | None = None
-        if "equip_uids" in data and "equip_emb" in data:
-            euids = [str(u) for u in data["equip_uids"].tolist()]
-            eembs = data["equip_emb"].astype(np.float32)
-            equip_bucket = DeepBucket(
-                uids=euids,
-                embeddings=eembs,
-                uid_to_idx={u: i for i, u in enumerate(euids)},
-            )
         logger.info(
             "已加载 DINOv2 深度视觉索引：%d 个尺寸分桶 (%d 条) + 穿戴槽桶 (%d 条)",
             len(buckets),
@@ -297,10 +325,14 @@ class DeepVisualIndex:
         queries: list[tuple[np.ndarray, int, int]],
         top_k: int = 12,
         check_rotation: bool = True,
+        allow_equip_flags: list[bool] | None = None,
     ) -> list[dict[str, tuple[float, bool]]]:
         """批量计算每个裁剪块在对应尺寸分桶（及 2×2 穿戴槽桶）中的 DINOv2 余弦相似度。"""
         results, _ = self.match_batch_with_embeddings(
-            queries, top_k=top_k, check_rotation=check_rotation
+            queries,
+            top_k=top_k,
+            check_rotation=check_rotation,
+            allow_equip_flags=allow_equip_flags,
         )
         return results
 
@@ -309,10 +341,14 @@ class DeepVisualIndex:
         queries: list[tuple[np.ndarray, int, int]],
         top_k: int = 12,
         check_rotation: bool = True,
+        allow_equip_flags: list[bool] | None = None,
     ) -> tuple[list[dict[str, tuple[float, bool]]], list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None]]]:
         """批量计算 DINOv2 相似度并返回可复用的查询向量 (q_norm, q_cw, q_ccw)，彻底消除后续重复推理！"""
         n = len(queries)
         if n == 0 or not self.enabled or self.embedder is None:
+            return [{} for _ in range(n)], []
+        # 若 ONNX 模型损坏导致会话加载失败，立刻返回空结果，绝不输出全 0 向量的垃圾候选！
+        if self.embedder._ensure_loaded() is None:
             return [{} for _ in range(n)], []
 
         # 阶段 1：先一次性批量编码全部正向图（避免盲目对每个长方形都做 3 倍旋转编码）
@@ -341,8 +377,15 @@ class DeepVisualIndex:
                     if prev is None or sc > prev[0]:
                         best_map[uid] = (sc, False)
 
-            # 2×2 穿戴槽专属跨尺寸检索（M2/BlackRock/F5/Paratus/6B3TM/头盔/防弹衣等）
-            if cols == 2 and rows == 2 and self.equip_bucket is not None and len(self.equip_bucket.uids) > 0:
+            # 仅对位于角色/装备区的 2×2 槽位检索穿戴专用桶（绝不污染右侧仓库的 2×2 头盔/普通物品！）
+            use_equip = True if allow_equip_flags is None else bool(allow_equip_flags[qi])
+            if (
+                use_equip
+                and cols == 2
+                and rows == 2
+                and self.equip_bucket is not None
+                and len(self.equip_bucket.uids) > 0
+            ):
                 esims = self.equip_bucket.embeddings @ q_vec
                 k = min(top_k, len(esims))
                 top_idx = np.argpartition(esims, -k)[-k:]
@@ -475,20 +518,27 @@ class DeepIndexBuilder:
             logger.warning("DINOv2 模型不可用，跳过深度视觉索引构建")
             return DeepVisualIndex({}, None, None)
 
-        # 读取已有缓存向量实现秒级增量更新（已编码过的 UID 直接复用！）
+        # 读取已有缓存向量实现秒级增量更新（严格用 with 关闭句柄，避免 Windows 上 replace 报 WinError 5/32！）
         cached_embs: dict[str, np.ndarray] = {}
         if self.index_path.exists():
             try:
-                old = np.load(self.index_path, allow_pickle=False)
-                old_manifest = json.loads(str(old["manifest_json"].item()))
-                for entry in old_manifest.get("buckets", []):
-                    k = entry["key"]
-                    for u, v in zip(old[f"{k}_uids"].tolist(), old[f"{k}_emb"], strict=True):
-                        cached_embs[str(u)] = v.astype(np.float32)
+                with np.load(self.index_path, allow_pickle=False) as old:
+                    old_manifest = json.loads(str(old["manifest_json"].item()))
+                    if (
+                        int(old_manifest.get("version", 0)) == 1
+                        and old_manifest.get("model") == DINOV2_MODEL_FILENAME
+                    ):
+                        for entry in old_manifest.get("buckets", []):
+                            k = entry["key"]
+                            emb_arr = np.array(old[f"{k}_emb"], dtype=np.float32, copy=True)
+                            if emb_arr.ndim != 2 or emb_arr.shape[1] != DINOV2_EMBED_DIM:
+                                continue
+                            for u, v in zip(old[f"{k}_uids"].tolist(), emb_arr, strict=True):
+                                cached_embs[str(u)] = v
             except Exception:
                 cached_embs = {}
 
-        # 与 IconIndexBuilder 保持一致的规范排序（标准可交易物品优先）
+        # 与 IconIndexBuilder 保持一致的规范排序（标准可交易物品优先，并去重 300+ 冗余 0₽ noFlea 活动克隆体！）
         ordered_items = sorted(
             items,
             key=lambda it: (1 if it.best_price > 0 else 0, 0 if "noFlea" in it.tags else 1, it.best_price),
@@ -499,6 +549,7 @@ class DeepIndexBuilder:
         to_encode_bgrs: list[np.ndarray] = []
         uid_dims: dict[str, tuple[int, int]] = {}
         uid_is_equip: dict[str, bool] = {}
+        seen_zero_clones: set[tuple[str, int, int]] = set()
 
         for it in ordered_items:
             icon_file = self.icons_dir / f"{it.uid}.webp"
@@ -510,12 +561,19 @@ class DeepIndexBuilder:
                 cols, rows = it.width, it.height
             else:
                 cols, rows = 1, 1
+            if it.best_price <= 0 and "noFlea" in it.tags:
+                clone_key = ((it.short_name or it.name).strip().lower(), cols, rows)
+                if clone_key in seen_zero_clones:
+                    continue
+                seen_zero_clones.add(clone_key)
             uid_dims[it.uid] = (cols, rows)
+            is_small_sidearm = ("gun" in it.tags or "preset" in it.tags) and cols <= 2 and rows <= 2
             uid_is_equip[it.uid] = bool(
-                any(t in EQUIP_SLOT_TAGS for t in it.tags)
+                (any(t in EQUIP_SLOT_TAGS for t in it.tags) or is_small_sidearm)
                 and (cols != 2 or rows != 2)
                 and it.best_price > 0
                 and "barter" not in it.tags
+                and "container" not in it.tags
             )
             if it.uid in cached_embs:
                 continue
@@ -587,7 +645,14 @@ class DeepIndexBuilder:
         tmp_path = self.index_path.with_suffix(".npz.tmp")
         with tmp_path.open("wb") as fh:
             np.savez_compressed(fh, **save_dict)
-        tmp_path.replace(self.index_path)
+        for attempt in range(5):
+            try:
+                tmp_path.replace(self.index_path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.12)
         logger.info(
             "DINOv2 深度视觉索引构建完成：%d 个尺寸分桶 (%d 条) + 穿戴槽桶 (%d 条) -> %s (%.1f MB)",
             len(runtime_buckets),
