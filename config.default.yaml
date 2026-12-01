@@ -83,3 +83,12 @@ vision:
   max_ocr_per_frame: 8
   # 手动强制精查光标处的快捷键（空字符串表示禁用）
   manual_scan_hotkey: "F2"
+
+update:
+  # 是否启用自动检查更新（托盘菜单一键热更新代码，自动保留本地 data/、.venv/、config.yaml）
+  enabled: true
+  # GitHub 仓库与分支
+  repo: "Jeislu/tkf-price"
+  branch: "main"
+  # 若仓库为私有且通过 ZIP 解压运行，可填 GitHub 只读 Token（或改用 git clone 免密拉取；公开仓库留空即可）
+  github_token: ""

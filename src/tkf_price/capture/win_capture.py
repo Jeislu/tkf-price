@@ -76,6 +76,7 @@ class WindowsCaptureBackend(CaptureBackend):
         # 缓存最近一次有效帧与客户区：DXGI 在画面完全静止时返回 None，必须复用缓存帧而非视作失焦！
         self._last_frame_bgr: np.ndarray | None = None
         self._last_rect_sig: tuple[int, int, int, int] | None = None
+        self._capture_error_streak: int = 0
         # 注意：不在此处（Qt 主线程 STA）初始化 DXGI/GDI，延迟至 VisionWorker 后台线程首次抓帧时初始化，
         # 严格满足 Win32 COM 套间与 GDI ReleaseDC 同线程释放约束！
 
@@ -267,9 +268,11 @@ class WindowsCaptureBackend(CaptureBackend):
                 if frame is not None and frame.size > 0:
                     self._last_frame_bgr = frame
                     self._last_rect_sig = rect_sig
+                    self._capture_error_streak = 0
                     return frame
                 # DXGI 桌面复制在画面无刷新时正常返回 None：复用上一帧，绝不触发清缓存/隐藏悬浮窗！
                 if self._last_frame_bgr is not None and self._last_rect_sig == rect_sig:
+                    self._capture_error_streak = 0
                     return self._last_frame_bgr
                 # 首次抓帧遇到 DXGI None（刚切入完全静止画面），临时用 mss 补一帧底图
                 self._ensure_mss()
@@ -288,12 +291,29 @@ class WindowsCaptureBackend(CaptureBackend):
                 "width": rect.width,
                 "height": rect.height,
             }
-            shot = self._mss.grab(monitor)
-            bgra = np.asarray(shot, dtype=np.uint8)
-            frame = bgra[:, :, :3].copy()
-            self._last_frame_bgr = frame
-            self._last_rect_sig = rect_sig
-            return frame
+            try:
+                shot = self._mss.grab(monitor)
+                bgra = np.asarray(shot, dtype=np.uint8)
+                frame = bgra[:, :, :3].copy()
+                self._last_frame_bgr = frame
+                self._last_rect_sig = rect_sig
+                self._capture_error_streak = 0
+                return frame
+            except Exception as exc:
+                self._capture_error_streak += 1
+                # 高负载单帧偶发 GDI 截屏失败时先复用最近帧防闪烁，连续失败 >=3 次再重建 mss
+                if (
+                    self._capture_error_streak < 3
+                    and self._last_frame_bgr is not None
+                    and self._last_rect_sig == rect_sig
+                ):
+                    return self._last_frame_bgr
+                logger.warning("mss 抓帧异常，尝试重置 mss 句柄: %s", exc)
+                try:
+                    self._mss.close()
+                except Exception:
+                    pass
+                self._mss = None
         return None
 
     def close(self) -> None:

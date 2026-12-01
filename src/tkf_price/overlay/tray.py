@@ -38,6 +38,7 @@ class TrayController:
         on_refresh_prices: Callable[[], None],
         on_toggle_debug: Callable[[bool], None],
         on_quit: Callable[[], None],
+        on_check_update: Callable[[], None] | None = None,
     ) -> None:
         self.tray = QSystemTrayIcon(_create_tray_icon())
         self.tray.setToolTip("塔科夫物价悬浮窗")
@@ -73,6 +74,13 @@ class TrayController:
         refresh_action.triggered.connect(on_refresh_prices)
         menu.addAction(refresh_action)
 
+        self._update_action = QAction("检查并热更新程序", menu)
+        if on_check_update is not None:
+            self._update_action.triggered.connect(on_check_update)
+        else:
+            self._update_action.setEnabled(False)
+        menu.addAction(self._update_action)
+
         debug_action = QAction("显示识别调试框", menu)
         debug_action.setCheckable(True)
         debug_action.toggled.connect(on_toggle_debug)
@@ -93,6 +101,9 @@ class TrayController:
     def update_status(self, text: str) -> None:
         self._status_action.setText(f"状态：{text}")
         self.tray.setToolTip(f"塔科夫物价悬浮窗 - {text}")
+
+    def set_update_hint(self, text: str) -> None:
+        self._update_action.setText(text)
 
     def show_message(self, title: str, message: str, duration_ms: int = 3500) -> None:
         self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, duration_ms)

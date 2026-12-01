@@ -273,6 +273,8 @@ class PriceOverlayWindow(QWidget):
                 logger.warning(
                     "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 失败（系统可能低于 Win10 2004）"
                 )
+            else:
+                logger.info("Win32 鼠标穿透与防自捕 (WDA_EXCLUDEFROMCAPTURE) 已生效 (hwnd=%s)", hwnd)
             self._win32_hwnd = hwnd
         except Exception as exc:
             logger.warning("应用 Win32 鼠标穿透/防自捕属性失败: %s", exc)
@@ -322,6 +324,8 @@ class PriceOverlayWindow(QWidget):
         if self.x() != lx or self.y() != ly or self.width() != lw or self.height() != lh:
             self.setGeometry(lx, ly, lw, lh)
         if not self.isVisible():
+            # 先触发原生 HWND 创建并提前生效 WDA_EXCLUDEFROMCAPTURE，确保首帧显示即防自捕、绝不闪回抓帧！
+            self._apply_win32_clickthrough()
             self.show()
             self._apply_win32_clickthrough()
 

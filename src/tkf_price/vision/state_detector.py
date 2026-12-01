@@ -14,7 +14,7 @@ class InventoryStateDetector:
     2. 要求水平与竖直长直线密度同时达标 (>= 0.0085)，彻底滤除跳蚤市场列表误触发并大幅压低室外跑图误唤醒
     """
 
-    def __init__(self, wake_frames: int = 1, sleep_frames: int = 3) -> None:
+    def __init__(self, wake_frames: int = 1, sleep_frames: int = 4) -> None:
         self.wake_frames = max(1, wake_frames)
         self.sleep_frames = max(1, sleep_frames)
         self._active = False
@@ -30,7 +30,7 @@ class InventoryStateDetector:
         self._positive_streak = 0
         self._negative_streak = 0
 
-    def detect_raw(self, bgr_frame: np.ndarray) -> bool:
+    def detect_raw(self, bgr_frame: np.ndarray, already_active: bool = False) -> bool:
         """单帧毫秒级判定：暗色 UI 面板 + 塔科夫标准格距正交周期峰（兼容战局内白天开包与仓库）。"""
         h, w = bgr_frame.shape[:2]
         if h < 360 or w < 640:
@@ -68,11 +68,13 @@ class InventoryStateDetector:
 
         h_density = float(np.count_nonzero(h_lines)) / h_lines.size
         v_density = float(np.count_nonzero(v_lines)) / v_lines.size
-        return h_density >= 0.0085 and v_density >= 0.0085
+        # 滞回保护：已进入背包界面时略微放宽退出阈值（0.0062 vs 唤醒 0.0085），防止检查物品弹窗/大面积暗窗误关闭悬浮窗
+        min_density = 0.0062 if already_active else 0.0085
+        return h_density >= min_density and v_density >= min_density
 
     def update(self, bgr_frame: np.ndarray) -> bool:
         """带滞回的状态更新，避免单帧抖动导致悬浮窗闪烁。"""
-        detected = self.detect_raw(bgr_frame)
+        detected = self.detect_raw(bgr_frame, already_active=self._active)
         if detected:
             self._positive_streak += 1
             self._negative_streak = 0

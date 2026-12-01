@@ -113,11 +113,20 @@ class VisionConfig:
 
 
 @dataclass
+class UpdateConfig:
+    enabled: bool = True
+    repo: str = "Jeislu/tkf-price"
+    branch: str = "main"
+    github_token: str = ""
+
+
+@dataclass
 class AppConfig:
     game: GameConfig = field(default_factory=GameConfig)
     data: DataConfig = field(default_factory=DataConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
+    update: UpdateConfig = field(default_factory=UpdateConfig)
 
 
 def _merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -151,6 +160,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     data_d = raw.get("data") or {}
     disp_d = raw.get("display") or {}
     vis_d = raw.get("vision") or {}
+    upd_d = raw.get("update") or {}
     if not isinstance(game_d, dict):
         game_d = {}
     if not isinstance(data_d, dict):
@@ -159,6 +169,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         disp_d = {}
     if not isinstance(vis_d, dict):
         vis_d = {}
+    if not isinstance(upd_d, dict):
+        upd_d = {}
     tiers_d = disp_d.get("tiers") if isinstance(disp_d.get("tiers"), dict) else {}
     colors_d = disp_d.get("colors") if isinstance(disp_d.get("colors"), dict) else {}
     badges_d = disp_d.get("badges") if isinstance(disp_d.get("badges"), dict) else {}
@@ -183,5 +195,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         ),
         vision=VisionConfig(
             **{k: v for k, v in vis_d.items() if k in VisionConfig.__annotations__}
+        ),
+        update=UpdateConfig(
+            **{k: v for k, v in upd_d.items() if k in UpdateConfig.__annotations__}
         ),
     )

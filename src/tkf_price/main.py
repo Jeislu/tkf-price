@@ -24,6 +24,7 @@ from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import TarkovApiClient
 from tkf_price.overlay.renderer import PriceOverlayWindow
 from tkf_price.overlay.tray import TrayController
+from tkf_price.updater import apply_hot_update, check_for_updates, relaunch_current_process
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline
 
@@ -74,6 +75,24 @@ def _acquire_single_instance_mutex() -> bool:
         return True
     except Exception:
         return True
+
+
+def _release_single_instance_mutex() -> None:
+    """热更新重启前释放单实例互斥锁，确保新拉起的进程不会被误判为重复启动。"""
+    global _MUTEX_HANDLE
+    if sys.platform != "win32" or not _MUTEX_HANDLE:
+        return
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(_MUTEX_HANDLE)
+    except Exception:
+        pass
+    finally:
+        _MUTEX_HANDLE = None
 
 
 def _configure_logging(log_dir: Path) -> Path:
@@ -190,13 +209,23 @@ class VisionWorker(QObject):
 
 
 class TarkovPriceApp(QObject):
-    """组装数据库、自动物价同步、视觉线程、悬浮窗与系统托盘。"""
+    """组装数据库、自动物价同步、视觉线程、悬浮窗、系统托盘与热更新。"""
 
     sync_finished = Signal(str)  # 后台物价刷新完成后通知 Qt 主线程刷新托盘状态
+    update_notice = Signal(str, str, str)  # (title, body, tray_menu_label)
+    update_restart_ready = Signal(str)  # 代码热更新完成后触发主线程安全重启生效
 
-    def __init__(self, cfg: AppConfig) -> None:
+    def __init__(self, cfg: AppConfig, config_path: str | None = None) -> None:
         super().__init__()
         self.cfg = cfg
+        self._config_path = config_path
+        self._config_file = (
+            Path(config_path) if config_path else (_runtime_app_dir() / "config.yaml")
+        )
+        self._config_mtime = (
+            self._config_file.stat().st_mtime if self._config_file.exists() else 0.0
+        )
+        self._hot_reload_ticks = 0
         data_dir = cfg.data.resolved_data_dir()
         _configure_logging(data_dir)
         self.db = PriceDatabase(data_dir / "tarkov_prices.db", mode=cfg.game.mode)
@@ -221,6 +250,7 @@ class TarkovPriceApp(QObject):
         self._data_dir = data_dir
         self._sync_lock = threading.Lock()
         self._reload_lock = threading.Lock()
+        self._update_lock = threading.Lock()
         # 使用极小负值初始化，防止 Windows 刚开机 < 120s 时首次手动刷新误判冷却中
         self._last_sync_attempt_ts = -1e9
         self._paused = False
@@ -242,6 +272,8 @@ class TarkovPriceApp(QObject):
         self.worker_thread.started.connect(self.worker.run_loop)
         self.worker.frame_ready.connect(self._on_frame_ready)
         self.sync_finished.connect(self._on_sync_finished)
+        self.update_notice.connect(self._on_update_notice)
+        self.update_restart_ready.connect(self._on_update_restart_ready)
 
         self.tray = TrayController(
             initial_mode=cfg.game.mode,
@@ -250,6 +282,7 @@ class TarkovPriceApp(QObject):
             on_refresh_prices=lambda: self.trigger_background_price_sync(manual=True),
             on_toggle_debug=self._on_toggle_debug,
             on_quit=self.shutdown,
+            on_check_update=self.trigger_hot_update,
         )
         self._update_tray_status()
 
@@ -257,6 +290,10 @@ class TarkovPriceApp(QObject):
         self.refresh_timer = QTimer()
         self.refresh_timer.setSingleShot(True)
         self.refresh_timer.timeout.connect(self._on_scheduled_refresh)
+
+        # 配置与索引不停机热重载定时器（每 5 秒检查 config.yaml 变更，每 30 秒检查新视觉索引）
+        self.hot_reload_timer = QTimer()
+        self.hot_reload_timer.timeout.connect(self._on_hot_reload_tick)
 
     def _schedule_next_refresh(self) -> None:
         base_sec = max(10, self.cfg.data.price_refresh_minutes) * 60.0
@@ -278,6 +315,9 @@ class TarkovPriceApp(QObject):
         threading.Thread(target=_warm_models, daemon=True).start()
         self.worker_thread.start()
         self._schedule_next_refresh()
+        self.hot_reload_timer.start(5000)
+        # 启动后静默在后台检测是否有新代码版本（超时 4s，断网零影响）
+        threading.Thread(target=self._check_updates_silently, daemon=True).start()
 
         if self.icon_index.total_indexed == 0:
             msg = "未检测到本地视觉索引 (data/icon_index.npz)，请先运行一次 tkf-sync.exe 完成首次图标与物价初始化。"
@@ -448,8 +488,150 @@ class TarkovPriceApp(QObject):
 
         threading.Thread(target=_job, daemon=True).start()
 
-    def shutdown(self) -> None:
+    def _on_hot_reload_tick(self) -> None:
+        """每 5 秒检测 config.yaml 修改并即时热生效；每 30 秒顺带检查新生成的视觉索引。"""
+        self._hot_reload_ticks += 1
+        self._try_hot_reload_config()
+        if self._hot_reload_ticks % 6 == 0:
+            self._try_reload_icon_index()
+
+    def _try_hot_reload_config(self) -> None:
+        if not self._config_file.exists():
+            return
+        try:
+            cur_mtime = self._config_file.stat().st_mtime
+        except OSError:
+            return
+        if cur_mtime <= self._config_mtime + 1e-6:
+            return
+        try:
+            new_cfg = load_config(self._config_path)
+            self._config_mtime = cur_mtime
+            old_mode = self.cfg.game.mode
+            self.cfg = new_cfg
+            self.overlay.display_cfg = new_cfg.display
+            self.pipeline.cfg = new_cfg
+            self.pipeline.grid_detector.resolution_preset = new_cfg.game.resolution
+            self.pipeline.grid_detector.cell_px_override = new_cfg.game.cell_px_override
+            self.pipeline.cache.stable_frames_required = max(1, new_cfg.vision.stable_frames_required)
+            self.worker.cfg = new_cfg
+            if new_cfg.game.mode != old_mode:
+                self.db.reload(new_cfg.game.mode)
+            self.worker.request_reset()
+            self.overlay.update()
+            self._update_tray_status(extra="配置已热重载")
+            self.tray.show_message("配置热更新", "检测到 config.yaml 修改，新设置已无需重启立即生效。", duration_ms=2500)
+            logger.info("检测到 config.yaml 变更，已完成不停机热重载")
+        except Exception as exc:
+            logger.warning("热重载 config.yaml 失败（继续沿用旧配置）: %s", exc)
+
+    def _check_updates_silently(self) -> None:
+        if not self.cfg.update.enabled:
+            return
+        try:
+            res = check_for_updates(
+                app_dir=_runtime_app_dir(),
+                data_dir=self._data_dir,
+                timeout_sec=4.0,
+                force_if_unknown=False,
+                repo=self.cfg.update.repo,
+                branch=self.cfg.update.branch,
+                github_token=self.cfg.update.github_token,
+            )
+            if res.has_update and res.short_remote:
+                logger.info("检测到新版本: %s (%s)", res.short_remote, res.remote_message)
+                self.update_notice.emit(
+                    "发现新版本",
+                    f"检测到最新版本 {res.short_remote}（{res.remote_message[:40]}），右键托盘点击「发现新版本」即可一键热更新并自动重启生效。",
+                    f"发现新版本 {res.short_remote}（点击热更新）",
+                )
+        except Exception:
+            pass
+
+    def trigger_hot_update(self) -> None:
+        """托盘菜单一键热更新代码（保留 data/、.venv/、config.yaml），完成后自动无缝重启生效。"""
+        if not self._update_lock.acquire(blocking=False):
+            self.tray.show_message("正在更新", "热更新任务正在后台进行中，请稍候...", duration_ms=2000)
+            return
+
+        self.tray.show_message("检查更新", "正在检查最新版本...", duration_ms=2000)
+
+        def _job() -> None:
+            try:
+                ucfg = self.cfg.update
+                chk = check_for_updates(
+                    app_dir=_runtime_app_dir(),
+                    data_dir=self._data_dir,
+                    timeout_sec=6.0,
+                    force_if_unknown=True,
+                    repo=ucfg.repo,
+                    branch=ucfg.branch,
+                    github_token=ucfg.github_token,
+                )
+                if chk.error:
+                    self.update_notice.emit("检查更新失败", chk.error, "检查并热更新程序")
+                    return
+                if not chk.has_update:
+                    self.update_notice.emit(
+                        "已是最新版本",
+                        f"当前代码已是最新 ({chk.short_remote})，无需更新。",
+                        "检查并热更新程序",
+                    )
+                    return
+
+                self.update_notice.emit(
+                    "正在热更新",
+                    f"发现新版本 {chk.short_remote}，正在下载并增量替换代码（保留本地物价与索引）...",
+                    "正在下载热更新...",
+                )
+                applied = apply_hot_update(
+                    app_dir=_runtime_app_dir(),
+                    data_dir=self._data_dir,
+                    target_sha=chk.remote_sha,
+                    repo=ucfg.repo,
+                    branch=ucfg.branch,
+                    github_token=ucfg.github_token,
+                )
+                if not applied.updated:
+                    self.update_notice.emit("更新提示", applied.message, "检查并热更新程序")
+                    return
+                self.update_restart_ready.emit(applied.new_sha or chk.remote_sha)
+            except Exception as exc:
+                logger.warning("热更新失败: %s", exc)
+                self.update_notice.emit("热更新失败", f"下载或应用更新失败：{exc}", "检查并热更新程序")
+            finally:
+                self._update_lock.release()
+
+        threading.Thread(target=_job, daemon=True).start()
+
+    def _on_update_notice(self, title: str, body: str, menu_label: str) -> None:
+        if menu_label:
+            self.tray.set_update_hint(menu_label)
+        if body:
+            self.tray.show_message(title, body, duration_ms=4000)
+
+    def _on_update_restart_ready(self, new_sha: str) -> None:
+        short = new_sha[:7] if new_sha else "latest"
+        logger.info("热更新完成 (%s)，正在释放互斥锁并自动重启生效...", short)
+        self.tray.show_message("热更新完成", f"已更新至 {short}，正在自动重启生效...", duration_ms=2000)
+        self.shutdown(quit_app=False)
+        _release_single_instance_mutex()
+        try:
+            relaunch_current_process()
+        except Exception as exc:
+            logger.exception("自动重启失败: %s", exc)
+            _show_win_dialog(
+                "热更新已完成",
+                f"代码已成功更新至 {short}，但自动重启未成功（{exc}）。\n请手动重新双击 一键启动.bat 启动新版。",
+                is_error=False,
+            )
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def shutdown(self, quit_app: bool = True) -> None:
         self.refresh_timer.stop()
+        self.hot_reload_timer.stop()
         self.worker.stop()
         self.worker_thread.quit()
         if not self.worker_thread.wait(3500):
@@ -457,9 +639,10 @@ class TarkovPriceApp(QObject):
             self.worker_thread.terminate()
             self.worker_thread.wait(1000)
         self.overlay.close()
-        app = QApplication.instance()
-        if app is not None:
-            app.quit()
+        if quit_app:
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -501,7 +684,7 @@ def main(argv: list[str] | None = None) -> int:
 
         app = QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
-        runtime = TarkovPriceApp(cfg)
+        runtime = TarkovPriceApp(cfg, config_path=args.config)
         runtime.start()
         return app.exec()
     except Exception as exc:

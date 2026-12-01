@@ -91,10 +91,10 @@ class HybridVisionPipeline:
         t0 = time.perf_counter()
         now = now_ts if now_ts is not None else time.monotonic()
 
-        # 极速静态帧判定（<1.5ms）：使用 40×24 细粒度分块最大像素差（每块约 48×45px < 1 格），
-        # 并校验已缓存可堆叠格子的右下角数字指纹：
-        # 1) 画面静态且无待补齐任务 -> 直接复用结果（~1.2ms）
-        # 2) 画面静态但有渐进 OCR 待补齐 -> 复用 _last_grid_out 跳过 135ms 网格检测，仅跑预算内 OCR（~35ms）！
+        # 极速静态帧判定（<1.5ms）：按网格面板区域计算 40×24 分块像素差，并屏蔽鼠标指针邻域与非网格区（如左侧 3D 人物呼吸动画），
+        # 同时检测全局大幅变化（如打开新容器弹窗、按 Tab 切回 3D 战局）及可堆叠格右下角数字变动：
+        # 1) 所有物品格静态且无待补齐任务 -> 直接 1.2ms 锁定复用，零闪烁、零重识别！
+        # 2) 物品格静态但有渐进 OCR 待补齐 -> 复用 _last_grid_out 跳过网格重检，仅补跑预算内 OCR！
         thumb = cv2.resize(bgr_frame, (160, 96), interpolation=cv2.INTER_AREA).astype(np.int16)
         pixels_static = False
         if (
@@ -105,9 +105,35 @@ class HybridVisionPipeline:
         ):
             abs_diff = np.abs(thumb - self._last_frame_thumb).astype(np.float32)
             block_diff = cv2.resize(abs_diff, (40, 24), interpolation=cv2.INTER_AREA)
-            if float(np.max(block_diff)) < 1.8 and not self.cache.any_stack_corner_changed(
-                bgr_frame
-            ):
+            # 屏蔽当前与上一帧鼠标指针周围的小区域（避免玩家仅移动光标就触发整屏重检！）
+            fh_s, fw_s = bgr_frame.shape[:2]
+            for cpos in (cursor_pos, self._last_cursor):
+                if cpos is not None and fw_s > 0 and fh_s > 0:
+                    bx = int(round(cpos[0] * 40.0 / fw_s))
+                    by = int(round(cpos[1] * 24.0 / fh_s))
+                    block_diff[max(0, by - 1) : min(24, by + 2), max(0, bx - 1) : min(40, bx + 2)] = 0.0
+
+            grid_changed = False
+            global_changed_ratio = float(np.mean(block_diff > 4.0))
+            if global_changed_ratio > 0.05:
+                grid_changed = True
+            elif self._last_grid_out is not None and self._last_grid_out.regions:
+                # 仅在已检出的网格面板范围内检查精细块差，避免左侧 3D 角色待机动画/背景雨滴误触发重检
+                reg_mask = np.zeros((24, 40), dtype=bool)
+                for reg in self._last_grid_out.regions:
+                    rx0 = max(0, int(reg.x * 40 / max(1, fw_s)))
+                    ry0 = max(0, int(reg.y * 24 / max(1, fh_s)))
+                    rx1 = min(40, int((reg.x + reg.w) * 40 / max(1, fw_s)) + 1)
+                    ry1 = min(24, int((reg.y + reg.h) * 24 / max(1, fh_s)) + 1)
+                    reg_mask[ry0:ry1, rx0:rx1] = True
+                max_reg_diff = float(np.max(block_diff[reg_mask])) if np.any(reg_mask) else float(np.max(block_diff))
+                if max_reg_diff >= 2.2:
+                    grid_changed = True
+            else:
+                if float(np.max(block_diff)) >= 2.0:
+                    grid_changed = True
+
+            if not grid_changed and not self.cache.any_stack_corner_changed(bgr_frame):
                 pixels_static = True
 
         is_static_frame = (
@@ -190,6 +216,14 @@ class HybridVisionPipeline:
 
             status, cached = self.cache.check_cell(cell, crop)
             if status == "hit" and cached is not None:
+                results.append(cached)
+                continue
+            if status == "refresh_stack" and cached is not None:
+                # 物品本身未移动，仅原地刷新堆叠数量，绝不清空价签导致闪烁！
+                if cached.item is not None and cached.item.stack_max_size > 1 and self.ocr.enabled:
+                    new_cnt = self.ocr.read_stack_count(crop, max_stack=cached.item.stack_max_size)
+                    cached.stack_count = new_cnt
+                    self.cache.update_stack_count(cell, new_cnt)
                 results.append(cached)
                 continue
             if status == "unstable":
@@ -328,6 +362,15 @@ class HybridVisionPipeline:
                 if defer_cache:
                     has_pending_work = True
                     self.cache.store_pending_visual(cell, visual_cands)
+                    # 本帧 OCR 预算已满、下帧即可完成精读的低置信度结果，先静默等待 1 帧，杜绝屏幕上先闪 "?" 再跳回正确价格！
+                    if rec.is_low_confidence:
+                        rec = RecognitionResult(
+                            cell=replace(cell, is_searching=True),
+                            item=None,
+                            confidence=0.0,
+                            is_low_confidence=True,
+                            matched_via="searching",
+                        )
                 else:
                     # 仅在格子最终确认后读取可堆叠数量，杜绝延迟格反复调用 read_stack_count
                     if rec.item is not None and rec.item.stack_max_size > 1 and self.ocr.enabled:
@@ -338,6 +381,11 @@ class HybridVisionPipeline:
                 results[slot_idx] = rec
 
         final_results: list[RecognitionResult] = [r for r in results if r is not None]
+        # 反闪烁保活：仅把本帧已产出有效物品的格子视为“占位”，避免单帧误合并出的 unstable 空框挤掉原地静止未动的已锁存价签！
+        confirmed_present_cells = [r.cell for r in final_results if r.item is not None]
+        recovered = self.cache.recover_stationary_missing_cells(bgr_frame, confirmed_present_cells)
+        if recovered:
+            final_results.extend(recovered)
         self.cache.prune_stale()
 
         # 方案 C：悬停精查兜底（低置信度自动触发，或手动快捷键强制触发）

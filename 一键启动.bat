@@ -34,7 +34,7 @@ echo.
 echo 使用提示：
 echo   1. 请将《逃离塔科夫》画面模式设为「无边框窗口」
 echo   2. 程序运行在右下角系统托盘（若被折叠请点折叠小箭头），右键托盘图标可：
-echo      切换显示 / 切换 PvE 与 PvP / 刷新物价 / 退出程序
+echo      切换显示 / 切换 PvE 与 PvP / 刷新物价 / 一键热更新 / 退出程序
 echo   3. 鼠标悬停物品可自动精查，按 F2 可手动强制精查光标处物品
 echo   4. 如需排查问题，运行日志位于：data\tkf_price.log
 echo.
@@ -154,6 +154,7 @@ echo [安装完成] 本地环境已就绪！
 echo.
 
 :source_check_data
+if exist "%PY_EXE%" "%PY_EXE%" -m tkf_price.updater --auto
 if exist "%~dp0data\icon_index.npz" if exist "%~dp0data\tarkov_prices.db" goto :source_launch
 
 echo [首次同步] 正在同步最新 PvE 中文物价与物品图标索引...
@@ -169,7 +170,7 @@ echo.
 echo 使用提示：
 echo   1. 请将《逃离塔科夫》画面模式设为「无边框窗口」
 echo   2. 程序运行在右下角系统托盘（若被折叠请点折叠小箭头），右键托盘图标可：
-echo      切换显示 / 切换 PvE 与 PvP / 刷新物价 / 退出程序
+echo      切换显示 / 切换 PvE 与 PvP / 刷新物价 / 一键热更新 / 退出程序
 echo   3. 鼠标悬停物品可自动精查，按 F2 可手动强制精查光标处物品
 echo   4. 如需排查问题，运行日志位于：data\tkf_price.log
 echo.

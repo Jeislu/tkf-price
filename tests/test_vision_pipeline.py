@@ -786,6 +786,59 @@ def test_grid_detector_popup_zorder_blocks_background_swallowing() -> None:
         assert hits[0].cols == 1 and hits[0].rows == 1, f"Popup item merged into background: {hits[0]}"
 
 
+def test_anti_flicker_cache_survives_jitter_hover_glow_pill_and_grid_blink() -> None:
+    """回归测试：验证静止物品在坐标微抖、鼠标悬停高亮、左下角价签自捕、网格单帧漏检下零闪烁，且拖走物品立刻清除不留幽灵标。"""
+    from tkf_price.models import GridCellBox, RecognitionResult
+    from tkf_price.vision.frame_cache import CellFrameCache
+
+    cache = CellFrameCache(stable_frames_required=1)
+    sp = _make_sprite(1, 1, "medkit")
+    canvas = Image.new("RGB", (300, 300), (20, 22, 25))
+    x, y, w, h = _paste_item(canvas, 60, 60, 0, 0, sp, cell_px=63)
+    frame_bgr = cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR)
+    crop = frame_bgr[y : y + h, x : x + w].copy()
+
+    cell0 = GridCellBox(x=x, y=y, w=w, h=h, cols=1, rows=1)
+    med = ItemRecord(uid="medkit", name="Salewa急救包", short_name="大血包", best_price=36_000, best_source=PriceSource.FLEA)
+
+    cache.begin_frame()
+    st, _ = cache.check_cell(cell0, crop)
+    assert st == "need_recognize"
+    cache.store(RecognitionResult(cell=cell0, item=med, confidence=0.92, is_low_confidence=False, matched_via="icon"))
+
+    # 1) 坐标微抖跨越 //4 边界 (60 -> 63 -> 64) 必须 100% 命中锁存缓存
+    cache.begin_frame()
+    st_jit, res_jit = cache.check_cell(GridCellBox(x=x + 4, y=y - 2, w=w, h=h, cols=1, rows=1), crop)
+    assert st_jit == "hit" and res_jit is not None and res_jit.item.uid == "medkit"
+
+    # 2) 模拟塔科夫鼠标悬停整体亮度抬升 (+24) -> 光照不变结构匹配必须保持 hit，绝不重识别闪烁！
+    hover_crop = np.clip(crop.astype(np.int16) + 24, 0, 255).astype(np.uint8)
+    cache.begin_frame()
+    st_hov, res_hov = cache.check_cell(cell0, hover_crop)
+    assert st_hov == "hit" and res_hov is not None and res_hov.item.uid == "medkit"
+
+    # 3) 模拟极端驱动左下角叠加层价签胶囊自捕 -> 屏蔽左下角指纹必须保持 hit！
+    pill_crop = crop.copy()
+    pill_crop[int(h * 0.74) :, : int(w * 0.62)] = (30, 220, 255)
+    cache.begin_frame()
+    st_pill, res_pill = cache.check_cell(cell0, pill_crop)
+    assert st_pill == "hit" and res_pill is not None and res_pill.item.uid == "medkit"
+
+    # 4) 网格检测单帧漏检该格，但原地像素仍是同一物品 -> recover_stationary_missing_cells 必须原地保活零消失！
+    cache.begin_frame()
+    recovered = cache.recover_stationary_missing_cells(frame_bgr, present_cells=[])
+    assert len(recovered) == 1 and recovered[0].item is not None and recovered[0].item.uid == "medkit"
+
+    # 5) 玩家将物品拖走（格子变回均匀暗底）-> 必须立刻失效，绝不残留幽灵价签！
+    empty_frame = frame_bgr.copy()
+    empty_frame[y + 1 : y + h - 1, x + 1 : x + w - 1] = (20, 22, 25)
+    cache.begin_frame()
+    assert cache.recover_stationary_missing_cells(empty_frame, present_cells=[]) == []
+    st_empty, _ = cache.check_cell(cell0, empty_frame[y : y + h, x : x + w])
+    assert st_empty != "hit"
+
+
+
 
 
 
