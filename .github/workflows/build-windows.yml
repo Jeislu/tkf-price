@@ -9,6 +9,9 @@ on:
 jobs:
   build-windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,11 +24,15 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv venv --python 3.12
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          uv venv --clear --python 3.12
           uv pip install -e ".[windows]" pyinstaller
 
       - name: Build Windows executables with PyInstaller
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           .venv\Scripts\pyinstaller.exe --noconfirm --clean --onedir --windowed `
             --name tkf-price `
             --add-data "config.default.yaml;." `
@@ -33,6 +40,7 @@ jobs:
             --collect-all onnxruntime `
             --collect-all comtypes `
             --collect-all dxcam `
+            --collect-all mss `
             src/tkf_price/main.py
           .venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --console `
             --name tkf-sync `
@@ -43,8 +51,22 @@ jobs:
           Copy-Item "一键启动.bat" dist\tkf-price\
           Copy-Item "一键更新物价与图标.bat" dist\tkf-price\
 
-      - name: Package zip artifact
-        run: Compress-Archive -Path dist\tkf-price\* -DestinationPath tkf-price-windows-x64.zip
+      - name: Package UTF-8 zip artifact and verify Chinese batch scripts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $srcDir = (Resolve-Path 'dist\tkf-price').Path
+          $zipPath = Join-Path (Get-Location).Path 'tkf-price-windows-x64.zip'
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $srcDir,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false,
+            [System.Text.Encoding]::UTF8
+          )
+          .venv\Scripts\python.exe -c "import zipfile; z = zipfile.ZipFile('tkf-price-windows-x64.zip'); infos = {i.filename: i for i in z.infolist()}; assert '一键启动.bat' in infos and '一键更新物价与图标.bat' in infos; assert all((infos[k].flag_bits & 0x800) != 0 for k in ('一键启动.bat', '一键更新物价与图标.bat')); assert all(b'\r\n' in z.read(k) and b'\n' not in z.read(k).replace(b'\r\n', b'') for k in ('一键启动.bat', '一键更新物价与图标.bat')); print('ZIP UTF-8 & CRLF verified OK')"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

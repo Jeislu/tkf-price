@@ -106,6 +106,9 @@ class PriceDatabase:
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     (f"last_synced_at:{target_mode}", payload.synced_at),
                 )
+            # 若外部 tkf-sync.exe 刚刚更新了 SQLite，此处 304 也需重新加载磁盘最新数据到内存
+            if target_mode == self.mode:
+                self.reload(self.mode)
             return self.item_count
 
         with self._connect() as conn:

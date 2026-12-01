@@ -342,3 +342,113 @@ def test_grid_detector_multi_pocket_dark_gap_splitting() -> None:
         hits = [b for b in out.items if b.x <= cx <= b.x + b.w and b.y <= cy <= b.y + b.h]
         assert len(hits) == 1, f"Missing or duplicated multi-pocket item at ({cx}, {cy}), found={hits}"
 
+
+def test_ocr_strips_leading_hotkey_digit_only_before_cjk() -> None:
+    """回归测试 P2-2：剥离快捷栏绑定数字前导（如 5止痛药 -> 止痛药），不误伤 7N39/6B47/314神秘。"""
+    from tkf_price.vision.ocr_engine import OcrEngine
+
+    assert OcrEngine._fix_shortname_typos("5止痛药") == "止痛药"
+    assert OcrEngine._fix_shortname_typos("4止血剂") == "止血剂"
+    assert OcrEngine._fix_shortname_typos("6绷带") == "绷带"
+    assert OcrEngine._fix_shortname_typos("314神秘") == "314神秘"
+    assert OcrEngine._fix_shortname_typos("7N39") == "7N39"
+    assert OcrEngine._fix_shortname_typos("6B47") == "6B47"
+    assert OcrEngine._fix_shortname_typos("1GPhone") == "1GPhone"
+    assert OcrEngine._fix_shortname_typos("0.2BTC") == "0.2BTC"
+
+
+def test_pipeline_suppresses_contradicted_and_low_conf_red_fallbacks(tmp_path: Path) -> None:
+    """回归测试 P0-3：强 OCR 矛盾、低置信度视觉孪生大红钥匙及 2×1 USEC 狗牌槽绝不误报高价。"""
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "p.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(uid="everclear", name="Everclear两级净水器", short_name="Everclear", width=2, height=2, best_price=1_180_000, best_source=PriceSource.FLEA),
+                ItemRecord(uid="marked_key", name="废弃工厂符号钥匙", short_name="符号钥匙", width=1, height=1, best_price=23_310_000, best_source=PriceSource.FLEA),
+                ItemRecord(uid="usec_fig", name="USEC干员玩偶", short_name="USEC", width=1, height=2, tags=["barter"], best_price=103_000, best_source=PriceSource.FLEA),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-01",
+        ),
+        mode="pve",
+    )
+
+    class _FixedOcr(OcrEngine):
+        def __init__(self, text: str, conf: float) -> None:
+            super().__init__(enabled=True)
+            self._t = text
+            self._c = conf
+
+        def read_short_name(self, bgr_crop: np.ndarray, cols: int = 1, rows: int = 1) -> tuple[str, float]:
+            return self._t, self._c
+
+    dummy_crop = np.zeros((126, 126, 3), dtype=np.uint8)
+    idx = IconIndex({})
+
+    # 1) 强 OCR 读出 "Commando" 与视觉 top1 "Everclear" (118万) 矛盾 -> 必须抑制，不得误报大红！
+    p1 = HybridVisionPipeline(cfg=cfg, db=db, icon_index=idx, ocr=_FixedOcr("Commando", 0.85))
+    rec1, _, _ = p1._finalize_cell_recognition(
+        cell=GridCellBox(x=0, y=0, w=126, h=126, cols=2, rows=2),
+        bgr_crop=dummy_crop,
+        visual_cands=[
+            VisualCandidate(
+                uid="everclear",
+                score=0.44,
+                color_score=0.44,
+                edge_score=0.44,
+                rotated=False,
+                has_visual_twin=False,
+                twin_uids=(),
+            )
+        ],
+        allow_ocr=True,
+    )
+    assert rec1.item is None and rec1.is_low_confidence is True
+
+    # 2) 无 OCR 时低置信度视觉孪生 2331万 符号钥匙 -> 必须抑制，留待悬停精查！
+    p2 = HybridVisionPipeline(cfg=cfg, db=db, icon_index=idx, ocr=_FixedOcr("", 0.0))
+    rec2, _, _ = p2._finalize_cell_recognition(
+        cell=GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1),
+        bgr_crop=dummy_crop[:63, :63],
+        visual_cands=[
+            VisualCandidate(
+                uid="marked_key",
+                score=0.68,
+                color_score=0.68,
+                edge_score=0.68,
+                rotated=False,
+                has_visual_twin=True,
+                twin_uids=("marked_key",),
+            )
+        ],
+        allow_ocr=True,
+    )
+    assert rec2.item is None and rec2.is_low_confidence is True
+
+    # 3) 左侧 2×1 USEC 狗牌槽 -> 绝不匹配成 1×2 USEC 干员玩偶 (10.3万)
+    p3 = HybridVisionPipeline(cfg=cfg, db=db, icon_index=idx, ocr=_FixedOcr("USEC", 0.92))
+    rec3, _, _ = p3._finalize_cell_recognition(
+        cell=GridCellBox(x=0, y=0, w=126, h=63, cols=2, rows=1),
+        bgr_crop=dummy_crop[:63, :],
+        visual_cands=[
+            VisualCandidate(
+                uid="usec_fig",
+                score=0.50,
+                color_score=0.50,
+                edge_score=0.50,
+                rotated=True,
+                has_visual_twin=False,
+                twin_uids=(),
+            )
+        ],
+        allow_ocr=True,
+    )
+    assert rec3.item is None
+
+

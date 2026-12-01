@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import logging
 import random
 import sys
 import threading
 import time
+import traceback
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -15,7 +17,7 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from tkf_price.capture.base import CaptureBackend
-from tkf_price.config import AppConfig, load_config
+from tkf_price.config import AppConfig, _runtime_app_dir, load_config
 from tkf_price.data.icon_index import IconIndex
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import TarkovApiClient
@@ -25,14 +27,49 @@ from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline
 
 logger = logging.getLogger(__name__)
+_SINGLE_INSTANCE_MUTEX_NAME = "Local\\tkf-price-overlay-single-instance"
+_ERROR_ALREADY_EXISTS = 183
+_MUTEX_HANDLE: int | None = None
 
 
-def _configure_logging(log_dir: Path) -> None:
+def _show_win_dialog(title: str, message: str, is_error: bool = True) -> None:
+    """Windows --windowed / pythonw.exe 模式下通过原生弹窗向用户反馈启动错误或重复启动提示。"""
+    if sys.platform != "win32":
+        return
+    try:
+        flags = 0x10 if is_error else 0x40  # MB_ICONERROR | MB_ICONINFORMATION
+        ctypes.windll.user32.MessageBoxW(0, message, title, flags)
+    except Exception:
+        pass
+
+
+def _acquire_single_instance_mutex() -> bool:
+    """获取 Windows 命名互斥锁，防止用户多次双击启动重叠双悬浮窗与竞争 DXGI 截屏。"""
+    global _MUTEX_HANDLE
+    if sys.platform != "win32":
+        return True
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX_NAME)
+        last_err = ctypes.get_last_error()
+        if not handle:
+            return True
+        if last_err == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return False
+        _MUTEX_HANDLE = int(handle)
+        return True
+    except Exception:
+        return True
+
+
+def _configure_logging(log_dir: Path) -> Path:
     """同时支持命令行输出与 Windows --windowed 打包版滚动日志文件（避免 stdout=None 丢失报错）。"""
     log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "tkf_price.log"
     handlers: list[logging.Handler] = [
         RotatingFileHandler(
-            log_dir / "tkf_price.log",
+            log_path,
             maxBytes=2 * 1024 * 1024,
             backupCount=3,
             encoding="utf-8",
@@ -47,6 +84,7 @@ def _configure_logging(log_dir: Path) -> None:
         handlers=handlers,
         force=True,
     )
+    return log_path
 
 
 class VisionWorker(QObject):
@@ -149,7 +187,9 @@ class TarkovPriceApp(QObject):
         _configure_logging(data_dir)
         self.db = PriceDatabase(data_dir / "tarkov_prices.db", mode=cfg.game.mode)
         self.api = TarkovApiClient(cfg.data)
-        self.icon_index = IconIndex.load(data_dir / "icon_index.npz")
+        idx_path = data_dir / "icon_index.npz"
+        self.icon_index = IconIndex.load(idx_path)
+        self._icon_index_mtime = idx_path.stat().st_mtime if idx_path.exists() else 0.0
 
         self.pipeline = HybridVisionPipeline(
             cfg=cfg,
@@ -236,15 +276,22 @@ class TarkovPriceApp(QObject):
         self.tray.update_status(base)
 
     def _try_reload_icon_index(self) -> None:
-        """若用户事后运行了 tkf-sync.exe 生成 icon_index.npz，允许热加载无需重启。"""
+        """若用户事后运行了 tkf-sync.exe / 一键更新物价与图标.bat 生成或更新了 icon_index.npz，允许热加载无需重启。"""
         idx_path = self._data_dir / "icon_index.npz"
-        if self.icon_index.total_indexed == 0 and idx_path.exists():
+        if not idx_path.exists():
+            return
+        try:
+            cur_mtime = idx_path.stat().st_mtime
+        except OSError:
+            return
+        if self.icon_index.total_indexed == 0 or cur_mtime > self._icon_index_mtime + 1e-6:
             reloaded = IconIndex.load(idx_path)
             if reloaded.total_indexed > 0:
                 self.icon_index = reloaded
                 self.pipeline.icon_index = reloaded
+                self._icon_index_mtime = cur_mtime
                 self.worker.request_reset()
-                logger.info("检测到新生成的视觉索引并已热加载 (%d 条)", reloaded.total_indexed)
+                logger.info("检测到新增/更新的视觉索引并已热加载 (%d 条)", reloaded.total_indexed)
 
     def _on_sync_finished(self, note: str) -> None:
         self._try_reload_icon_index()
@@ -315,6 +362,9 @@ class TarkovPriceApp(QObject):
                     logger.info("后台物价刷新成功 (%s, %d 条)", mode.upper(), len(payload.items))
                     self.sync_finished.emit("已更新")
                 else:
+                    # 即使远端返回 304，若外部脚本刚更新过本地 SQLite/图标索引，手动刷新也应重置缓存立刻生效
+                    if manual:
+                        self.worker.request_reset()
                     self.sync_finished.emit("最新")
             except Exception as exc:
                 logger.warning("后台物价刷新失败，继续使用本地缓存: %s", exc)
@@ -339,20 +389,55 @@ class TarkovPriceApp(QObject):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="逃离塔科夫纯视觉物品价值悬浮窗")
-    parser.add_argument("--config", default=None, help="自定义 config.yaml 路径")
-    parser.add_argument("--mode", choices=["pvp", "pve"], default=None, help="游戏模式")
-    args = parser.parse_args(argv)
+    # 尽早初始化日志文件与全局未捕获异常钩子，确保 --windowed / pythonw.exe 下任何启动错误都留痕并弹窗提醒
+    early_log_path = _configure_logging(_runtime_app_dir() / "data")
 
-    cfg = load_config(args.config)
-    if args.mode:
-        cfg.game.mode = args.mode
+    def _handle_uncaught(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        logger.critical("未捕获异常导致程序退出:\n%s", tb_text)
+        _show_win_dialog(
+            "tkf-price 运行异常",
+            f"程序运行遇到异常并已停止：\n{exc_value}\n\n详细日志已保存至：\n{early_log_path}",
+            is_error=True,
+        )
 
-    app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
-    runtime = TarkovPriceApp(cfg)
-    runtime.start()
-    return app.exec()
+    sys.excepthook = _handle_uncaught
+
+    try:
+        parser = argparse.ArgumentParser(description="逃离塔科夫纯视觉物品价值悬浮窗")
+        parser.add_argument("--config", default=None, help="自定义 config.yaml 路径")
+        parser.add_argument("--mode", choices=["pvp", "pve"], default=None, help="游戏模式")
+        args = parser.parse_args(argv)
+
+        if not _acquire_single_instance_mutex():
+            logger.info("检测到 tkf-price 已在运行，取消重复启动")
+            _show_win_dialog(
+                "tkf-price 已在运行",
+                "逃离塔科夫物品价值悬浮窗已经在后台运行中。\n请查看 Windows 右下角系统托盘图标（可能在 ^ 折叠菜单内）。",
+                is_error=False,
+            )
+            return 0
+
+        cfg = load_config(args.config)
+        if args.mode:
+            cfg.game.mode = args.mode
+
+        app = QApplication(sys.argv)
+        app.setQuitOnLastWindowClosed(False)
+        runtime = TarkovPriceApp(cfg)
+        runtime.start()
+        return app.exec()
+    except Exception as exc:
+        logger.exception("tkf-price 启动失败")
+        _show_win_dialog(
+            "tkf-price 启动失败",
+            f"启动过程中发生错误：\n{exc}\n\n请查看日志文件排查：\n{early_log_path}",
+            is_error=True,
+        )
+        return 1
 
 
 if __name__ == "__main__":

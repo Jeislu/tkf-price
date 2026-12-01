@@ -183,3 +183,51 @@ def test_db_short_query_no_wratio_substring_poison_and_canonical_tiebreak(tmp_pa
     # 同简称冲突（武器箱 vs 0₽ 已密封武器箱）：标准可交易 300万 武器箱必须排第一
     wc_hits = db.match_short_name("武器箱", candidate_uids=["sealed1", "sealed2", "real_wcase"], limit=1)
     assert wc_hits and wc_hits[0][0].uid == "real_wcase"
+
+
+def test_db_304_reloads_external_sync_updates(tmp_path: Path) -> None:
+    """回归测试 P1-3：外部 tkf-sync.exe 写入新物价后，运行中的实例收到 HTTP 304 仍须从磁盘热重载新价格。"""
+    db_path = tmp_path / "prices.db"
+    live_db = PriceDatabase(db_path, mode="pve")
+    live_db.save_sync_payload(
+        SyncPayload(
+            items=_sample_items(1),
+            source_endpoint="json_cdn:pve",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-01T00:00:00Z",
+            etag='W/"v1"',
+        ),
+        mode="pve",
+    )
+    assert live_db.get("gpu").best_price == 420_000
+
+    # 模拟独立进程 tkf-sync.exe 写入更新后的价格与新 ETag
+    ext_db = PriceDatabase(db_path, mode="pve")
+    ext_db.save_sync_payload(
+        SyncPayload(
+            items=_sample_items(2),
+            source_endpoint="json_cdn:pve",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-01T01:00:00Z",
+            etag='W/"v2"',
+        ),
+        mode="pve",
+    )
+
+    # 运行中实例读到新 ETag 后远端返回 304 -> 必须 reload 让内存立刻拿到 840,000
+    live_db.save_sync_payload(
+        SyncPayload(
+            items=[],
+            source_endpoint="json_cdn:pve",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-01T01:05:00Z",
+            etag='W/"v2"',
+            not_modified=True,
+        ),
+        mode="pve",
+    )
+    assert live_db.get("gpu").best_price == 840_000
+

@@ -354,16 +354,21 @@ class HybridVisionPipeline:
                 if fused is not None:
                     return fused, True, False
         elif not allow_ocr and self.ocr.enabled:
-            # 本帧 OCR 预算已满：先输出视觉初估，不写入最终缓存，留待下一帧渐进补跑 OCR
-            item = (
+            # 本帧 OCR 预算已满：仅对非视觉孪生且非高价误报风险物品先给初估，留待下一帧渐进补跑 OCR
+            cand_item = (
                 self._prefer_weapon_preset(self.db.get(top1.uid), cell)
                 if (top1 is not None and top1.score >= vcfg.low_confidence_floor)
                 else None
             )
+            if cand_item is not None and (
+                (top1 is not None and top1.has_visual_twin and cand_item.best_price >= 100_000)
+                or (top1 is not None and top1.score < 0.55 and cand_item.best_price >= 100_000)
+            ):
+                cand_item = None
             return (
                 RecognitionResult(
                     cell=cell,
-                    item=item,
+                    item=cand_item,
                     confidence=top1.score if top1 else 0.0,
                     is_low_confidence=True,
                     matched_via="icon",
@@ -380,6 +385,7 @@ class HybridVisionPipeline:
                 ch for ch in ocr_text if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff")
             )
             ocr_contradicts = len(meaningful_ocr) >= 2
+            strong_ocr_contradicts = len(meaningful_ocr) >= 3 and ocr_conf >= 0.55
             # 仅大件（>= 4 格）允许在 0.48 + 0.14 巨大领先优势下转正；小件必须达到 fused_confidence
             dominant_non_twin = (
                 (not top1.has_visual_twin)
@@ -390,13 +396,23 @@ class HybridVisionPipeline:
                 )
             )
             is_low = not dominant_non_twin
+            # 严禁在以下高风险误报场景强行输出价格（尤其是假紫/假大红，留待悬停 Tooltip 精查）：
+            # 1) 强 OCR 文本明确与视觉 top1 矛盾（如 UZI PRO Pistol 绝不回落成 Everclear 118万）
+            # 2) 低置信度且属于视觉孪生体（如外观相同的符号钥匙绝不瞎猜 600万~2331万）
+            # 3) 低置信度 (<0.55) 却给出 >=10万 紫/红高价（杜绝 冲击斧247万 / 血液样本278万 / 前体48.9万 等假大红）
+            suppress_item = strong_ocr_contradicts or (
+                is_low
+                and item is not None
+                and item.best_price >= 100_000
+                and (top1.has_visual_twin or top1.score < 0.55)
+            )
             return (
                 RecognitionResult(
                     cell=cell,
-                    item=item,
+                    item=None if suppress_item else item,
                     confidence=top1.score,
                     is_low_confidence=is_low,
-                    matched_via="icon",
+                    matched_via="unknown" if suppress_item else "icon",
                     ocr_text=ocr_text,
                 ),
                 did_ocr,
@@ -439,6 +455,16 @@ class HybridVisionPipeline:
         }
         raw_stripped = ocr_text.strip()
         raw_lower = raw_stripped.lower()
+        # 左侧装备栏的 2×1 狗牌槽（USEC/BEAR）绝不能误匹配成 1×2 旋转后的 USEC 干员玩偶（10.3万）
+        if cell.cols == 2 and cell.rows == 1 and raw_lower in ("usec", "bear"):
+            return RecognitionResult(
+                cell=cell,
+                item=None,
+                confidence=0.0,
+                is_low_confidence=True,
+                matched_via="unknown",
+                ocr_text=ocr_text,
+            )
         clean_ocr_raw = _legacy_aliases.get(raw_lower, raw_stripped)
         if cell.cols * cell.rows >= 4 and raw_lower == "m2":
             clean_ocr_raw = "ANA M2"
@@ -605,6 +631,46 @@ class HybridVisionPipeline:
                         matched_via="icon+ocr",
                         ocr_text=ocr_text,
                     )
+
+        # 全名子串兜底：处理客户端简称写成英文型号（如「UZI PRO Pistol」）而 DB shortName 为中文（如「UZI PRO 冲锋手枪」）的枪械/装备
+        if (
+            area_cells >= 2
+            and top_dim_text < 85.0
+            and ocr_conf >= 0.60
+            and len(clean_ocr) >= 5
+            and not has_cjk
+        ):
+            full_hits = self.db.match_full_name(clean_ocr, limit=6, min_score=78.0)
+            gun_gear_hits = [
+                (it, sc)
+                for it, sc in full_hits
+                if (
+                    any(t in _equip_tags for t in it.tags)
+                    and it.best_price > 0
+                    and (
+                        area_cells >= 4
+                        or (it.width, it.height) in {(cell.cols, cell.rows), (cell.rows, cell.cols)}
+                    )
+                )
+            ]
+            if gun_gear_hits:
+                gun_gear_hits.sort(
+                    key=lambda p: (
+                        -int(round(p[1] * 10)),
+                        0 if "preset" in p[0].tags else 1,
+                        1 if "noFlea" in p[0].tags else 0,
+                    )
+                )
+                matched_gear, mg_sc = gun_gear_hits[0]
+                matched_gear = self._prefer_weapon_preset(matched_gear, cell)
+                return RecognitionResult(
+                    cell=cell,
+                    item=matched_gear,
+                    confidence=min(0.90, (mg_sc / 100.0) * min(1.0, ocr_conf)),
+                    is_low_confidence=False,
+                    matched_via="icon+ocr",
+                    ocr_text=ocr_text,
+                )
 
         # 对已被识别为“狗牌槽”（2×1 格但文字为 USEC/BEAR）且无高视觉匹配的情况，不放任回落到杂物武器配件
         if not matches:

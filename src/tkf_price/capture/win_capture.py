@@ -59,6 +59,9 @@ class WindowsCaptureBackend(CaptureBackend):
         self.window_title = window_title
         self.vk_code = VK_MAP.get(manual_hotkey.upper().strip(), 0)
         self._prev_hotkey_down = False
+        # 构造时先读取一次清零 GetAsyncKeyState 的历史 LSB 锁存位，防止启动前按过 F2 导致首帧误触发
+        if self.vk_code:
+            self._user32.GetAsyncKeyState(self.vk_code)
 
         self._user32 = ctypes.windll.user32
         self._configure_win32_signatures()
@@ -200,7 +203,9 @@ class WindowsCaptureBackend(CaptureBackend):
             return False
         state = self._user32.GetAsyncKeyState(self.vk_code)
         is_down = bool(state & 0x8000)
-        triggered = is_down and not self._prev_hotkey_down
+        # 同时检查 LSB 锁存位 (0x0001)：即便单帧处理 150ms+，玩家快速轻点 60ms 的 F2 也不会漏检
+        was_tapped = bool(state & 0x0001)
+        triggered = (is_down or was_tapped) and not self._prev_hotkey_down
         self._prev_hotkey_down = is_down
         return triggered
 

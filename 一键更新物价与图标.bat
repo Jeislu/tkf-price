@@ -22,7 +22,9 @@ echo   [4] 仅快速刷新 PvE 价格（跳过图标检查，几秒完成）
 echo.
 set "CHOICE="
 set /p "CHOICE=请输入序号 [1/2/3/4，默认 1]: "
-if "%CHOICE%"=="" set "CHOICE=1"
+if not defined CHOICE set "CHOICE=1"
+set "CHOICE=%CHOICE:"=%"
+set "CHOICE=%CHOICE: =%"
 
 if "%CHOICE%"=="1" goto :sync_pve
 if "%CHOICE%"=="2" goto :sync_pvp

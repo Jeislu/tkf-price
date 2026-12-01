@@ -192,9 +192,14 @@ class GridDetector:
         b, g, r = cv2.split(bgr)
         max_c = np.maximum(np.maximum(b, g), r)
         min_c = np.minimum(np.minimum(b, g), r)
-        # 除常规中性灰网格框外，同步放行塔科夫已投保装备（胸挂/背包/主武器）的琥珀金细边框
+        # 除常规中性灰网格框外，仅放行塔科夫已投保装备的高亮琥珀金细边框（如 B=120 G=157 R=179），
+        # 严控亮度与色差防止误吸人物剪影/棕褐色护甲纹理导致左侧面板粘连
         insured_gold = (
-            (gray <= 185) & (r >= g) & (g >= b) & ((max_c - min_c) <= 85)
+            (gray >= 80)
+            & (gray <= 185)
+            & (r.astype(np.int16) >= g.astype(np.int16) + 12)
+            & (g.astype(np.int16) >= b.astype(np.int16) + 16)
+            & ((max_c - min_c) <= 85)
         )
         neutral = ((gray <= 165) & ((max_c - min_c) <= 48)) | insured_gold
 
@@ -483,11 +488,17 @@ class GridDetector:
         sub_bv = border_v[y : y + h, x : x + w] > 0
 
         def _find_gutters(g_mat: np.ndarray, b_mat: np.ndarray, axis: int) -> list[tuple[int, int, float]]:
-            p82 = np.percentile(g_mat, 82, axis=axis)
-            p10 = np.percentile(g_mat, 10, axis=axis)
-            p90 = np.percentile(g_mat, 90, axis=axis)
-            dark = (p82 <= 22.0) | ((p90 <= 26.0) & ((p90 - p10) <= 10.0))
-            n = len(dark)
+            n = g_mat.shape[0 if axis == 1 else 1]
+            # 单个 2x2/2x1/1x2 装备槽（长度 <= 2.07*cell_px）内部绝不可能存在多口袋暗槽，直接跳过防误劈！
+            # （两个 1x1 口袋夹 8px 暗槽总长 >= 2.09*cell_px，不受影响）
+            if n <= int(round(cell_px * 2.07)):
+                return []
+            # 用 O(N) 阈值占比替代 3×np.percentile 排序，速度提升 ~40 倍且严格锁定纯黑槽（防劈碎暗色容器/长枪）
+            dark = (np.mean(g_mat <= 19, axis=axis) >= 0.85) & (
+                np.mean(g_mat <= 25, axis=axis) >= 0.93
+            )
+            if not np.any(dark):
+                return []
             runs: list[tuple[int, int, float]] = []
             b_proj = np.mean(b_mat, axis=axis)
             i = 0
@@ -499,10 +510,14 @@ class GridDetector:
                 while j < n and dark[j]:
                     j += 1
                 gap_w = j - i
-                # 窄缝（3~0.32*cell_px）：经典胸挂/多口袋 4~14px 暗槽；宽暗带仅允许极黑面板空底（p90 <= 16），绝不切开正常空网格格！
-                valid_width = (min_gap <= gap_w <= max_gutter_gap) or (
-                    gap_w > max_gutter_gap and float(np.max(p90[i:j])) <= 16.0
-                )
+                # 窄缝（3~0.32*cell_px）：经典胸挂/多口袋 4~14px 纯暗槽；宽暗带仅允许极黑面板空底（>=96% <= 17）
+                if min_gap <= gap_w <= max_gutter_gap:
+                    valid_width = True
+                elif gap_w > max_gutter_gap:
+                    g_slice = g_mat[i:j, :] if axis == 1 else g_mat[:, i:j]
+                    valid_width = float(np.mean(g_slice <= 17)) >= 0.96
+                else:
+                    valid_width = False
                 if (
                     valid_width
                     and i >= int(cell_px * 0.78)
@@ -510,7 +525,7 @@ class GridDetector:
                 ):
                     left_b = float(np.max(b_proj[max(0, i - 4) : min(n, i + 2)]))
                     right_b = float(np.max(b_proj[max(0, j - 2) : min(n, j + 4)]))
-                    if left_b >= 0.22 and right_b >= 0.22 and (left_b + right_b) >= 0.50:
+                    if left_b >= 0.28 and right_b >= 0.28 and (left_b + right_b) >= 0.64:
                         runs.append((i, j, left_b + right_b))
                 i = j
             return runs
@@ -1070,7 +1085,14 @@ class GridDetector:
         span_r = r_max - r_min + 1
         span_c = c_max - c_min + 1
 
-        if len(cells) == span_r * span_c and span_c <= 10 and span_r <= 7:
+        # 塔科夫不存在 6×4 / 8×7 等超大矩形物品（最大仅 5×7 背包或 10×2 超长枪械），超限连通块强制沿最强内缝继续剖分
+        small_dim = min(span_c, span_r)
+        large_dim = max(span_c, span_r)
+        is_valid_tarkov_span = (
+            (small_dim <= 2 and large_dim <= 10)
+            or (small_dim <= 5 and large_dim <= 7)
+        )
+        if len(cells) == span_r * span_c and is_valid_tarkov_span:
             return [(c_min, r_min, span_c, span_r)]
 
         if depth >= 6 or len(cells) <= 1:

@@ -671,7 +671,12 @@ class IconIndexBuilder:
         save_dict["manifest_json"] = np.array(
             json.dumps({"version": 2, "buckets": manifest_buckets}, ensure_ascii=False)
         )
-        np.savez_compressed(self.index_path, **save_dict)
+        # 原子写入临时文件再替换，避免后台 tkf-price 热加载时读到半截损坏的 ZIP/NPZ 文件
+        self.index_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.index_path.with_suffix(".npz.tmp")
+        with tmp_path.open("wb") as fh:
+            np.savez_compressed(fh, **save_dict)
+        tmp_path.replace(self.index_path)
         logger.info(
             "视觉索引 v2 构建完成：%d 个分桶，共 %d 件物品 -> %s",
             len(runtime_buckets),

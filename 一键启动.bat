@@ -33,12 +33,13 @@ echo [正在启动] 悬浮窗已启动到后台运行...
 echo.
 echo 使用提示：
 echo   1. 请将《逃离塔科夫》画面模式设为「无边框窗口」
-echo   2. 程序运行在右下角系统托盘，右键托盘图标可：
+echo   2. 程序运行在右下角系统托盘（若被折叠请点折叠小箭头），右键托盘图标可：
 echo      切换显示 / 切换 PvE 与 PvP / 刷新物价 / 退出程序
 echo   3. 鼠标悬停物品可自动精查，按 F2 可手动强制精查光标处物品
+echo   4. 如需排查问题，运行日志位于：data\tkf_price.log
 echo.
-start "" "%~dp0tkf-price.exe"
-timeout /t 4 >nul
+start "" /D "%~dp0" "%~dp0tkf-price.exe"
+timeout /t 3 >nul
 exit /b 0
 
 :source_mode
@@ -47,10 +48,12 @@ set "APP_EXE=%VENV_DIR%\Scripts\tkf-price.exe"
 set "SYNC_EXE=%VENV_DIR%\Scripts\tkf-sync.exe"
 set "PY_EXE=%VENV_DIR%\Scripts\python.exe"
 set "PYW_EXE=%VENV_DIR%\Scripts\pythonw.exe"
+set "UV_VENV_CLEAR=1"
 
+if not exist "%~dp0config.yaml" if exist "%~dp0config.default.yaml" copy /y "%~dp0config.default.yaml" "%~dp0config.yaml" >nul
 if exist "%APP_EXE%" goto :source_check_data
 
-echo [首次运行] 未检测到本地虚拟环境，开始全自动傻瓜式安装...
+echo [首次运行] 未检测到完整虚拟环境，开始全自动傻瓜式安装...
 echo.
 
 set "UV_EXE="
@@ -72,10 +75,19 @@ goto :install_with_python
 
 :install_with_uv
 echo [2/3] 正在使用 uv 创建 Python 3.12 独立环境 (.venv)...
-"%UV_EXE%" venv --python 3.12 "%VENV_DIR%"
-if not errorlevel 1 goto :uv_pip_install
-echo [提示] 指定 3.12 创建失败，尝试使用本机默认 Python 创建 .venv ...
-"%UV_EXE%" venv "%VENV_DIR%"
+"%UV_EXE%" venv --clear --python ">=3.11,<3.14" "%VENV_DIR%"
+if not errorlevel 1 goto :uv_verify_py
+
+echo [提示] 直接下载 Python 较慢或受限，尝试国内镜像加速拉取 Python 3.12...
+set "UV_PYTHON_INSTALL_MIRROR=https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download"
+"%UV_EXE%" venv --clear --python 3.12 "%VENV_DIR%"
+if not errorlevel 1 goto :uv_verify_py
+echo [提示] uv 自动拉取 Python 失败，尝试回退到本机 Python 3.11+ ...
+goto :install_with_python
+
+:uv_verify_py
+if not exist "%PY_EXE%" goto :install_with_python
+"%PY_EXE%" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if errorlevel 1 goto :install_with_python
 
 :uv_pip_install
@@ -108,7 +120,7 @@ if not errorlevel 1 set "SYS_PY=python"
 if defined SYS_PY goto :py_create_venv
 
 echo.
-echo [错误] 本机未检测到 uv，且未找到 Python 3.11+。
+echo [错误] 本机未检测到可用 uv 环境，且未找到 Python 3.11+。
 echo 请任选以下一种方式解决后再次双击本脚本：
 echo   方式 A（最省心）：前往 GitHub Releases 直接下载免安装 Windows 压缩包
 echo   方式 B：安装 Python 3.12（安装时务必勾选 Add python.exe to PATH）
@@ -116,7 +128,7 @@ goto :fail
 
 :py_create_venv
 echo [2/3] 正在使用 %SYS_PY% 创建独立虚拟环境 (.venv)...
-%SYS_PY% -m venv "%VENV_DIR%"
+%SYS_PY% -m venv --clear "%VENV_DIR%"
 if errorlevel 1 goto :fail
 
 echo.
@@ -156,18 +168,19 @@ echo [正在启动] 悬浮窗已启动到后台运行...
 echo.
 echo 使用提示：
 echo   1. 请将《逃离塔科夫》画面模式设为「无边框窗口」
-echo   2. 程序最小化在右下角系统托盘，右键托盘图标可：
+echo   2. 程序运行在右下角系统托盘（若被折叠请点折叠小箭头），右键托盘图标可：
 echo      切换显示 / 切换 PvE 与 PvP / 刷新物价 / 退出程序
 echo   3. 鼠标悬停物品可自动精查，按 F2 可手动强制精查光标处物品
+echo   4. 如需排查问题，运行日志位于：data\tkf_price.log
 echo.
 if exist "%PYW_EXE%" goto :launch_pyw
-start "" "%APP_EXE%"
-timeout /t 4 >nul
+start "" /D "%~dp0" "%APP_EXE%"
+timeout /t 3 >nul
 exit /b 0
 
 :launch_pyw
-start "" "%PYW_EXE%" -m tkf_price.main
-timeout /t 4 >nul
+start "" /D "%~dp0" "%PYW_EXE%" -m tkf_price.main
+timeout /t 3 >nul
 exit /b 0
 
 :install_missing_exe

@@ -18,6 +18,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 _STACK_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([kK])?")
+_LEADING_HOTKEY_CJK_RE = re.compile(r"^[0-9](?=[\u4e00-\u9fff])")
 
 # 高频塔科夫简中 OCR 形近错字纠偏表（精准针对 2~3 字高频物资/货币）
 _SHORTNAME_OCR_FIXES: dict[str, str] = {
@@ -196,7 +197,8 @@ class OcrEngine:
 
     @staticmethod
     def _fix_shortname_typos(text: str) -> str:
-        cleaned = text.strip()
+        # 剥离绑定快捷栏数字前导字符（如「5止痛药」->「止痛药」），仅在紧跟汉字时剥离，绝不误伤 314/7N39/6B47
+        cleaned = _LEADING_HOTKEY_CJK_RE.sub("", text.strip())
         if cleaned in _SHORTNAME_OCR_FIXES:
             return _SHORTNAME_OCR_FIXES[cleaned]
         for wrong, right in _SHORTNAME_OCR_FIXES.items():
