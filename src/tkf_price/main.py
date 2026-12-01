@@ -38,8 +38,13 @@ def _show_win_dialog(title: str, message: str, is_error: bool = True) -> None:
     if sys.platform != "win32":
         return
     try:
+        from ctypes import wintypes
+
         flags = 0x10 if is_error else 0x40  # MB_ICONERROR | MB_ICONINFORMATION
-        ctypes.windll.user32.MessageBoxW(0, message, title, flags)
+        msgbox = ctypes.windll.user32.MessageBoxW
+        msgbox.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+        msgbox.restype = ctypes.c_int
+        msgbox(0, message, title, flags)
     except Exception:
         pass
 
@@ -50,7 +55,14 @@ def _acquire_single_instance_mutex() -> bool:
     if sys.platform != "win32":
         return True
     try:
+        from ctypes import wintypes
+
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         handle = kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX_NAME)
         last_err = ctypes.get_last_error()
         if not handle:
@@ -124,56 +136,57 @@ class VisionWorker(QObject):
 
     def run_loop(self) -> None:
         logger.info("视觉识别后台线程已启动")
-        while not self._stop_event.is_set():
-            with self._lock:
-                paused = self._paused
-                need_reset = self._pending_reset
-                self._pending_reset = False
+        try:
+            while not self._stop_event.is_set():
+                with self._lock:
+                    paused = self._paused
+                    need_reset = self._pending_reset
+                    self._pending_reset = False
 
-            if need_reset:
-                self.pipeline.reset()
+                if need_reset:
+                    self.pipeline.reset()
 
-            if paused:
-                self.frame_ready.emit(None, None)
-                self._stop_event.wait(0.25)
-                continue
+                if paused:
+                    self.frame_ready.emit(None, None)
+                    self._stop_event.wait(0.25)
+                    continue
 
-            try:
-                grab = self.capture.grab()
-            except Exception as exc:
-                logger.warning("截屏异常，临时清空叠加层: %s", exc)
-                self.pipeline.reset()
-                self.frame_ready.emit(None, None)
-                self._stop_event.wait(0.5)
-                continue
+                try:
+                    grab = self.capture.grab()
+                except Exception as exc:
+                    logger.warning("截屏异常，临时清空叠加层: %s", exc)
+                    self.pipeline.reset()
+                    self.frame_ready.emit(None, None)
+                    self._stop_event.wait(0.5)
+                    continue
 
-            if grab is None or not grab.window_rect.is_foreground or grab.frame_bgr.size == 0:
-                self.pipeline.reset()
-                self.frame_ready.emit(grab.window_rect if grab else None, None)
-                self._stop_event.wait(1.0 / max(1.0, self.cfg.vision.idle_fps))
-                continue
+                if grab is None or not grab.window_rect.is_foreground or grab.frame_bgr.size == 0:
+                    self.pipeline.reset()
+                    self.frame_ready.emit(grab.window_rect if grab else None, None)
+                    self._stop_event.wait(1.0 / max(1.0, self.cfg.vision.idle_fps))
+                    continue
 
-            try:
-                out = self.pipeline.process_frame(
-                    bgr_frame=grab.frame_bgr,
-                    cursor_pos=grab.cursor_rel_pos,
-                    force_hover_scan=grab.manual_hotkey_pressed,
+                try:
+                    out = self.pipeline.process_frame(
+                        bgr_frame=grab.frame_bgr,
+                        cursor_pos=grab.cursor_rel_pos,
+                        force_hover_scan=grab.manual_hotkey_pressed,
+                    )
+                except Exception as exc:
+                    logger.exception("单帧视觉处理异常，自动跳过并保持运行: %s", exc)
+                    self._stop_event.wait(0.25)
+                    continue
+
+                self.frame_ready.emit(grab.window_rect, out)
+
+                target_fps = (
+                    self.cfg.vision.active_fps if out.inventory_open else self.cfg.vision.idle_fps
                 )
-            except Exception as exc:
-                logger.exception("单帧视觉处理异常，自动跳过并保持运行: %s", exc)
-                self._stop_event.wait(0.25)
-                continue
-
-            self.frame_ready.emit(grab.window_rect, out)
-
-            target_fps = (
-                self.cfg.vision.active_fps if out.inventory_open else self.cfg.vision.idle_fps
-            )
-            sleep_sec = max(0.02, (1.0 / max(1.0, target_fps)) - (out.elapsed_ms / 1000.0))
-            self._stop_event.wait(sleep_sec)
-
-        self.capture.close()
-        logger.info("视觉识别后台线程已安全退出")
+                sleep_sec = max(0.02, (1.0 / max(1.0, target_fps)) - (out.elapsed_ms / 1000.0))
+                self._stop_event.wait(sleep_sec)
+        finally:
+            self.capture.close()
+            logger.info("视觉识别后台线程已安全退出")
 
 
 class TarkovPriceApp(QObject):

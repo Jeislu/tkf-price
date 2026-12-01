@@ -94,3 +94,54 @@ def test_load_config_tolerates_empty_yaml_sections(tmp_path: Path) -> None:
     cfg = load_config(cfg_file)
     assert cfg.game.mode in ("pve", "pvp")
     assert cfg.display.tiers.red_min == 500_000
+
+
+def test_windows_capture_backend_init_and_hotkey_mocked_win32() -> None:
+    """回归测试：在非 Windows CI 上也全链路验证 WindowsCaptureBackend 初始化顺序与 Win32 API 签名。"""
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import tkf_price.capture.win_capture as wc
+
+    fake_user32 = SimpleNamespace(
+        FindWindowW=MagicMock(return_value=0),
+        IsWindowVisible=MagicMock(return_value=1),
+        IsIconic=MagicMock(return_value=0),
+        GetForegroundWindow=MagicMock(return_value=0),
+        GetClientRect=MagicMock(return_value=1),
+        ClientToScreen=MagicMock(return_value=1),
+        GetCursorPos=MagicMock(return_value=1),
+        GetAsyncKeyState=MagicMock(side_effect=[0x0001, 0x0000, 0x8001, 0x8000, 0x0000]),
+    )
+    fake_ole32 = SimpleNamespace(
+        CoInitializeEx=MagicMock(return_value=0),
+        CoUninitialize=MagicMock(return_value=None),
+    )
+    fake_windll = SimpleNamespace(user32=fake_user32, ole32=fake_ole32)
+
+    with (
+        patch.object(wc.sys, "platform", "win32"),
+        patch.object(wc.ctypes, "windll", fake_windll, create=True),
+    ):
+        backend = wc.WindowsCaptureBackend(window_title="EscapeFromTarkov", manual_hotkey="F2")
+        # 确认在绑定 _user32 并配置 64 位签名后才调用 GetAsyncKeyState 清零历史锁存位
+        assert fake_user32.GetAsyncKeyState.argtypes == [ctypes.c_int]
+        assert fake_user32.GetAsyncKeyState.restype == ctypes.c_short
+        assert fake_user32.GetAsyncKeyState.call_count == 1
+
+        # 边缘触发校验：未按下 -> False；刚按下 -> True；持续按住 -> False；松开 -> False
+        assert backend._poll_hotkey_edge() is False
+        assert backend._poll_hotkey_edge() is True
+        assert backend._poll_hotkey_edge() is False
+        assert backend._poll_hotkey_edge() is False
+
+        # 验证 dxcam 边界检查与安全关闭
+        backend._dxcam_camera = object()
+        backend._dxcam_size = (1920, 1080)
+        assert backend._dxcam_supports_rect(WindowRect(0, 0, 1920, 1080, True)) is True
+        assert backend._dxcam_supports_rect(WindowRect(1920, 0, 1920, 1080, True)) is False
+        assert backend._dxcam_supports_rect(WindowRect(-1920, 0, 1920, 1080, True)) is False
+        backend.close()
+        assert backend._dxcam_camera is None
+

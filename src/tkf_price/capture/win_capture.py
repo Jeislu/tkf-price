@@ -59,12 +59,12 @@ class WindowsCaptureBackend(CaptureBackend):
         self.window_title = window_title
         self.vk_code = VK_MAP.get(manual_hotkey.upper().strip(), 0)
         self._prev_hotkey_down = False
-        # 构造时先读取一次清零 GetAsyncKeyState 的历史 LSB 锁存位，防止启动前按过 F2 导致首帧误触发
-        if self.vk_code:
-            self._user32.GetAsyncKeyState(self.vk_code)
 
         self._user32 = ctypes.windll.user32
         self._configure_win32_signatures()
+        # 构造时先读取一次清零 GetAsyncKeyState 的历史 LSB 锁存位，防止启动前按过 F2 导致首帧误触发
+        if self.vk_code:
+            self._user32.GetAsyncKeyState(self.vk_code)
 
         self._dxcam_camera = None
         self._dxcam_size: tuple[int, int] | None = None

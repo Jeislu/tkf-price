@@ -190,7 +190,7 @@ class PriceOverlayWindow(QWidget):
         self._tags: list[OverlayTag] = []
         self._cell_px: float = 63.0
         self.debug_boxes: bool = False
-        self._win32_applied = False
+        self._win32_hwnd: int = 0
 
         flags = (
             Qt.WindowType.FramelessWindowHint
@@ -205,12 +205,14 @@ class PriceOverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
     def _apply_win32_clickthrough(self) -> None:
-        if self._win32_applied or sys.platform != "win32":
+        if sys.platform != "win32":
             return
         try:
             from ctypes import wintypes
 
             hwnd = int(self.winId())
+            if hwnd == 0 or hwnd == self._win32_hwnd:
+                return
             user32 = ctypes.windll.user32
             gwl_exstyle = -20
             ws_ex_layered = 0x00080000
@@ -271,7 +273,7 @@ class PriceOverlayWindow(QWidget):
                 logger.warning(
                     "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 失败（系统可能低于 Win10 2004）"
                 )
-            self._win32_applied = True
+            self._win32_hwnd = hwnd
         except Exception as exc:
             logger.warning("应用 Win32 鼠标穿透/防自捕属性失败: %s", exc)
 
