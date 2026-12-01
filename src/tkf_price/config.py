@@ -1,0 +1,187 @@
+"""配置加载与类型化配置模型。"""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+def _bundle_root() -> Path:
+    """打包版返回 PyInstaller 解压根目录 (_MEIPASS)，源码运行返回仓库根目录。"""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass)
+    return Path(__file__).resolve().parents[2]
+
+
+def _runtime_app_dir() -> Path:
+    """打包版返回 exe 所在目录（避免快捷方式启动 cwd 漂移），源码运行返回当前工作目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path.cwd()
+
+
+DEFAULT_CONFIG_PATH = _bundle_root() / "config.default.yaml"
+
+
+@dataclass
+class GameConfig:
+    mode: str = "pve"  # 本期默认 "pve"，兼容 "pvp"
+    lang: str = "zh"
+    window_title: str = "EscapeFromTarkov"
+    # 分辨率适配预设: "auto" 自动识别，或显式指定 "1920x1080" / "2560x1440" / "3840x2160" / "3440x1440" 等
+    resolution: str = "auto"
+    # 可选精确单格像素覆写（0 表示按分辨率预设/自动检测；特殊拉伸或 DPI 缩放时可手动固定）
+    cell_px_override: float = 0.0
+
+
+@dataclass
+class DataConfig:
+    data_dir: str = "data"
+    price_refresh_minutes: int = 60
+    min_refresh_interval_minutes: int = 30
+    manual_refresh_cooldown_sec: int = 120
+    icon_download_concurrency: int = 12
+    request_timeout_sec: int = 25
+    flea_price_strategy: str = "avg24h"  # "avg24h" | "last_low"
+    fallback_usd_to_rub: float = 150.0
+    fallback_eur_to_rub: float = 165.0
+
+    def resolved_data_dir(self, base_dir: Path | None = None) -> Path:
+        p = Path(self.data_dir)
+        if p.is_absolute():
+            return p
+        root = base_dir or _runtime_app_dir()
+        return (root / p).resolve()
+
+
+@dataclass
+class TierConfig:
+    # PvE 价值四档默认阈值（白 < 3万 / 蓝 3万~10万 / 紫 10万~50万 / 大红 >= 50万）
+    blue_min: int = 30_000
+    purple_min: int = 100_000
+    red_min: int = 500_000
+
+
+@dataclass
+class ColorConfig:
+    white: str = "#E5E7EB"
+    blue: str = "#4EA8FF"
+    purple: str = "#C084FC"
+    red: str = "#FF4D4F"
+    low_confidence: str = "#9CA3AF"
+    badge_flea_bg: str = "#78530A"
+    badge_flea_fg: str = "#FDE68A"
+    badge_trader_bg: str = "#164E63"
+    badge_trader_fg: str = "#BAE6FD"
+    pill_bg: str = "rgba(12, 14, 18, 210)"
+
+
+@dataclass
+class BadgeConfig:
+    flea: str = "市"
+    trader: str = "商"
+
+
+@dataclass
+class DisplayConfig:
+    tiers: TierConfig = field(default_factory=TierConfig)
+    colors: ColorConfig = field(default_factory=ColorConfig)
+    badges: BadgeConfig = field(default_factory=BadgeConfig)
+    min_display_price: int = 1
+    show_low_confidence_hint: bool = True
+    # 是否对完全未匹配到候选（无任何估算价格）的格子显示单独的 "?"（默认关闭以保持画面清爽，悬停精查依然生效）
+    show_unknown_question_mark: bool = False
+    base_font_size: int = 11
+
+
+@dataclass
+class VisionConfig:
+    idle_fps: float = 3.0
+    active_fps: float = 8.0
+    icon_high_confidence: float = 0.72
+    fused_confidence: float = 0.62
+    low_confidence_floor: float = 0.40
+    hover_dwell_ms: int = 150
+    stable_frames_required: int = 2
+    max_ocr_per_frame: int = 4
+    manual_scan_hotkey: str = "F2"
+
+
+@dataclass
+class AppConfig:
+    game: GameConfig = field(default_factory=GameConfig)
+    data: DataConfig = field(default_factory=DataConfig)
+    display: DisplayConfig = field(default_factory=DisplayConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
+
+
+def _merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _merge_dict(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def load_config(config_path: str | Path | None = None) -> AppConfig:
+    """加载默认配置，并与用户自定义配置文件（若存在）深度合并。"""
+    raw: dict[str, Any] = {}
+    if DEFAULT_CONFIG_PATH.exists():
+        raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")) or {}
+
+    if config_path is not None:
+        user_path = Path(config_path)
+        if user_path.exists():
+            user_raw = yaml.safe_load(user_path.read_text(encoding="utf-8")) or {}
+            raw = _merge_dict(raw, user_raw)
+    else:
+        local_override = _runtime_app_dir() / "config.yaml"
+        if local_override.exists():
+            user_raw = yaml.safe_load(local_override.read_text(encoding="utf-8")) or {}
+            raw = _merge_dict(raw, user_raw)
+
+    game_d = raw.get("game") or {}
+    data_d = raw.get("data") or {}
+    disp_d = raw.get("display") or {}
+    vis_d = raw.get("vision") or {}
+    if not isinstance(game_d, dict):
+        game_d = {}
+    if not isinstance(data_d, dict):
+        data_d = {}
+    if not isinstance(disp_d, dict):
+        disp_d = {}
+    if not isinstance(vis_d, dict):
+        vis_d = {}
+    tiers_d = disp_d.get("tiers") if isinstance(disp_d.get("tiers"), dict) else {}
+    colors_d = disp_d.get("colors") if isinstance(disp_d.get("colors"), dict) else {}
+    badges_d = disp_d.get("badges") if isinstance(disp_d.get("badges"), dict) else {}
+
+    return AppConfig(
+        game=GameConfig(**{k: v for k, v in game_d.items() if k in GameConfig.__annotations__}),
+        data=DataConfig(**{k: v for k, v in data_d.items() if k in DataConfig.__annotations__}),
+        display=DisplayConfig(
+            tiers=TierConfig(
+                **{k: v for k, v in tiers_d.items() if k in TierConfig.__annotations__}
+            ),
+            colors=ColorConfig(
+                **{k: v for k, v in colors_d.items() if k in ColorConfig.__annotations__}
+            ),
+            badges=BadgeConfig(
+                **{k: v for k, v in badges_d.items() if k in BadgeConfig.__annotations__}
+            ),
+            min_display_price=disp_d.get("min_display_price", 1),
+            show_low_confidence_hint=disp_d.get("show_low_confidence_hint", True),
+            show_unknown_question_mark=disp_d.get("show_unknown_question_mark", False),
+            base_font_size=disp_d.get("base_font_size", 11),
+        ),
+        vision=VisionConfig(
+            **{k: v for k, v in vis_d.items() if k in VisionConfig.__annotations__}
+        ),
+    )

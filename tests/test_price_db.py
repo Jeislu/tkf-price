@@ -1,0 +1,185 @@
+"""SQLite 物价库持久化、PvP/PvE 隔离与中文模糊匹配测试。"""
+
+from pathlib import Path
+
+from tkf_price.data.price_db import PriceDatabase
+from tkf_price.data.tarkov_api import SyncPayload
+from tkf_price.models import ItemRecord, PriceSource
+
+
+def _sample_items(price_mult: int = 1) -> list[ItemRecord]:
+    return [
+        ItemRecord(
+            uid="gpu",
+            name="显卡",
+            short_name="显卡",
+            slots=2,
+            width=2,
+            height=1,
+            flea_price=420_000 * price_mult,
+            trader_price_rub=124_000,
+            best_price=420_000 * price_mult,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="key314",
+            name="宿舍314神秘房间钥匙",
+            short_name="314神秘",
+            slots=1,
+            width=1,
+            height=1,
+            flea_price=2_800_000 * price_mult,
+            trader_price_rub=19_000,
+            best_price=2_800_000 * price_mult,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="key118",
+            name="宿舍118房间钥匙",
+            short_name="118钥匙",
+            slots=1,
+            width=1,
+            height=1,
+            flea_price=55_000 * price_mult,
+            trader_price_rub=2_733,
+            best_price=55_000 * price_mult,
+            best_source=PriceSource.FLEA,
+        ),
+    ]
+
+
+def test_db_persistence_and_mode_switch(tmp_path: Path) -> None:
+    db = PriceDatabase(tmp_path / "prices.db", mode="pvp")
+    db.save_sync_payload(
+        SyncPayload(
+            items=_sample_items(1),
+            source_endpoint="rest_v1",
+            usd_to_rub=122.0,
+            eur_to_rub=132.0,
+            synced_at="2026-12-01T00:00:00Z",
+        ),
+        mode="pvp",
+    )
+    db.save_sync_payload(
+        SyncPayload(
+            items=_sample_items(2),
+            source_endpoint="rest_v1",
+            usd_to_rub=122.0,
+            eur_to_rub=132.0,
+            synced_at="2026-12-01T00:00:00Z",
+        ),
+        mode="pve",
+    )
+
+    assert db.item_count == 3
+    assert db.get("gpu").best_price == 420_000
+
+    db.reload("pve")
+    assert db.get("gpu").best_price == 840_000
+
+
+def test_db_chinese_fuzzy_matching(tmp_path: Path) -> None:
+    db = PriceDatabase(tmp_path / "prices.db", mode="pvp")
+    db.save_sync_payload(
+        SyncPayload(
+            items=_sample_items(1),
+            source_endpoint="rest_v1",
+            usd_to_rub=122.0,
+            eur_to_rub=132.0,
+            synced_at="2026-12-01T00:00:00Z",
+        ),
+        mode="pvp",
+    )
+
+    # Tooltip OCR 轻微识别误差也能精确命中完整中文名
+    full = db.match_full_name("宿舍314神秘房问钥匙")
+    assert full and full[0][0].uid == "key314"
+    assert full[0][1] >= 80.0
+
+    # 视觉孪生钥匙通过右上角简称精准消歧
+    short = db.match_short_name("314神", candidate_uids=["key314", "key118"])
+    assert short and short[0][0].uid == "key314"
+
+
+def test_db_etag_and_cache_freshness(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    assert db.is_cache_fresh(30) is False
+
+    now_iso = datetime.now(UTC).isoformat()
+    db.save_sync_payload(
+        SyncPayload(
+            items=_sample_items(1),
+            source_endpoint="json_cdn:pve",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at=now_iso,
+            etag='W/"abc123"',
+        ),
+        mode="pve",
+    )
+    assert db.last_etag("pve") == 'W/"abc123"'
+    assert db.is_cache_fresh(30) is True
+
+    # 304 Not Modified 不应清空已有物品与 ETag
+    count = db.save_sync_payload(
+        SyncPayload(
+            items=[],
+            source_endpoint="json_cdn:pve",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at=now_iso,
+            etag='W/"abc123"',
+            not_modified=True,
+        ),
+        mode="pve",
+    )
+    assert count == 3
+    assert db.item_count == 3
+    assert db.last_etag("pve") == 'W/"abc123"'
+
+
+def test_db_single_char_short_name_no_poison(tmp_path: Path) -> None:
+    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    items = [
+        ItemRecord(uid="pm_p", name="9x18毫米 PM P", short_name="P", width=1, height=1, best_price=5, best_source=PriceSource.TRADER),
+        ItemRecord(uid="ammo_t", name="5.45x39毫米 T", short_name="T", width=1, height=1, best_price=40, best_source=PriceSource.TRADER),
+        ItemRecord(uid="ammo_ap", name=".300 Blackout AP", short_name="AP", width=1, height=1, best_price=391, best_source=PriceSource.TRADER),
+    ]
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
+        mode="pve",
+    )
+    # 任意含 'p'/'t' 字母的无关长词绝不能因 WRatio 子串加分命中单字简称 "P"/"T"
+    for bad_query in ("Humpback", "Compass", "CPUI", "6IFAP", "9 BZT gzh", "Tetriz"):
+        hits = db.match_short_name(bad_query, min_score=60.0)
+        assert not any(it.uid in {"pm_p", "ammo_t"} for it, _ in hits), f"{bad_query} poisoned: {hits}"
+
+    # 精确查询单字 "P" / "T" 仍能命中
+    exact_p = db.match_short_name("P", min_score=90.0)
+    assert exact_p and exact_p[0][0].uid == "pm_p"
+
+
+def test_db_short_query_no_wratio_substring_poison_and_canonical_tiebreak(tmp_path: Path) -> None:
+    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    items = [
+        ItemRecord(uid="stm", name="联盟-TM AR-15 缓冲管", short_name="STM缓冲管", width=1, height=1, best_price=777_776, best_source=PriceSource.FLEA),
+        ItemRecord(uid="bt_ammo", name="5.45x39毫米 BT", short_name="BT", width=1, height=1, best_price=243, best_source=PriceSource.TRADER),
+        ItemRecord(uid="sealed1", name="已密封的武器箱", short_name="武器箱", width=5, height=2, tags=["noFlea"], best_price=0, best_source=PriceSource.NONE),
+        ItemRecord(uid="sealed2", name="已密封的武器箱", short_name="武器箱", width=5, height=2, tags=["noFlea"], best_price=0, best_source=PriceSource.NONE),
+        ItemRecord(uid="real_wcase", name="武器箱", short_name="武器箱", width=5, height=2, tags=["container"], best_price=3_001_536, best_source=PriceSource.FLEA),
+    ]
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
+        mode="pve",
+    )
+    # 3~4 字符简称不得因 WRatio 子串匹配命中高价伪项（CST -> STM缓冲管 77.8万）
+    cst_hits = db.match_short_name("CST", candidate_uids=["stm"], min_score=60.0)
+    assert cst_hits == []
+    lbt_hits = db.match_short_name("LBT-1961A", min_score=60.0)
+    assert not any(it.uid == "bt_ammo" for it, _ in lbt_hits)
+
+    # 同简称冲突（武器箱 vs 0₽ 已密封武器箱）：标准可交易 300万 武器箱必须排第一
+    wc_hits = db.match_short_name("武器箱", candidate_uids=["sealed1", "sealed2", "real_wcase"], limit=1)
+    assert wc_hits and wc_hits[0][0].uid == "real_wcase"

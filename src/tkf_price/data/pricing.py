@@ -1,0 +1,143 @@
+"""比价决策、RPG 四档价值分级与国人习惯价格格式化。"""
+
+from __future__ import annotations
+
+from tkf_price.config import DisplayConfig, TierConfig
+from tkf_price.models import OverlayTag, PriceSource, RecognitionResult, ValueTier
+
+
+def format_price_zh(price: int) -> str:
+    """将卢布价格格式化为贴合中国玩家习惯的紧凑文本（4~5 字符以内）。
+
+    规则：
+    - <= 0: 空字符串
+    - < 10,000: 4 位直读（如 8500、3200、650）
+    - 10,000 ~ 999,999: 万字缩略保留 1 位小数，省略末尾 .0（如 1.5万、5万、28.6万）
+    - >= 1,000,000: 取整数万（如 100万、125万、380万）
+    """
+    if price <= 0:
+        return ""
+    if price < 10_000:
+        return str(int(price))
+    if price < 1_000_000:
+        wan = round(price / 10_000, 1)
+        if wan >= 100.0:
+            return f"{int(round(wan))}万"
+        if wan.is_integer():
+            return f"{int(wan)}万"
+        return f"{wan:.1f}万"
+    return f"{int(round(price / 10_000))}万"
+
+
+def classify_tier(price: int, tiers: TierConfig) -> ValueTier:
+    """按总价划分传统 RPG 四档价值稀有度（白 / 蓝 / 紫 / 红）。"""
+    if price >= tiers.red_min:
+        return ValueTier.RED
+    if price >= tiers.purple_min:
+        return ValueTier.PURPLE
+    if price >= tiers.blue_min:
+        return ValueTier.BLUE
+    return ValueTier.WHITE
+
+
+def compute_best_price(
+    flea_avg24h: int | None,
+    flea_last_low: int | None,
+    trader_price_rub: int | None,
+    strategy: str = "avg24h",
+) -> tuple[int, int, PriceSource]:
+    """比较跳蚤市场与商人收购价，返回 (flea_price, best_price, best_source)。"""
+    avg24h = max(0, int(flea_avg24h or 0))
+    last_low = max(0, int(flea_last_low or 0))
+    trader = max(0, int(trader_price_rub or 0))
+
+    if strategy == "last_low":
+        # 抗实时最低价异常冲高（如挂单被秒空只剩天价单）：超 24h 均价 2.5 倍时回退 avg24h
+        if last_low > 0 and avg24h > 0 and last_low > avg24h * 2.5:
+            flea = avg24h
+        else:
+            flea = last_low if last_low > 0 else avg24h
+    else:
+        # 抗跳蚤刷单/手滑天价毛刺保护：当 24h 均价虚高超过实时最低价 3.5 倍时自动回退至 last_low
+        if avg24h > 0 and last_low > 0 and avg24h > last_low * 3.5:
+            flea = last_low
+        else:
+            flea = avg24h if avg24h > 0 else last_low
+
+    if flea > trader and flea > 0:
+        return flea, flea, PriceSource.FLEA
+    if trader > 0:
+        return flea, trader, PriceSource.TRADER
+    return 0, 0, PriceSource.NONE
+
+
+def badge_for_source(source: PriceSource, display_cfg: DisplayConfig) -> str:
+    if source == PriceSource.FLEA:
+        return display_cfg.badges.flea
+    if source == PriceSource.TRADER:
+        return display_cfg.badges.trader
+    return ""
+
+
+def build_overlay_tag(
+    result: RecognitionResult,
+    display_cfg: DisplayConfig,
+) -> OverlayTag | None:
+    """将识别结果转换为悬浮窗可直接渲染的极简价签。"""
+    cell = result.cell
+    if cell.is_searching:
+        return None
+
+    item = result.item
+    if item is None:
+        if not (display_cfg.show_low_confidence_hint and display_cfg.show_unknown_question_mark):
+            return None
+        return OverlayTag(
+            x=cell.x,
+            y=cell.y,
+            w=cell.w,
+            h=cell.h,
+            price=0,
+            price_text="?",
+            tier=ValueTier.WHITE,
+            source=PriceSource.NONE,
+            badge_text="",
+            is_low_confidence=True,
+            confidence=result.confidence,
+            item_name="",
+            matched_via=result.matched_via,
+        )
+
+    qty = max(1, int(result.stack_count))
+    unit_price = max(0, int(item.best_price))
+    total_price = unit_price * qty
+    if total_price < display_cfg.min_display_price:
+        return None
+
+    # 堆叠物品（子弹/现金等）仅显示紧凑单价并统一放左下角（绝不遮挡右上角名称与右下角原生数量），
+    # 颜色稀有度仍按整组总价（单价 × 数量）划分以体现整堆真实价值。
+    display_value = unit_price if (item.stack_max_size > 1 and qty > 1) else total_price
+    price_text = format_price_zh(display_value)
+    anchor = "bottom_left"
+
+    if result.is_low_confidence and display_cfg.show_low_confidence_hint:
+        price_text = f"?{price_text}"
+
+    return OverlayTag(
+        x=cell.x,
+        y=cell.y,
+        w=cell.w,
+        h=cell.h,
+        price=total_price,
+        price_text=price_text,
+        tier=classify_tier(total_price, display_cfg.tiers),
+        source=item.best_source,
+        badge_text=badge_for_source(item.best_source, display_cfg),
+        is_low_confidence=result.is_low_confidence,
+        confidence=result.confidence,
+        item_name=item.name,
+        matched_via=result.matched_via,
+        stack_count=qty,
+        unit_price=unit_price,
+        anchor=anchor,
+    )

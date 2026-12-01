@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime data & caches (root-only, do NOT ignore src/tkf_price/data/)
+/data/
+/logs/
+/samples/
+*.db
+*.db-journal
+*.db-wal
+*.npz
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

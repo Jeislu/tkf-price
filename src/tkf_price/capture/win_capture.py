@@ -1,0 +1,310 @@
+"""Windows 生产截屏后端：Win32 窗口/光标跟踪 + DXGI(dxcam) / mss 外部抓帧。
+
+严格不读取游戏内存、不注入任何 DLL。
+已修复：
+- DXGI 静态帧返回 None 时复用上一帧（避免仓库/背包静止时悬浮窗反复消失与清缓存闪烁）
+- 64 位 Win32 ctypes 显式签名（杜绝高 32 位 HWND 截断/溢出）
+- 优先按 UnityWndClass 查找游戏窗口（避免同名浏览器标签页劫持）
+- 多显示器 / 越界客户区自动平滑切至 mss（避免每帧抛 dxcam ValueError）
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import sys
+import time
+from ctypes import wintypes
+
+import numpy as np
+
+from tkf_price.capture.base import CaptureBackend, FrameGrab, WindowRect
+
+logger = logging.getLogger(__name__)
+
+# Win32 COM 线程模型常量（工作线程初始化 DXGI/COM 必须显式绑定 MTA）
+_COINIT_MULTITHREADED = 0x0
+_DXGI_RETRY_COOLDOWN_SEC = 5.0
+
+# 常见虚拟键码映射（用于可选手动精查热键）
+VK_MAP: dict[str, int] = {
+    "F1": 0x70,
+    "F2": 0x71,
+    "F3": 0x72,
+    "F4": 0x73,
+    "F5": 0x74,
+    "F6": 0x75,
+    "F7": 0x76,
+    "F8": 0x77,
+    "F9": 0x78,
+    "F10": 0x79,
+    "F11": 0x7A,
+    "F12": 0x7B,
+    "XBUTTON1": 0x05,
+    "XBUTTON2": 0x06,
+}
+
+
+class WindowsCaptureBackend(CaptureBackend):
+    """仅限 Windows：自动跟踪 EscapeFromTarkov 客户区并高速外部抓帧。"""
+
+    def __init__(
+        self,
+        window_title: str = "EscapeFromTarkov",
+        manual_hotkey: str = "F2",
+    ) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("WindowsCaptureBackend 仅支持在 Windows 系统运行")
+
+        self.window_title = window_title
+        self.vk_code = VK_MAP.get(manual_hotkey.upper().strip(), 0)
+        self._prev_hotkey_down = False
+
+        self._user32 = ctypes.windll.user32
+        self._configure_win32_signatures()
+
+        self._dxcam_camera = None
+        self._dxcam_size: tuple[int, int] | None = None
+        self._dxcam_retry_after: float = 0.0
+        self._driver_initialized = False
+        self._com_initialized = False
+        self._mss = None
+
+        # 缓存最近一次有效帧与客户区：DXGI 在画面完全静止时返回 None，必须复用缓存帧而非视作失焦！
+        self._last_frame_bgr: np.ndarray | None = None
+        self._last_rect_sig: tuple[int, int, int, int] | None = None
+        # 注意：不在此处（Qt 主线程 STA）初始化 DXGI/GDI，延迟至 VisionWorker 后台线程首次抓帧时初始化，
+        # 严格满足 Win32 COM 套间与 GDI ReleaseDC 同线程释放约束！
+
+    def _configure_win32_signatures(self) -> None:
+        """显式声明 64 位安全的 Win32 API 参数与返回类型。"""
+        u = self._user32
+        u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u.FindWindowW.restype = wintypes.HWND
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
+        u.IsWindowVisible.restype = wintypes.BOOL
+        u.IsIconic.argtypes = [wintypes.HWND]
+        u.IsIconic.restype = wintypes.BOOL
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u.GetClientRect.restype = wintypes.BOOL
+        u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        u.ClientToScreen.restype = wintypes.BOOL
+        u.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        u.GetCursorPos.restype = wintypes.BOOL
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
+
+    def _ensure_worker_initialized(self) -> None:
+        if self._driver_initialized:
+            return
+        self._driver_initialized = True
+        try:
+            ole32 = ctypes.windll.ole32
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            ole32.CoInitializeEx.restype = ctypes.c_long
+            hr = int(ole32.CoInitializeEx(None, _COINIT_MULTITHREADED))
+            # S_OK (0) 或 S_FALSE (1) 表示当前线程需配对调用 CoUninitialize
+            if hr in (0, 1):
+                self._com_initialized = True
+        except Exception:
+            pass
+        self._init_dxcam()
+
+    def _init_dxcam(self) -> None:
+        self._release_dxcam()
+        try:
+            import dxcam
+
+            cam = dxcam.create(output_color="BGR")
+            self._dxcam_camera = cam
+            w = int(getattr(cam, "width", 0) or 0)
+            h = int(getattr(cam, "height", 0) or 0)
+            if w > 0 and h > 0:
+                self._dxcam_size = (w, h)
+            self._dxcam_retry_after = 0.0
+            logger.info("Windows 截屏驱动已启用: DXGI (dxcam, %s)", self._dxcam_size)
+        except Exception as exc:
+            logger.info("DXGI (dxcam) 暂不可用，回退至 mss: %s", exc)
+            self._dxcam_retry_after = time.monotonic() + _DXGI_RETRY_COOLDOWN_SEC
+            self._ensure_mss()
+
+    def _release_dxcam(self) -> None:
+        if self._dxcam_camera is not None:
+            try:
+                release_fn = getattr(self._dxcam_camera, "release", None)
+                if callable(release_fn):
+                    release_fn()
+            except Exception:
+                pass
+            try:
+                del self._dxcam_camera
+            except Exception:
+                pass
+            self._dxcam_camera = None
+            self._dxcam_size = None
+
+    def _ensure_mss(self) -> None:
+        if self._mss is None:
+            import mss
+
+            self._mss = mss.mss()
+
+    def _find_game_window(self) -> tuple[int, WindowRect] | None:
+        # 优先精确匹配 Unity 窗口类名，避免同名浏览器标签页/资源管理器窗口劫持抓帧
+        hwnd = self._user32.FindWindowW("UnityWndClass", self.window_title)
+        if not hwnd:
+            hwnd = self._user32.FindWindowW(None, self.window_title)
+        if not hwnd:
+            return None
+        if not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd):
+            return None
+
+        fg = self._user32.GetForegroundWindow()
+        is_fg = bool(fg == hwnd)
+
+        client_rect = wintypes.RECT()
+        if not self._user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
+            return None
+        pt_tl = wintypes.POINT(client_rect.left, client_rect.top)
+        pt_br = wintypes.POINT(client_rect.right, client_rect.bottom)
+        self._user32.ClientToScreen(hwnd, ctypes.byref(pt_tl))
+        self._user32.ClientToScreen(hwnd, ctypes.byref(pt_br))
+
+        w = pt_br.x - pt_tl.x
+        h = pt_br.y - pt_tl.y
+        if w < 320 or h < 240:
+            return None
+
+        return int(hwnd), WindowRect(
+            left=int(pt_tl.x),
+            top=int(pt_tl.y),
+            width=int(w),
+            height=int(h),
+            is_foreground=is_fg,
+        )
+
+    def _get_cursor_rel(self, rect: WindowRect) -> tuple[int, int] | None:
+        pt = wintypes.POINT()
+        if not self._user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+        rx = int(pt.x) - rect.left
+        ry = int(pt.y) - rect.top
+        if 0 <= rx < rect.width and 0 <= ry < rect.height:
+            return rx, ry
+        return None
+
+    def _poll_hotkey_edge(self) -> bool:
+        if not self.vk_code:
+            return False
+        state = self._user32.GetAsyncKeyState(self.vk_code)
+        is_down = bool(state & 0x8000)
+        triggered = is_down and not self._prev_hotkey_down
+        self._prev_hotkey_down = is_down
+        return triggered
+
+    def grab(self) -> FrameGrab | None:
+        self._ensure_worker_initialized()
+        found = self._find_game_window()
+        if found is None:
+            self._last_frame_bgr = None
+            self._last_rect_sig = None
+            return None
+        _, rect = found
+        if not rect.is_foreground:
+            self._last_frame_bgr = None
+            self._last_rect_sig = None
+            return FrameGrab(
+                frame_bgr=np.empty((0, 0, 3), dtype=np.uint8),
+                window_rect=rect,
+                cursor_rel_pos=None,
+                manual_hotkey_pressed=False,
+            )
+
+        frame_bgr = self._capture_region(rect)
+        if frame_bgr is None or frame_bgr.size == 0:
+            return None
+
+        return FrameGrab(
+            frame_bgr=frame_bgr,
+            window_rect=rect,
+            cursor_rel_pos=self._get_cursor_rel(rect),
+            manual_hotkey_pressed=self._poll_hotkey_edge(),
+        )
+
+    def _dxcam_supports_rect(self, rect: WindowRect) -> bool:
+        if self._dxcam_camera is None:
+            return False
+        if rect.left < 0 or rect.top < 0:
+            return False
+        if self._dxcam_size is not None:
+            dw, dh = self._dxcam_size
+            if (rect.left + rect.width) > dw or (rect.top + rect.height) > dh:
+                return False
+        return True
+
+    def _capture_region(self, rect: WindowRect) -> np.ndarray | None:
+        rect_sig = (rect.left, rect.top, rect.width, rect.height)
+
+        # 若此前因 Alt+Tab / UAC / 独占全屏切换导致 DXGI_ERROR_ACCESS_LOST，冷却期后自动重建 DXGI
+        if (
+            self._dxcam_camera is None
+            and self._dxcam_retry_after > 0.0
+            and time.monotonic() >= self._dxcam_retry_after
+        ):
+            self._init_dxcam()
+
+        if self._dxcam_supports_rect(rect):
+            region = (rect.left, rect.top, rect.left + rect.width, rect.top + rect.height)
+            try:
+                frame = self._dxcam_camera.grab(region=region)
+                if frame is not None and frame.size > 0:
+                    self._last_frame_bgr = frame
+                    self._last_rect_sig = rect_sig
+                    return frame
+                # DXGI 桌面复制在画面无刷新时正常返回 None：复用上一帧，绝不触发清缓存/隐藏悬浮窗！
+                if self._last_frame_bgr is not None and self._last_rect_sig == rect_sig:
+                    return self._last_frame_bgr
+                # 首次抓帧遇到 DXGI None（刚切入完全静止画面），临时用 mss 补一帧底图
+                self._ensure_mss()
+            except Exception as exc:
+                logger.warning("dxcam 抓帧异常，暂切 mss 并将在 %.0fs 后自动尝试重建 DXGI: %s", _DXGI_RETRY_COOLDOWN_SEC, exc)
+                self._release_dxcam()
+                self._dxcam_retry_after = time.monotonic() + _DXGI_RETRY_COOLDOWN_SEC
+                self._ensure_mss()
+        else:
+            self._ensure_mss()
+
+        if self._mss is not None:
+            monitor = {
+                "left": rect.left,
+                "top": rect.top,
+                "width": rect.width,
+                "height": rect.height,
+            }
+            shot = self._mss.grab(monitor)
+            bgra = np.asarray(shot, dtype=np.uint8)
+            frame = bgra[:, :, :3].copy()
+            self._last_frame_bgr = frame
+            self._last_rect_sig = rect_sig
+            return frame
+        return None
+
+    def close(self) -> None:
+        self._last_frame_bgr = None
+        self._last_rect_sig = None
+        self._release_dxcam()
+        if self._mss is not None:
+            try:
+                self._mss.close()
+            except Exception:
+                pass
+            self._mss = None
+        if self._com_initialized:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+            self._com_initialized = False
+        self._driver_initialized = False

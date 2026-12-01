@@ -1,0 +1,51 @@
+name: Build Windows Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[windows]" pyinstaller
+
+      - name: Build Windows executables with PyInstaller
+        run: |
+          .venv\Scripts\pyinstaller.exe --noconfirm --clean --onedir --windowed `
+            --name tkf-price `
+            --add-data "config.default.yaml;." `
+            --collect-all rapidocr_onnxruntime `
+            --collect-all onnxruntime `
+            --collect-all comtypes `
+            --collect-all dxcam `
+            src/tkf_price/main.py
+          .venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --console `
+            --name tkf-sync `
+            --add-data "config.default.yaml;." `
+            src/tkf_price/cli/sync.py
+          Copy-Item dist\tkf-sync.exe dist\tkf-price\tkf-sync.exe
+          Copy-Item config.default.yaml dist\tkf-price\config.yaml
+
+      - name: Package zip artifact
+        run: Compress-Archive -Path dist\tkf-price\* -DestinationPath tkf-price-windows-x64.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tkf-price-windows-x64
+          path: tkf-price-windows-x64.zip

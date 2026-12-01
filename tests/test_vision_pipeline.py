@@ -1,0 +1,289 @@
+"""端到端视觉管线测试：网格分割、多格合并、旋转图标、视觉孪生消歧、帧间缓存与悬停精查。"""
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+
+from tkf_price.config import load_config
+from tkf_price.data.icon_index import IconIndexBuilder
+from tkf_price.data.price_db import PriceDatabase
+from tkf_price.data.tarkov_api import SyncPayload
+from tkf_price.models import ItemRecord, PriceSource
+from tkf_price.overlay.annotator import render_tags_on_bgr
+from tkf_price.vision.ocr_engine import OcrEngine
+from tkf_price.vision.pipeline import HybridVisionPipeline
+
+
+def _make_sprite(cols: int, rows: int, kind: str) -> Image.Image:
+    """生成具有塔科夫标准尺寸 (63*cols+1, 63*rows+1) 的透明 RGBA 合成物品图标。"""
+    w = cols * 63 + 1
+    h = rows * 63 + 1
+    im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+
+    if kind == "gpu":
+        # 2x1 显卡：深灰金属机身 + 双蓝色风扇环 + 金手指
+        d.rounded_rectangle([8, 10, w - 9, h - 11], radius=5, fill=(45, 52, 62, 255), outline=(140, 155, 170, 255), width=2)
+        d.ellipse([18, 16, 52, 50], fill=(22, 26, 32, 255), outline=(56, 189, 248, 255), width=3)
+        d.ellipse([72, 16, 106, 50], fill=(22, 26, 32, 255), outline=(56, 189, 248, 255), width=3)
+        d.rectangle([24, h - 10, 74, h - 5], fill=(234, 179, 8, 255))
+    elif kind == "battery":
+        # 4x2 坦克电池：墨绿军用外壳 + 橙色警示带 + 顶部金属电极
+        d.rounded_rectangle([12, 18, w - 13, h - 12], radius=8, fill=(52, 78, 56, 255), outline=(120, 145, 115, 255), width=3)
+        d.rectangle([22, 46, w - 23, 70], fill=(217, 119, 6, 255))
+        d.rectangle([45, 8, 72, 20], fill=(180, 185, 190, 255))
+        d.rectangle([w - 72, 8, w - 45, 20], fill=(180, 185, 190, 255))
+    elif kind == "medkit":
+        # 1x1 急救包：深红十字主体
+        d.rounded_rectangle([9, 9, w - 10, h - 10], radius=6, fill=(165, 38, 42, 255), outline=(235, 220, 210, 255), width=2)
+        d.rectangle([27, 18, 36, 46], fill=(245, 245, 245, 255))
+        d.rectangle([18, 27, 46, 36], fill=(245, 245, 245, 255))
+    elif kind == "bolt":
+        # 1x1 螺栓：银灰色六角斜杆
+        d.polygon([(14, 48), (44, 18), (50, 24), (20, 54)], fill=(175, 182, 190, 255))
+        d.regular_polygon((46, 20, 11), n_sides=6, fill=(210, 216, 224, 255), outline=(90, 95, 102, 255))
+    elif kind == "key_twin":
+        # 1x1 同外观钥匙（两把不同价格钥匙共享完全相同的视觉模板）
+        d.ellipse([12, 12, 34, 34], fill=(185, 150, 82, 255), outline=(240, 215, 140, 255), width=2)
+        d.ellipse([19, 19, 27, 27], fill=(0, 0, 0, 0))
+        d.polygon([(30, 30), (54, 54), (49, 58), (25, 34)], fill=(195, 160, 90, 255))
+        d.rectangle([42, 46, 52, 52], fill=(220, 185, 110, 255))
+    elif kind == "fuel":
+        # 2x2 油桶：深蓝金属桶身 + 黄色把手
+        d.rounded_rectangle([14, 22, w - 15, h - 12], radius=8, fill=(38, 72, 128, 255), outline=(145, 175, 215, 255), width=3)
+        d.rectangle([38, 8, w - 38, 24], fill=(234, 179, 8, 255))
+        d.line([(26, 38), (w - 26, h - 24)], fill=(185, 205, 230, 255), width=4)
+        d.line([(w - 26, 38), (26, h - 24)], fill=(185, 205, 230, 255), width=4)
+    return im
+
+
+def _paste_item(
+    canvas: Image.Image,
+    gx: int,
+    gy: int,
+    c0: int,
+    r0: int,
+    sprite: Image.Image,
+    cell_px: int = 63,
+    rotate_cw: bool = False,
+    bg_tint: tuple[int, int, int] = (24, 28, 32),
+) -> tuple[int, int, int, int]:
+    """按塔科夫渲染规则将物品绘制到网格，覆盖其内部格线。"""
+    sp = sprite.rotate(-90, expand=True) if rotate_cw else sprite
+    cols = max(1, round((sp.width - 1) / cell_px))
+    rows = max(1, round((sp.height - 1) / cell_px))
+
+    x = gx + c0 * cell_px
+    y = gy + r0 * cell_px
+    w = cols * cell_px + 1
+    h = rows * cell_px + 1
+
+    draw = ImageDraw.Draw(canvas)
+    # 覆盖内部格线（只保留最外一圈 #495154 边线）
+    draw.rectangle([x + 1, y + 1, x + w - 2, y + h - 2], fill=bg_tint)
+    canvas.paste(sp, (x, y), sp)
+    draw.rectangle([x, y, x + w - 1, y + h - 1], outline=(78, 86, 90), width=1)
+    return x, y, w, h
+
+
+class _StubOcrEngine(OcrEngine):
+    """可控 OCR 桩：在无须下载额外权重时精准验证简称消歧与悬停 Tooltip 精查分支。"""
+
+    def __init__(self, short_map: dict[tuple[int, int], str], tooltip_text: str = "") -> None:
+        super().__init__(enabled=True)
+        self.short_map = short_map
+        self.tooltip_text = tooltip_text
+
+    def read_short_name(
+        self, bgr_crop: np.ndarray, cols: int = 1, rows: int = 1
+    ) -> tuple[str, float]:
+        h, w = bgr_crop.shape[:2]
+        for (tw, th), txt in self.short_map.items():
+            if abs(w - tw) <= 5 and abs(h - th) <= 5:
+                return txt, 0.96
+        return "", 0.0
+
+    def read_hover_tooltip(
+        self,
+        bgr_frame: np.ndarray,
+        cursor_x: int,
+        cursor_y: int,
+        cell_px: float = 63.0,
+    ) -> tuple[str, float]:
+        if self.tooltip_text:
+            return self.tooltip_text, 0.98
+        return "", 0.0
+
+
+def test_full_hybrid_pipeline_synthetic_1080p(tmp_path: Path) -> None:
+    cfg = load_config()
+    cfg.vision.stable_frames_required = 2
+
+    icons_dir = tmp_path / "icons"
+    icons_dir.mkdir()
+    index_path = tmp_path / "icon_index.npz"
+    db_path = tmp_path / "prices.db"
+
+    items = [
+        ItemRecord(uid="gpu", name="显卡", short_name="显卡", slots=2, width=2, height=1, best_price=420_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="battery", name="6-STEN-140-M军用电池", short_name="坦克电池", slots=8, width=4, height=2, best_price=183_400, best_source=PriceSource.FLEA),
+        ItemRecord(uid="medkit", name="Salewa急救包", short_name="大血包", slots=1, width=1, height=1, best_price=36_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="bolt", name="螺栓", short_name="螺栓", slots=1, width=1, height=1, best_price=8_500, best_source=PriceSource.TRADER),
+        ItemRecord(uid="fuel", name="金属燃料罐", short_name="大油桶", slots=4, width=2, height=2, best_price=95_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="key314", name="宿舍314神秘房间钥匙", short_name="314神秘", slots=1, width=1, height=1, best_price=2_800_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="key118", name="宿舍118房间钥匙", short_name="118钥匙", slots=1, width=1, height=1, best_price=55_000, best_source=PriceSource.TRADER),
+    ]
+    sprites = {
+        "gpu": _make_sprite(2, 1, "gpu"),
+        "battery": _make_sprite(4, 2, "battery"),
+        "medkit": _make_sprite(1, 1, "medkit"),
+        "bolt": _make_sprite(1, 1, "bolt"),
+        "fuel": _make_sprite(2, 2, "fuel"),
+        "key314": _make_sprite(1, 1, "key_twin"),
+        "key118": _make_sprite(1, 1, "key_twin"),
+    }
+    for uid, sp in sprites.items():
+        sp.save(icons_dir / f"{uid}.webp", format="WEBP", lossless=True)
+
+    db = PriceDatabase(db_path, mode="pvp")
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
+        mode="pvp",
+    )
+
+    builder = IconIndexBuilder(icons_dir=icons_dir, index_path=index_path)
+    idx, dims_map = builder.build_index(items)
+    db.update_dimensions(dims_map)
+    assert idx.total_indexed == len(items)
+    # 确认视觉孪生检测成功识别了两把同外观钥匙！
+    b11 = idx.buckets[(1, 1)]
+    i314 = b11.uids.index("key314")
+    i118 = b11.uids.index("key118")
+    assert b11.has_twin[i314] and b11.has_twin[i118]
+
+    # 构造 1920x1080 塔科夫背包 + 搜刮箱合成帧
+    canvas = Image.new("RGB", (1920, 1080), (16, 18, 21))
+    draw = ImageDraw.Draw(canvas)
+
+    def draw_empty_grid(gx: int, gy: int, cols: int, rows: int, pitch: int = 63) -> None:
+        w = cols * pitch + 1
+        h = rows * pitch + 1
+        draw.rectangle([gx, gy, gx + w - 1, gy + h - 1], fill=(22, 25, 28), outline=(78, 86, 90), width=1)
+        for c in range(1, cols):
+            x = gx + c * pitch
+            draw.line([(x, gy), (x, gy + h - 1)], fill=(78, 86, 90), width=1)
+        for r in range(1, rows):
+            y = gy + r * pitch
+            draw.line([(gx, y), (gx + w - 1, y)], fill=(78, 86, 90), width=1)
+
+    # 左侧背包 5x5 + 右侧搜索箱 6x5
+    draw_empty_grid(680, 220, 5, 5)
+    draw_empty_grid(1220, 220, 6, 5)
+
+    # 放置多格物品、旋转物品、四档价值物品及视觉孪生钥匙
+    _paste_item(canvas, 680, 220, 0, 0, sprites["gpu"], bg_tint=(38, 28, 46))           # 2x1 紫底红价
+    _paste_item(canvas, 680, 220, 3, 0, sprites["gpu"], rotate_cw=True)                # 1x2 顺时针旋转显卡！
+    _paste_item(canvas, 680, 220, 0, 2, sprites["fuel"], bg_tint=(22, 34, 48))         # 2x2 紫价油桶
+    _paste_item(canvas, 680, 220, 2, 2, sprites["medkit"])                             # 1x1 蓝价急救包
+    _paste_item(canvas, 680, 220, 2, 3, sprites["bolt"])                               # 1x1 白价螺栓(商)
+    _paste_item(canvas, 1220, 220, 0, 0, sprites["battery"], bg_tint=(30, 36, 26))     # 4x2 红价坦克电池
+    key_box = _paste_item(canvas, 1220, 220, 4, 0, sprites["key314"])                  # 1x1 视觉孪生钥匙
+
+    frame_bgr = cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR)
+
+    # 1. 验证视觉孪生在无简称 OCR 时标记为低置信度，再经悬停 Tooltip OCR 精准升级为 314 神秘钥匙！
+    stub_ocr = _StubOcrEngine(short_map={}, tooltip_text="宿舍314神秘房间钥匙")
+    pipeline = HybridVisionPipeline(cfg=cfg, db=db, icon_index=idx, ocr=stub_ocr)
+
+    # 第 1 帧：刚打开背包，等待 2 帧稳定（模拟过滤搜索转圈）
+    out1 = pipeline.process_frame(frame_bgr, now_ts=1.0)
+    assert out1.inventory_open is True
+    assert abs(out1.cell_px - 63.0) <= 2.0
+    assert len(out1.tags) == 0  # 未满 2 帧稳定，尚不贴标
+
+    # 第 2 帧：稳定触发全盘识别
+    out2 = pipeline.process_frame(frame_bgr, now_ts=1.15)
+    found_uids = {r.item.uid for r in out2.results if r.item is not None}
+    assert {"gpu", "battery", "fuel", "medkit", "bolt"}.issubset(found_uids)
+    # 确认正常与旋转显卡均成功识别（共 2 张显卡）
+    gpu_hits = [r for r in out2.results if r.item and r.item.uid == "gpu"]
+    assert len(gpu_hits) == 2
+    assert all(not r.is_low_confidence for r in gpu_hits)
+
+    # 视觉孪生钥匙在未读出简称时应标记为低置信度
+    key_recs = [
+        r for r in out2.results if abs(r.cell.x - key_box[0]) <= 4 and abs(r.cell.y - key_box[1]) <= 4
+    ]
+    assert len(key_recs) == 1
+    assert key_recs[0].is_low_confidence is True
+
+    # 第 3 帧：静态格子命中 0ms 缓存，鼠标移到钥匙上开始驻留
+    kx, ky = key_box[0] + 30, key_box[1] + 30
+    out3 = pipeline.process_frame(frame_bgr, cursor_pos=(kx, ky), now_ts=1.30)
+    assert any(r.matched_via == "cache" for r in out3.results)
+
+    # 第 4 帧：鼠标驻留超过 150ms -> 自动触发悬停 Tooltip OCR 精查转正！
+    out4 = pipeline.process_frame(frame_bgr, cursor_pos=(kx, ky), now_ts=1.55)
+    key_upgraded = [
+        r for r in out4.results if abs(r.cell.x - key_box[0]) <= 4 and abs(r.cell.y - key_box[1]) <= 4
+    ][0]
+    assert key_upgraded.item is not None and key_upgraded.item.uid == "key314"
+    assert key_upgraded.is_low_confidence is False
+    assert key_upgraded.matched_via == "hover_ocr"
+
+    # 验证离线渲染标注图无异常
+    annotated = render_tags_on_bgr(frame_bgr, out4.tags, cfg.display, cell_px=out4.cell_px, debug_boxes=True)
+    assert annotated.shape == frame_bgr.shape
+
+    # 第 5 帧（回归测试 P0-3）：仅移除单个 1x1 物品（bolt）-> 20x12 分块短路必须立刻唤醒，绝不残留幽灵价签！
+    canvas_removed = canvas.copy()
+    d_rm = ImageDraw.Draw(canvas_removed)
+    bx, by = 680 + 2 * 63, 220 + 3 * 63
+    d_rm.rectangle([bx + 1, by + 1, bx + 62, by + 62], fill=(22, 25, 28))
+    frame_removed = cv2.cvtColor(np.array(canvas_removed), cv2.COLOR_RGB2BGR)
+    out5 = pipeline.process_frame(frame_removed, now_ts=1.80)
+    uids_after_remove = {r.item.uid for r in out5.results if r.item is not None}
+    assert "bolt" not in uids_after_remove
+
+
+def test_frame_cache_invalidates_on_stack_corner_change() -> None:
+    from tkf_price.models import GridCellBox, RecognitionResult
+    from tkf_price.vision.frame_cache import CellFrameCache
+
+    cache = CellFrameCache(stable_frames_required=1)
+    cell = GridCellBox(x=100, y=100, w=63, h=63, cols=1, rows=1)
+    crop1 = np.full((63, 63, 3), 30, dtype=np.uint8)
+    cv2.putText(crop1, "60", (36, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 235, 235), 1)
+
+    cache.begin_frame()
+    st1, _ = cache.check_cell(cell, crop1)
+    assert st1 == "need_recognize"
+    ammo = ItemRecord(uid="m855", name="M855", short_name="M855", stack_max_size=80, best_price=81, best_source=PriceSource.TRADER)
+    cache.store(RecognitionResult(cell=cell, item=ammo, confidence=0.9, is_low_confidence=False, matched_via="icon", stack_count=60))
+
+    # 右下角堆叠数字由 "60" 变为 "30"（其余区域完全不变）-> 必须触发缓存失效重新读取数量
+    crop2 = np.full((63, 63, 3), 30, dtype=np.uint8)
+    cv2.putText(crop2, "30", (36, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 235, 235), 1)
+    cache.begin_frame()
+    st2, _ = cache.check_cell(cell, crop2)
+    assert st2 != "hit"
+
+
+def test_resolution_presets_and_empty_mesh_rejection() -> None:
+    from tkf_price.vision.grid_detector import GridDetector, parse_resolution_expected_cell
+
+    assert parse_resolution_expected_cell("auto") is None
+    assert parse_resolution_expected_cell("1920x1080") == 63.0
+    assert parse_resolution_expected_cell("2560x1440") == 84.0
+    assert parse_resolution_expected_cell("3440x1440") == 84.0
+    assert parse_resolution_expected_cell("3840x2160") == 126.0
+    assert parse_resolution_expected_cell("2K") == 84.0
+    assert parse_resolution_expected_cell("4K") == 126.0
+
+    # 模拟塔科夫空仓库的细密斜向网纹格（高 raw std，但 5x5 模糊后完全平坦）
+    yy, xx = np.indices((52, 52))
+    mesh = np.where((xx + yy) % 2 == 0, 52, 26).astype(np.uint8)
+    gd = GridDetector()
+    assert gd._is_empty_cell(mesh, None) is True

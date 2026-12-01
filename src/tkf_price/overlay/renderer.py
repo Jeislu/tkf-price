@@ -1,0 +1,351 @@
+"""基于 PySide6 的无边框透明穿透悬浮窗（支持 Windows 实机叠加与 macOS 截图预览）。"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import sys
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QGuiApplication,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PySide6.QtWidgets import QWidget
+
+from tkf_price.capture.base import WindowRect
+from tkf_price.config import DisplayConfig
+from tkf_price.models import OverlayTag, PriceSource, ValueTier
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_color(value: str) -> QColor:
+    text = value.strip()
+    if text.startswith("rgba(") and text.endswith(")"):
+        parts = [int(p.strip()) for p in text[5:-1].split(",")]
+        if len(parts) == 4:
+            return QColor(parts[0], parts[1], parts[2], parts[3])
+    return QColor(text)
+
+
+def tier_qcolor(tier: ValueTier, cfg: DisplayConfig) -> QColor:
+    if tier == ValueTier.RED:
+        return _parse_color(cfg.colors.red)
+    if tier == ValueTier.PURPLE:
+        return _parse_color(cfg.colors.purple)
+    if tier == ValueTier.BLUE:
+        return _parse_color(cfg.colors.blue)
+    return _parse_color(cfg.colors.white)
+
+
+def paint_overlay_tags(
+    painter: QPainter,
+    tags: list[OverlayTag],
+    display_cfg: DisplayConfig,
+    cell_px: float = 63.0,
+    debug_boxes: bool = False,
+) -> None:
+    """在任意 QPainter 画布上绘制极简四档价值价签与来源角标。"""
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+    scale = max(0.75, min(2.2, cell_px / 63.0))
+    pill_bg = _parse_color(display_cfg.colors.pill_bg)
+    low_conf_color = _parse_color(display_cfg.colors.low_confidence)
+    flea_bg = _parse_color(display_cfg.colors.badge_flea_bg)
+    flea_fg = _parse_color(display_cfg.colors.badge_flea_fg)
+    trader_bg = _parse_color(display_cfg.colors.badge_trader_bg)
+    trader_fg = _parse_color(display_cfg.colors.badge_trader_fg)
+
+    font_family = "Microsoft YaHei UI" if sys.platform == "win32" else "PingFang SC"
+
+    for tag in tags:
+        if debug_boxes:
+            pen_color = QColor("#22C55E") if not tag.is_low_confidence else QColor("#F59E0B")
+            painter.setPen(QPen(pen_color, 1.0, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(tag.x + 0.5, tag.y + 0.5, tag.w - 1, tag.h - 1))
+
+        # 动态微调字号，保证 1x1 格子绝不溢出且尽量避开右下角耐久/数量
+        base_px = max(9.0, display_cfg.base_font_size * scale)
+        if tag.w <= int(72 * scale) and len(tag.price_text) >= 5:
+            base_px *= 0.78
+        elif tag.w <= int(72 * scale) and len(tag.price_text) >= 4:
+            base_px *= 0.86
+
+        price_font = QFont(font_family)
+        price_font.setPixelSize(int(round(base_px)))
+        price_font.setBold(tag.tier == ValueTier.RED or tag.tier == ValueTier.PURPLE)
+        fm_price = QFontMetricsF(price_font)
+
+        badge_font = QFont(font_family)
+        badge_font.setPixelSize(max(8, int(round(base_px * 0.76))))
+        badge_font.setBold(True)
+        fm_badge = QFontMetricsF(badge_font)
+
+        has_badge = bool(tag.badge_text)
+        badge_w = (fm_badge.horizontalAdvance(tag.badge_text) + 3.0 * scale) if has_badge else 0.0
+        gap = (2.0 * scale) if has_badge else 0.0
+        price_w = fm_price.horizontalAdvance(tag.price_text)
+
+        pad_x = 2.0 * scale
+        pad_y = 1.5 * scale
+        text_h = max(fm_price.height(), fm_badge.height())
+        pill_w = pad_x * 2 + badge_w + gap + price_w
+        pill_h = text_h + pad_y * 2
+
+        # 若 1x1 格胶囊宽于 66% 格宽，二次微缩字号以保护右下角耐久/数量可读性
+        if tag.w <= int(72 * scale) and pill_w > tag.w * 0.66 and base_px > 8.5:
+            shrink = max(0.74, (tag.w * 0.66) / max(1.0, pill_w))
+            base_px = max(8.0, base_px * shrink)
+            price_font.setPixelSize(int(round(base_px)))
+            fm_price = QFontMetricsF(price_font)
+            badge_font.setPixelSize(max(7, int(round(base_px * 0.76))))
+            fm_badge = QFontMetricsF(badge_font)
+            badge_w = (fm_badge.horizontalAdvance(tag.badge_text) + 2.5 * scale) if has_badge else 0.0
+            gap = (1.5 * scale) if has_badge else 0.0
+            price_w = fm_price.horizontalAdvance(tag.price_text)
+            text_h = max(fm_price.height(), fm_badge.height())
+            pill_w = pad_x * 2 + badge_w + gap + price_w
+            pill_h = text_h + pad_y * 2
+
+        # 若堆叠物品在格子头顶展示（anchor == "top"），贴顶左对齐，避开右下角数量与带出勾，同时尽量少遮挡右上角名称；
+        # 普通单件贴在物品框左下角（避开原生右上角简称和右下角耐久/带出勾）
+        if tag.anchor == "top":
+            px = float(tag.x + 2)
+            py = float(tag.y + 1)
+        else:
+            px = float(tag.x + 2)
+            py = float(tag.y + tag.h - pill_h - 2)
+            if py < tag.y + 1:
+                py = float(tag.y + 1)
+
+        pill_rect = QRectF(px, py, pill_w, pill_h)
+        path = QPainterPath()
+        path.addRoundedRect(pill_rect, 3.0 * scale, 3.0 * scale)
+
+        painter.fillPath(path, pill_bg)
+
+        # 大红物品增加微红描边，视觉一眼锁定
+        if tag.tier == ValueTier.RED and not tag.is_low_confidence:
+            border_pen = QPen(tier_qcolor(ValueTier.RED, display_cfg), 1.1)
+        elif tag.tier == ValueTier.PURPLE and not tag.is_low_confidence:
+            c = tier_qcolor(ValueTier.PURPLE, display_cfg)
+            c.setAlpha(155)
+            border_pen = QPen(c, 0.9)
+        else:
+            border_pen = QPen(QColor(255, 255, 255, 36), 0.7)
+
+        painter.setPen(border_pen)
+        painter.drawPath(path)
+
+        cur_x = px + pad_x
+        if has_badge:
+            badge_h = pill_h - 3.0 * scale
+            badge_rect = QRectF(cur_x, py + (pill_h - badge_h) / 2.0, badge_w, badge_h)
+            b_bg = flea_bg if tag.source == PriceSource.FLEA else trader_bg
+            b_fg = flea_fg if tag.source == PriceSource.FLEA else trader_fg
+            if tag.is_low_confidence:
+                b_bg = QColor(b_bg.red(), b_bg.green(), b_bg.blue(), 145)
+
+            b_path = QPainterPath()
+            b_path.addRoundedRect(badge_rect, 2.0 * scale, 2.0 * scale)
+            painter.fillPath(b_path, b_bg)
+            painter.setFont(badge_font)
+            painter.setPen(b_fg)
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, tag.badge_text)
+            cur_x += badge_w + gap
+
+        painter.setFont(price_font)
+        p_color = low_conf_color if (tag.is_low_confidence and tag.price <= 0) else tier_qcolor(
+            tag.tier, display_cfg
+        )
+        if tag.is_low_confidence and tag.price > 0:
+            p_color = QColor(p_color.red(), p_color.green(), p_color.blue(), 195)
+        painter.setPen(p_color)
+        baseline_y = py + (pill_h - fm_price.height()) / 2.0 + fm_price.ascent()
+        painter.drawText(QPointF(cur_x, baseline_y), tag.price_text)
+
+        if debug_boxes and tag.item_name:
+            dbg_font = QFont(font_family)
+            dbg_font.setPixelSize(max(9, int(round(9 * scale))))
+            painter.setFont(dbg_font)
+            painter.setPen(QColor("#A7F3D0"))
+            info = f"{tag.item_name[:8]} ({tag.matched_via}:{tag.confidence:.2f})"
+            painter.drawText(QPointF(tag.x + 2, tag.y + 11 * scale), info)
+
+
+class PriceOverlayWindow(QWidget):
+    """Windows 实机无焦点全穿透透明悬浮窗。"""
+
+    def __init__(self, display_cfg: DisplayConfig) -> None:
+        super().__init__()
+        self.display_cfg = display_cfg
+        self._tags: list[OverlayTag] = []
+        self._cell_px: float = 63.0
+        self.debug_boxes: bool = False
+        self._win32_applied = False
+
+        flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+    def _apply_win32_clickthrough(self) -> None:
+        if self._win32_applied or sys.platform != "win32":
+            return
+        try:
+            from ctypes import wintypes
+
+            hwnd = int(self.winId())
+            user32 = ctypes.windll.user32
+            gwl_exstyle = -20
+            ws_ex_layered = 0x00080000
+            ws_ex_transparent = 0x00000020
+            ws_ex_topmost = 0x00000008
+            ws_ex_toolwindow = 0x00000080
+            ws_ex_noactivate = 0x08000000
+            swp_framechanged = 0x0020
+            swp_nomove = 0x0002
+            swp_nosize = 0x0001
+            swp_nozorder = 0x0004
+            swp_noactivate = 0x0010
+            wda_excludefromcapture = 0x00000011
+
+            get_fn = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+            set_fn = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            get_fn.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_fn.restype = ctypes.c_ssize_t
+            set_fn.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            set_fn.restype = ctypes.c_ssize_t
+
+            style = int(get_fn(hwnd, gwl_exstyle))
+            new_style = (
+                style
+                | ws_ex_layered
+                | ws_ex_transparent
+                | ws_ex_topmost
+                | ws_ex_toolwindow
+                | ws_ex_noactivate
+            )
+            set_fn(hwnd, gwl_exstyle, new_style)
+
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            user32.SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                swp_framechanged | swp_nomove | swp_nosize | swp_nozorder | swp_noactivate,
+            )
+
+            # 关键防自捕闪烁：告知 Windows DWM 从 DXGI/BitBlt 截屏中排除本悬浮窗，
+            # 彻底杜绝 dxcam/mss 把上一帧价签重新截回导致 2~3Hz 无限频闪死循环！
+            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+            if not user32.SetWindowDisplayAffinity(hwnd, wda_excludefromcapture):
+                logger.warning(
+                    "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 失败（系统可能低于 Win10 2004）"
+                )
+            self._win32_applied = True
+        except Exception as exc:
+            logger.warning("应用 Win32 鼠标穿透/防自捕属性失败: %s", exc)
+
+    @staticmethod
+    def _physical_rect_to_logical(rect: WindowRect) -> tuple[int, int, int, int]:
+        """将 Win32 物理像素客户区坐标转换为 Qt 6 逻辑坐标（精确支持多显示器混排与任意 DPI 缩放）。
+
+        Qt 6 Windows Per-Monitor DPI v2 契约：
+        QScreen.geometry().topLeft() 已是原生虚拟桌面物理原点（不除以 DPR），仅 width()/height() 按 DPR 缩放。
+        因此命中判定与相对偏移均以 geo.x()/geo.y() 为原生原点，绝不可再乘以 dpr！
+        """
+        cx = rect.left + rect.width // 2
+        cy = rect.top + rect.height // 2
+        target_screen = None
+        for scr in QGuiApplication.screens():
+            dpr = max(1.0, float(scr.devicePixelRatio()))
+            geo = scr.geometry()
+            px_l = int(geo.x())
+            px_t = int(geo.y())
+            px_r = px_l + int(round(geo.width() * dpr))
+            px_b = px_t + int(round(geo.height() * dpr))
+            if px_l <= cx < px_r and px_t <= cy < px_b:
+                target_screen = scr
+                break
+        if target_screen is None:
+            target_screen = QGuiApplication.primaryScreen()
+        dpr = max(1.0, float(target_screen.devicePixelRatio())) if target_screen else 1.0
+        geo = target_screen.geometry() if target_screen else None
+        if geo is not None and dpr != 1.0:
+            origin_x = int(geo.x())
+            origin_y = int(geo.y())
+            log_x = origin_x + int(round((rect.left - origin_x) / dpr))
+            log_y = origin_y + int(round((rect.top - origin_y) / dpr))
+            log_w = max(1, int(round(rect.width / dpr)))
+            log_h = max(1, int(round(rect.height / dpr)))
+            return log_x, log_y, log_w, log_h
+        return rect.left, rect.top, rect.width, rect.height
+
+    def sync_to_window(self, rect: WindowRect) -> None:
+        """使悬浮窗按真实物理像素精确对齐游戏客户区（兼容高分屏 DPI 缩放），失焦时自动隐藏。"""
+        if not rect.is_foreground:
+            if self.isVisible():
+                self.hide()
+            return
+        lx, ly, lw, lh = self._physical_rect_to_logical(rect)
+        if self.x() != lx or self.y() != ly or self.width() != lw or self.height() != lh:
+            self.setGeometry(lx, ly, lw, lh)
+        if not self.isVisible():
+            self.show()
+            self._apply_win32_clickthrough()
+
+    def set_tags(self, tags: list[OverlayTag], cell_px: float = 63.0) -> None:
+        self._tags = tags
+        self._cell_px = cell_px
+        self.update()
+
+    def clear_tags(self) -> None:
+        if self._tags:
+            self._tags = []
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        if not self._tags:
+            return
+        painter = QPainter(self)
+        # OverlayTag 坐标与 cell_px 均以抓帧物理像素为单位；按 1/dpr 反向缩放，确保与游戏画面 1:1 像素对齐
+        dpr = float(self.devicePixelRatioF())
+        if dpr > 0.0 and abs(dpr - 1.0) > 1e-3:
+            painter.scale(1.0 / dpr, 1.0 / dpr)
+        paint_overlay_tags(
+            painter=painter,
+            tags=self._tags,
+            display_cfg=self.display_cfg,
+            cell_px=self._cell_px,
+            debug_boxes=self.debug_boxes,
+        )
+        painter.end()

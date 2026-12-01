@@ -1,0 +1,98 @@
+"""系统托盘菜单：支持 PvP/PvE 切换、暂停、立即同步物价、开关调试框与退出。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+
+
+def _create_tray_icon() -> QIcon:
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setBrush(QColor("#111827"))
+    painter.setPen(QColor("#FF4D4F"))
+    painter.drawRoundedRect(4, 4, 56, 56, 12, 12)
+    font = QFont("Arial")
+    font.setPixelSize(34)
+    font.setBold(True)
+    painter.setFont(font)
+    painter.setPen(QColor("#FDE68A"))
+    painter.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter, "₽")
+    painter.end()
+    return QIcon(pix)
+
+
+class TrayController:
+    """管理极简系统托盘交互。"""
+
+    def __init__(
+        self,
+        initial_mode: str,
+        on_toggle_pause: Callable[[bool], None],
+        on_switch_mode: Callable[[str], None],
+        on_refresh_prices: Callable[[], None],
+        on_toggle_debug: Callable[[bool], None],
+        on_quit: Callable[[], None],
+    ) -> None:
+        self.tray = QSystemTrayIcon(_create_tray_icon())
+        self.tray.setToolTip("塔科夫物价悬浮窗")
+
+        menu = QMenu()
+        self._status_action = QAction("状态：初始化中...", menu)
+        self._status_action.setEnabled(False)
+        menu.addAction(self._status_action)
+        menu.addSeparator()
+
+        self._pause_action = QAction("暂停识别", menu)
+        self._pause_action.setCheckable(True)
+        self._pause_action.toggled.connect(on_toggle_pause)
+        menu.addAction(self._pause_action)
+
+        # PvP / PvE 模式单选组
+        mode_menu = menu.addMenu("游戏模式")
+        mode_group = QActionGroup(mode_menu)
+        self._pvp_action = QAction("PvP 正式服", mode_menu, checkable=True)
+        self._pve_action = QAction("PvE 模式", mode_menu, checkable=True)
+        mode_group.addAction(self._pvp_action)
+        mode_group.addAction(self._pve_action)
+        if initial_mode.lower() == "pve":
+            self._pve_action.setChecked(True)
+        else:
+            self._pvp_action.setChecked(True)
+        self._pvp_action.triggered.connect(lambda: on_switch_mode("pvp"))
+        self._pve_action.triggered.connect(lambda: on_switch_mode("pve"))
+        mode_menu.addAction(self._pvp_action)
+        mode_menu.addAction(self._pve_action)
+
+        refresh_action = QAction("立即更新物价库", menu)
+        refresh_action.triggered.connect(on_refresh_prices)
+        menu.addAction(refresh_action)
+
+        debug_action = QAction("显示识别调试框", menu)
+        debug_action.setCheckable(True)
+        debug_action.toggled.connect(on_toggle_debug)
+        menu.addAction(debug_action)
+
+        menu.addSeparator()
+        quit_action = QAction("退出", menu)
+        quit_action.triggered.connect(on_quit)
+        menu.addAction(quit_action)
+
+        # 强引用挂载到 self，防止 Python GC 提前销毁 QMenu 导致 Windows 右键托盘菜单空白或崩溃
+        self._menu = menu
+        self._mode_menu = mode_menu
+        self._mode_group = mode_group
+        self.tray.setContextMenu(self._menu)
+        self.tray.show()
+
+    def update_status(self, text: str) -> None:
+        self._status_action.setText(f"状态：{text}")
+        self.tray.setToolTip(f"塔科夫物价悬浮窗 - {text}")
+
+    def show_message(self, title: str, message: str, duration_ms: int = 3500) -> None:
+        self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, duration_ms)
