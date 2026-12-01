@@ -26,6 +26,8 @@ class ItemRecord:
     uid: str
     name: str
     short_name: str
+    en_name: str = ""
+    en_short_name: str = ""
     tags: list[str] = field(default_factory=list)
     slots: int = 1
     width: int = 0

@@ -452,3 +452,100 @@ def test_pipeline_suppresses_contradicted_and_low_conf_red_fallbacks(tmp_path: P
     assert rec3.item is None
 
 
+def test_dogtag_high_visual_not_suppressed_by_player_username(tmp_path: Path) -> None:
+    """回归测试 方案 B：1×1 狗牌右上角印的是阵亡玩家随机 ID，高视觉命中狗牌不得被判 OCR 矛盾而抹杀。"""
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "dogtag.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="dogtag_usec",
+                    name="狗牌 USEC",
+                    short_name="狗牌",
+                    en_name="Dogtag USEC",
+                    en_short_name="Dogtag",
+                    width=1,
+                    height=1,
+                    best_price=459,
+                    best_source=PriceSource.TRADER,
+                )
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-01",
+        ),
+        mode="pve",
+    )
+
+    class _UserOcr(OcrEngine):
+        def read_short_name(self, bgr_crop: np.ndarray, cols: int = 1, rows: int = 1, allow_det_fallback: bool = True):
+            return "x01xico", 0.94
+
+        def read_short_name_precise(self, bgr_crop: np.ndarray, cols: int = 1, rows: int = 1):
+            return "x01xico", 0.94
+
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=_UserOcr(enabled=True))
+    rec, _, _ = pipe._finalize_cell_recognition(
+        cell=GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate(
+                uid="dogtag_usec",
+                score=0.86,
+                color_score=0.86,
+                edge_score=0.86,
+                rotated=False,
+                has_visual_twin=False,
+                twin_uids=(),
+            )
+        ],
+        allow_ocr=True,
+    )
+    assert rec.item is not None and rec.item.uid == "dogtag_usec"
+    assert rec.is_low_confidence is False
+
+
+def test_deep_visual_index_letterbox_and_equip_bucket_scoring() -> None:
+    """单元测试 方案 B：验证 DINOv2 等比信箱预处理及 2×2 穿戴槽向量复用点积。"""
+    from tkf_price.data.deep_embedder import (
+        DINOV2_EMBED_DIM,
+        DINOV2_INPUT_SIZE,
+        DeepBucket,
+        DeepVisualIndex,
+        _letterbox_bgr_to_square,
+    )
+
+    rect_img = np.full((63, 189, 3), 120, dtype=np.uint8)
+    sq = _letterbox_bgr_to_square(rect_img)
+    assert sq.shape == (DINOV2_INPUT_SIZE, DINOV2_INPUT_SIZE, 3)
+
+    v_f5 = np.zeros(DINOV2_EMBED_DIM, dtype=np.float32)
+    v_f5[0] = 1.0
+    v_other = np.zeros(DINOV2_EMBED_DIM, dtype=np.float32)
+    v_other[1] = 1.0
+
+    equip_b = DeepBucket(
+        uids=["f5_bp", "other_rig"],
+        embeddings=np.stack([v_f5, v_other], axis=0),
+        uid_to_idx={"f5_bp": 0, "other_rig": 1},
+    )
+
+    class _DummyEmbedder:
+        available = True
+
+    didx = DeepVisualIndex(
+        buckets={(1, 1): equip_b},
+        equip_bucket=equip_b,
+        embedder=_DummyEmbedder(),  # type: ignore[arg-type]
+    )
+    scores = didx.score_specific_uids_from_emb((v_f5, None, None), cols=2, rows=2, uids=["f5_bp", "other_rig"])
+    assert abs(scores["f5_bp"] - 1.0) < 1e-5
+    assert abs(scores["other_rig"] - 0.0) < 1e-5
+
+
+

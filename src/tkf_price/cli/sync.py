@@ -8,6 +8,7 @@ import logging
 import sys
 
 from tkf_price.config import load_config
+from tkf_price.data.deep_embedder import DeepIndexBuilder, ensure_dinov2_model
 from tkf_price.data.icon_index import IconIndexBuilder
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import TarkovApiClient
@@ -52,6 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="图标并发下载数（默认使用配置中的温和并发 12）",
+    )
+    p.add_argument(
+        "--no-deep",
+        action="store_true",
+        help="跳过 DINOv2-Small 深度视觉模型下载与向量索引构建（仅用轻量手工特征）",
     )
     return p
 
@@ -118,6 +124,19 @@ def main(argv: list[str] | None = None) -> int:
 
     idx, dims_map = builder.build_index(items)
     db.update_dimensions(dims_map)
+    db.reload(modes[0])
+
+    if not args.no_deep:
+        models_dir = data_dir / "models"
+        model_path = ensure_dinov2_model(models_dir, timeout_sec=max(60.0, float(cfg.data.request_timeout_sec) * 4))
+        if model_path is not None:
+            deep_builder = DeepIndexBuilder(
+                icons_dir=icons_dir,
+                index_path=data_dir / "deep_index.npz",
+                model_path=model_path,
+            )
+            deep_builder.build_index(db.all_items() if args.limit <= 0 else items, dims_map=dims_map)
+
     logger.info(
         "全部完成！已索引 %d 件物品（%d 个占格分桶），精确宽高已回填至 %s",
         idx.total_indexed,

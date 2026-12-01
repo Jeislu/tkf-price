@@ -231,3 +231,57 @@ def test_db_304_reloads_external_sync_updates(tmp_path: Path) -> None:
     )
     assert live_db.get("gpu").best_price == 840_000
 
+
+def test_db_bilingual_en_and_right_truncation_prefix(tmp_path: Path) -> None:
+    """回归测试 方案 B：中英双语简称索引与塔科夫格子右边缘截断前缀匹配。"""
+    db = PriceDatabase(tmp_path / "bilingual.db", mode="pve")
+    items = [
+        ItemRecord(
+            uid="compass",
+            name="指南针",
+            short_name="指南针",
+            en_name="EYE MK.2 professional hand-held compass",
+            en_short_name="Compass",
+            width=1,
+            height=1,
+            best_price=36_000,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="m_hose",
+            name="军用波纹软管",
+            short_name="军用波纹软管",
+            en_name="Military corrugated tube",
+            en_short_name="MTube",
+            width=1,
+            height=1,
+            best_price=40_000,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="max_energy",
+            name="MaxEnergy 能量饮料",
+            short_name="MaxEnergy",
+            en_name="Can of Max Energy energy drink",
+            en_short_name="MaxEnergy",
+            width=1,
+            height=1,
+            best_price=38_000,
+            best_source=PriceSource.FLEA,
+        ),
+    ]
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
+        mode="pve",
+    )
+
+    en_hit = db.match_short_name("Compass", limit=1)
+    assert en_hit and en_hit[0][0].uid == "compass" and en_hit[0][1] == 100.0
+
+    trunc_zh = db.match_short_name("军用波纹软", candidate_uids=["m_hose", "compass"], limit=1)
+    assert trunc_zh and trunc_zh[0][0].uid == "m_hose" and trunc_zh[0][1] >= 95.0
+
+    trunc_en = db.match_short_name("MaxEnerg", candidate_uids=["max_energy", "compass"], limit=1)
+    assert trunc_en and trunc_en[0][0].uid == "max_energy" and trunc_en[0][1] >= 95.0
+
+

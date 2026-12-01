@@ -45,6 +45,7 @@ jobs:
           .venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --console `
             --name tkf-sync `
             --add-data "config.default.yaml;." `
+            --collect-all onnxruntime `
             src/tkf_price/cli/sync.py
           Copy-Item dist\tkf-sync.exe dist\tkf-price\tkf-sync.exe
           Copy-Item config.default.yaml dist\tkf-price\config.yaml

@@ -142,8 +142,36 @@ class GridDetector:
             h_mask[bot_bar_cut:, :] = 0
             v_mask[bot_bar_cut:, :] = 0
 
+        # 3.5. 顶层容器弹窗 Z-Order 分层检测（如 钥匙收纳/物品箱 叠在背包或仓库上方时先抠出顶层弹窗防跨层粘连）
+        popup_regions: list[DetectedGridRegion] = []
+        bg_h_mask = h_mask
+        bg_v_mask = v_mask
+        popups = self._detect_popup_windows(bgr_frame, gray, rv_h, rv_v, cell_px, w, h)
+        if popups:
+            bg_h_mask = h_mask.copy()
+            bg_v_mask = v_mask.copy()
+            for px, py, pw, ph, gy0 in popups:
+                p_h = np.zeros_like(h_mask)
+                p_v = np.zeros_like(v_mask)
+                ix0, iy0 = max(0, px + 1), max(0, gy0)
+                ix1, iy1 = min(w, px + pw - 1), min(h, py + ph - 1)
+                if ix1 - ix0 >= int(cell_px * 1.5) and iy1 - iy0 >= int(cell_px * 1.5):
+                    p_h[iy0:iy1, ix0:ix1] = h_mask[iy0:iy1, ix0:ix1]
+                    p_v[iy0:iy1, ix0:ix1] = v_mask[iy0:iy1, ix0:ix1]
+                    sub_regs = self._find_grid_regions(
+                        gray, p_h, p_v, border_h, border_v, cell_px, w, h
+                    )
+                    if sub_regs:
+                        popup_regions.extend(sub_regs)
+                        # 从背景层挖空弹窗覆盖区，彻底杜绝底层背包/仓库格线穿透弹窗！
+                        bg_h_mask[py : py + ph, px : px + pw] = 0
+                        bg_v_mask[py : py + ph, px : px + pw] = 0
+
         # 4. 对每个连通容器面板执行递归 X-Y 暗槽子口袋切分与相位锁定，并剔除嵌套伪小框
-        regions = self._find_grid_regions(gray, h_mask, v_mask, border_h, border_v, cell_px, w, h)
+        bg_regions = self._find_grid_regions(
+            gray, bg_h_mask, bg_v_mask, border_h, border_v, cell_px, w, h
+        )
+        regions = popup_regions + bg_regions
 
         # 5. 在每个容器网格内使用区域自适应边线 + 矩形闭包合并多格物品，并过滤空格网格纹理
         items: list[GridCellBox] = []
@@ -171,6 +199,102 @@ class GridDetector:
 
         items = self._deduplicate_boxes(items)
         return GridDetectionOutput(cell_px=cell_px, regions=regions, items=items)
+
+    @staticmethod
+    def _detect_popup_windows(
+        bgr: np.ndarray,
+        gray: np.ndarray,
+        rv_h: np.ndarray,
+        rv_v: np.ndarray,
+        cell_px: float,
+        frame_w: int,
+        frame_h: int,
+    ) -> list[tuple[int, int, int, int, int]]:
+        """检测塔科夫浮动容器弹窗（如钥匙收纳/物品箱/垃圾箱），返回 [(x, y, w, h, grid_y0), ...]。
+
+        塔科夫容器弹窗拥有极强几何指纹：
+        1. 四周封闭的 1~2px 中性亮灰外框（gray 88~165，强脊高 rv >= 18），外侧紧贴纯黑阴影（<= 14）
+        2. 顶部存在高度约 0.30~0.68 * cell_px 的暗色标题栏（中位灰度 18~55）及底部黑分隔线
+        """
+        if frame_w < 640 or frame_h < 480:
+            return []
+        b, g, r = cv2.split(bgr)
+        max_c = np.maximum(np.maximum(b, g), r)
+        min_c = np.minimum(np.minimum(b, g), r)
+        bright_frame = (gray >= 85) & (gray <= 170) & ((max_c - min_c) <= 24)
+        fh_mask = (bright_frame & (rv_h >= 18.0)).astype(np.uint8) * 255
+        fv_mask = (bright_frame & (rv_v >= 18.0)).astype(np.uint8) * 255
+
+        min_span = max(60, int(round(cell_px * 1.9)))
+        fh_lines = cv2.morphologyEx(
+            fh_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (min_span, 1))
+        )
+        fv_lines = cv2.morphologyEx(
+            fv_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, min_span))
+        )
+        frame_mask = cv2.bitwise_or(fh_lines, fv_lines)
+        closed = cv2.dilate(frame_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)), iterations=1)
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        popups: list[tuple[int, int, int, int, int]] = []
+        for cnt in contours:
+            px, py, pw, ph = cv2.boundingRect(cnt)
+            # 扣除 dilate(5x5) 带来的 2px 外扩，回归真实弹窗外框坐标
+            px += 2
+            py += 2
+            pw = max(1, pw - 4)
+            ph = max(1, ph - 4)
+            if pw < int(cell_px * 2.1) or ph < int(cell_px * 2.3):
+                continue
+            if pw > int(frame_w * 0.80) or ph > int(frame_h * 0.88):
+                continue
+
+            # 验证顶/底/左/右四条亮灰外框连续覆盖率（顶+底+至少一侧 >= 0.80 且另一侧 >= 0.35，兼容滚动条/微遮挡）
+            x0, x1 = max(0, px), min(frame_w, px + pw)
+            y0, y1 = max(0, py), min(frame_h, py + ph)
+            top_cov = float(np.mean(np.max(fh_mask[max(0, y0 - 2) : min(frame_h, y0 + 4), x0:x1], axis=0) > 0))
+            bot_cov = float(np.mean(np.max(fh_mask[max(0, y1 - 4) : min(frame_h, y1 + 2), x0:x1], axis=0) > 0))
+            left_cov = float(np.mean(np.max(fv_mask[y0:y1, max(0, x0 - 2) : min(frame_w, x0 + 4)], axis=1) > 0))
+            right_cov = float(np.mean(np.max(fv_mask[y0:y1, max(0, x1 - 4) : min(frame_w, x1 + 2)], axis=1) > 0))
+            if top_cov < 0.78 or bot_cov < 0.78:
+                continue
+            if max(left_cov, right_cov) < 0.78 or min(left_cov, right_cov) < 0.35:
+                continue
+
+            # 定位标题栏底部的纯黑分隔线（位于顶部下方 0.28~0.68 * cell_px 之间）
+            h_lo = min(y1 - 1, y0 + max(10, int(round(cell_px * 0.28))))
+            h_hi = min(y1 - 1, y0 + max(18, int(round(cell_px * 0.68))))
+            if h_hi <= h_lo + 2:
+                continue
+            header_band = gray[y0 + 3 : h_lo, x0 + 6 : max(x0 + 7, x1 - 6)]
+            if header_band.size < 16:
+                continue
+            hdr_med = float(np.median(header_band))
+            if not (14.0 <= hdr_med <= 58.0):
+                continue
+
+            sep_band = gray[h_lo:h_hi, x0 + 6 : max(x0 + 7, x1 - 6)]
+            row_p75 = np.percentile(sep_band, 75, axis=1)
+            best_sep_rel = int(np.argmin(row_p75))
+            if float(row_p75[best_sep_rel]) > 22.0:
+                continue
+            grid_y0 = h_lo + best_sep_rel
+            if (y1 - grid_y0) < int(cell_px * 1.8):
+                continue
+            popups.append((x0, y0, x1 - x0, y1 - y0, grid_y0))
+
+        # 若存在嵌套矩形，仅保留最外层弹窗
+        popups.sort(key=lambda p: p[2] * p[3], reverse=True)
+        kept: list[tuple[int, int, int, int, int]] = []
+        for cand in popups:
+            cx, cy, cw, ch, _ = cand
+            if any(
+                kx <= cx + 4 and ky <= cy + 4 and kx + kw >= cx + cw - 4 and ky + kh >= cy + ch - 4
+                for kx, ky, kw, kh, _ in kept
+            ):
+                continue
+            kept.append(cand)
+        return kept
 
     @staticmethod
     def _extract_border_skeleton(

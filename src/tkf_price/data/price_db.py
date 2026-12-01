@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS items (
     mode TEXT NOT NULL,
     name TEXT NOT NULL,
     short_name TEXT NOT NULL,
+    en_name TEXT NOT NULL DEFAULT '',
+    en_short_name TEXT NOT NULL DEFAULT '',
     tags_json TEXT NOT NULL,
     slots INTEGER NOT NULL,
     width INTEGER NOT NULL,
@@ -92,10 +94,14 @@ class PriceDatabase:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
-            # 兼容旧版本地库平滑迁移新增 stack_max_size 字段
+            # 兼容旧版本地库平滑迁移新增字段（stack_max_size / 英文双语简称）
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(items)")}
             if "stack_max_size" not in cols:
                 conn.execute("ALTER TABLE items ADD COLUMN stack_max_size INTEGER NOT NULL DEFAULT 1")
+            if "en_name" not in cols:
+                conn.execute("ALTER TABLE items ADD COLUMN en_name TEXT NOT NULL DEFAULT ''")
+            if "en_short_name" not in cols:
+                conn.execute("ALTER TABLE items ADD COLUMN en_short_name TEXT NOT NULL DEFAULT ''")
 
     def save_sync_payload(self, payload: SyncPayload, mode: str | None = None) -> int:
         """批量写入远程同步结果；若为 304 Not Modified 则仅更新检查时间并复用本地缓存。"""
@@ -131,6 +137,8 @@ class PriceDatabase:
                         target_mode,
                         it.name,
                         it.short_name,
+                        it.en_name,
+                        it.en_short_name,
                         json.dumps(it.tags, ensure_ascii=False),
                         it.slots,
                         w,
@@ -155,11 +163,12 @@ class PriceDatabase:
             conn.executemany(
                 """
                 INSERT INTO items (
-                    uid, mode, name, short_name, tags_json, slots, width, height,
+                    uid, mode, name, short_name, en_name, en_short_name,
+                    tags_json, slots, width, height,
                     stack_max_size, flea_avg24h, flea_last_low, flea_price, trader_price_rub,
                     trader_name, base_price, best_price, best_source,
                     icon_url, grid_image_url, base_image_url, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -211,11 +220,15 @@ class PriceDatabase:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM items WHERE mode = ?", (target_mode,)).fetchall()
 
+        row_keys = set(rows[0].keys()) if rows else set()
+        has_en_cols = "en_name" in row_keys and "en_short_name" in row_keys
         for row in rows:
             item = ItemRecord(
                 uid=row["uid"],
                 name=row["name"],
                 short_name=row["short_name"],
+                en_name=row["en_name"] if has_en_cols else "",
+                en_short_name=row["en_short_name"] if has_en_cols else "",
                 tags=json.loads(row["tags_json"]),
                 slots=int(row["slots"]),
                 width=int(row["width"]),
@@ -239,12 +252,14 @@ class PriceDatabase:
             if item.width > 0 and item.height > 0:
                 by_dims[(item.width, item.height)].append(item)
 
-            norm_name = normalize_text(item.name)
-            if norm_name:
-                norm_name_to_uids[norm_name].append(item.uid)
-            norm_short = normalize_text(item.short_name)
-            if norm_short:
-                norm_short_to_uids[norm_short].append(item.uid)
+            for raw_n in (item.name, item.en_name):
+                norm_name = normalize_text(raw_n)
+                if norm_name and item.uid not in norm_name_to_uids[norm_name]:
+                    norm_name_to_uids[norm_name].append(item.uid)
+            for raw_s in (item.short_name, item.en_short_name):
+                norm_short = normalize_text(raw_s)
+                if norm_short and item.uid not in norm_short_to_uids[norm_short]:
+                    norm_short_to_uids[norm_short].append(item.uid)
 
         all_norm_names = list(norm_name_to_uids.keys())
         all_norm_shorts = list(norm_short_to_uids.keys())
@@ -377,40 +392,47 @@ class PriceDatabase:
                 item = by_uid.get(uid)
                 if item is None:
                     continue
-                sn = normalize_text(item.short_name)
-                fn = normalize_text(item.name)
-                if not sn and not fn:
+                short_forms = [s for s in (normalize_text(item.short_name), normalize_text(item.en_short_name)) if s]
+                full_forms = [f for f in (normalize_text(item.name), normalize_text(item.en_name)) if f]
+                if not short_forms and not full_forms:
                     continue
                 score = 0.0
-                if sn:
+                for sn in short_forms:
+                    s_cur = 0.0
                     if query == sn:
-                        score = 100.0
+                        s_cur = 100.0
                     elif len(sn) == 1:
                         # 单字简称（如 "P" / "T" / "药"）必须精确相等，绝不允许 WRatio 子串匹配污染 Humpback/Compass/CPU！
-                        score = 0.0
+                        s_cur = 0.0
+                    elif len(query) >= 4 and sn.startswith(query):
+                        # 塔科夫格子右边缘常截断长简称（如 军用波纹软->军用波纹软管 / NF735x5->NF735x56 / MaxEnerg->MaxEnergy）
+                        s_cur = 95.0 + 4.0 * (len(query) / max(1, len(sn)))
                     elif len(sn) <= 4 or len(query) <= 4:
                         # 短词（含 3~4 字英文简称如 CST / BT / CPU）禁用 WRatio 的 partial_ratio，
                         # 彻底杜绝 "CST"->"STM缓冲管"(77.8万) 或 "LBT-1961A"->"BT" 的子串投毒！
-                        score = float(fuzz.ratio(query, sn))
-                    elif sn.startswith(query) or (len(query) >= 3 and query in sn):
-                        score = 92.0 * (min(len(query), len(sn)) / max(len(query), len(sn))) + 8.0
+                        s_cur = float(fuzz.ratio(query, sn))
+                    elif len(query) >= 3 and query in sn:
+                        s_cur = 90.0 * (min(len(query), len(sn)) / max(len(query), len(sn))) + 8.0
                     else:
-                        score = float(fuzz.WRatio(query, sn))
-                # 兼容旧版汉化/截断简称直接来自物品全名的情况（如 "香烟" / "卫生纸" / "螺旋" / "214房钥匙"）
-                if fn and score < 92.0 and len(query) >= 2:
-                    name_score = 0.0
-                    if query == fn:
-                        name_score = 94.0
-                    elif fn.startswith(query) or (
-                        len(query) >= 2
-                        and any("\u4e00" <= ch <= "\u9fff" for ch in query)
-                        and query in fn
-                    ):
-                        name_score = 84.0 + 8.0 * (len(query) / max(1, len(fn)))
-                    elif len(query) >= 3:
-                        name_score = float(fuzz.ratio(query, fn)) * 0.88
-                    if name_score > score:
-                        score = name_score
+                        s_cur = float(fuzz.WRatio(query, sn))
+                    if s_cur > score:
+                        score = s_cur
+                # 兼容旧版汉化/英文简称/截断简称直接来自物品全名的情况（如 "香烟" / "卫生纸" / "螺旋" / "3-24x42"）
+                if full_forms and score < 92.0 and len(query) >= 2:
+                    has_cjk_q = any("\u4e00" <= ch <= "\u9fff" for ch in query)
+                    for fn in full_forms:
+                        name_score = 0.0
+                        if query == fn:
+                            name_score = 94.0
+                        elif fn.startswith(query) or (has_cjk_q and query in fn):
+                            name_score = 84.0 + 8.0 * (len(query) / max(1, len(fn)))
+                        elif len(query) >= 5 and query in fn:
+                            # 英文型号子串（如 324x42 -> March Tactical 3-24x42）
+                            name_score = 84.0 + 6.0 * (len(query) / max(1, len(fn)))
+                        elif len(query) >= 3:
+                            name_score = float(fuzz.ratio(query, fn)) * 0.88
+                        if name_score > score:
+                            score = name_score
                 if score >= min_score:
                     scored.append((item, score))
             scored.sort(key=lambda x: (x[1], self._canonical_rank(x[0])), reverse=True)

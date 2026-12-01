@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication
 
 from tkf_price.capture.base import CaptureBackend
 from tkf_price.config import AppConfig, _runtime_app_dir, load_config
+from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
 from tkf_price.data.icon_index import IconIndex
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import TarkovApiClient
@@ -190,11 +191,16 @@ class TarkovPriceApp(QObject):
         idx_path = data_dir / "icon_index.npz"
         self.icon_index = IconIndex.load(idx_path)
         self._icon_index_mtime = idx_path.stat().st_mtime if idx_path.exists() else 0.0
+        deep_idx_path = data_dir / "deep_index.npz"
+        deep_model_path = data_dir / "models" / DINOV2_MODEL_FILENAME
+        self.deep_index = DeepVisualIndex.load(deep_idx_path, deep_model_path)
+        self._deep_index_mtime = deep_idx_path.stat().st_mtime if deep_idx_path.exists() else 0.0
 
         self.pipeline = HybridVisionPipeline(
             cfg=cfg,
             db=self.db,
             icon_index=self.icon_index,
+            deep_index=self.deep_index,
             ocr=OcrEngine(enabled=True),
         )
 
@@ -249,8 +255,13 @@ class TarkovPriceApp(QObject):
         self._schedule_next_refresh()
 
     def start(self) -> None:
-        # 后台静默预热 OCR ONNX 模型（带互斥锁防重复初始化）
-        threading.Thread(target=self.pipeline.ocr.warm_up, daemon=True).start()
+        # 后台静默预热 OCR 与 DINOv2 ONNX 模型（带互斥锁防重复初始化）
+        def _warm_models() -> None:
+            self.pipeline.ocr.warm_up()
+            if self.deep_index is not None:
+                self.deep_index.warm_up()
+
+        threading.Thread(target=_warm_models, daemon=True).start()
         self.worker_thread.start()
         self._schedule_next_refresh()
 
@@ -276,22 +287,37 @@ class TarkovPriceApp(QObject):
         self.tray.update_status(base)
 
     def _try_reload_icon_index(self) -> None:
-        """若用户事后运行了 tkf-sync.exe / 一键更新物价与图标.bat 生成或更新了 icon_index.npz，允许热加载无需重启。"""
+        """若用户事后运行了 tkf-sync.exe / 一键更新物价与图标.bat 生成或更新了视觉索引，允许热加载无需重启。"""
         idx_path = self._data_dir / "icon_index.npz"
-        if not idx_path.exists():
-            return
-        try:
-            cur_mtime = idx_path.stat().st_mtime
-        except OSError:
-            return
-        if self.icon_index.total_indexed == 0 or cur_mtime > self._icon_index_mtime + 1e-6:
-            reloaded = IconIndex.load(idx_path)
-            if reloaded.total_indexed > 0:
-                self.icon_index = reloaded
-                self.pipeline.icon_index = reloaded
-                self._icon_index_mtime = cur_mtime
-                self.worker.request_reset()
-                logger.info("检测到新增/更新的视觉索引并已热加载 (%d 条)", reloaded.total_indexed)
+        if idx_path.exists():
+            try:
+                cur_mtime = idx_path.stat().st_mtime
+                if self.icon_index.total_indexed == 0 or cur_mtime > self._icon_index_mtime + 1e-6:
+                    reloaded = IconIndex.load(idx_path)
+                    if reloaded.total_indexed > 0:
+                        self.icon_index = reloaded
+                        self.pipeline.icon_index = reloaded
+                        self._icon_index_mtime = cur_mtime
+                        self.worker.request_reset()
+                        logger.info("检测到新增/更新的视觉索引并已热加载 (%d 条)", reloaded.total_indexed)
+            except OSError:
+                pass
+
+        deep_path = self._data_dir / "deep_index.npz"
+        model_path = self._data_dir / "models" / DINOV2_MODEL_FILENAME
+        if deep_path.exists() and model_path.exists():
+            try:
+                cur_dmtime = deep_path.stat().st_mtime
+                if (not self.deep_index.enabled) or cur_dmtime > self._deep_index_mtime + 1e-6:
+                    reloaded_deep = DeepVisualIndex.load(deep_path, model_path)
+                    if reloaded_deep.enabled:
+                        self.deep_index = reloaded_deep
+                        self.pipeline.deep_index = reloaded_deep
+                        self._deep_index_mtime = cur_dmtime
+                        self.worker.request_reset()
+                        logger.info("检测到新增/更新的 DINOv2 深度视觉索引并已热加载 (%d 条)", reloaded_deep.total_indexed)
+            except OSError:
+                pass
 
     def _on_sync_finished(self, note: str) -> None:
         self._try_reload_icon_index()

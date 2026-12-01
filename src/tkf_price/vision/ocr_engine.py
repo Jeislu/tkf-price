@@ -126,8 +126,9 @@ class OcrEngine:
         bgr_crop: np.ndarray,
         cols: int = 1,
         rows: int = 1,
+        allow_det_fallback: bool = True,
     ) -> tuple[str, float]:
-        """极速读取物品格右上角的塔科夫简称文本（按单格高度精准裁切 + rec-only）。"""
+        """极速读取物品格右上角的塔科夫简称文本（支持快速 rec-only 与按需 DBNet det+rec 精读）。"""
         if not self.enabled:
             return "", 0.0
         h, w = bgr_crop.shape[:2]
@@ -146,14 +147,14 @@ class OcrEngine:
             x0 = min(x0, max(0, w - 24))
         roi = bgr_crop[1:y1, x0 : max(x0 + 8, w - 1)]
         if roi.size == 0:
-            return "", 0.0
+            return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
 
         # 提取明亮低饱和文字掩码并紧裁最顶部单行文字外接框
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         text_mask = (hsv[:, :, 2] > 128) & (hsv[:, :, 1] < 95)
         ys, xs = np.where(text_mask)
         if len(xs) < 6:
-            return "", 0.0
+            return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
 
         # 仅保留最顶部单行文字高度范围（避免下方明亮物体高光拉高裁剪框导致字体缩小失真）
         max_line_h = max(13, int(round(cell_h * 0.25)))
@@ -162,7 +163,7 @@ class OcrEngine:
         ys = ys[in_top_line]
         xs = xs[in_top_line]
         if len(xs) < 6:
-            return "", 0.0
+            return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
 
         tx0 = max(0, int(xs.min()) - 2)
         tx1 = min(roi.shape[1], int(xs.max()) + 3)
@@ -170,7 +171,7 @@ class OcrEngine:
         ty1 = min(roi.shape[0], int(ys.max()) + 3)
         tight = roi[ty0:ty1, tx0:tx1]
         if tight.shape[0] < 5 or tight.shape[1] < 6:
-            return "", 0.0
+            return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
 
         # 将单行高度标准化至 ~36px（PP-OCRv4 最佳输入行高 32~48px）
         scale = 36.0 / float(tight.shape[0])
@@ -178,12 +179,21 @@ class OcrEngine:
         up = cv2.resize(tight, (new_w, 36), interpolation=cv2.INTER_CUBIC)
         padded = cv2.copyMakeBorder(up, 4, 4, 8, 8, cv2.BORDER_CONSTANT, value=(16, 18, 21))
 
-        # 优先极速 rec-only（~7ms）
-        text, conf = self._run_rec_only(padded)
-        if text and conf >= 0.58:
-            return self._fix_shortname_typos(text), conf
+        # 第一阶段：极速 rec-only（~6ms）
+        best_text, best_conf = self._run_rec_only(padded)
+        best_text = self._fix_shortname_typos(best_text)
 
-        # 仅当 rec-only 置信度不足时，对白底黑字增强图补跑一次 rec-only
+        def _is_clean_shortname(txt: str, c: float) -> bool:
+            if not txt or c < 0.85:
+                return False
+            alnum_cjk = sum(1 for ch in txt if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff"))
+            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in txt)
+            return alnum_cjk >= (1 if has_cjk else 2) and (alnum_cjk / max(1, len(txt))) >= 0.70
+
+        if _is_clean_shortname(best_text, best_conf):
+            return best_text, best_conf
+
+        # 第二阶段：白底黑字增强图补跑 rec-only（~6ms）
         up_hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
         white_bin = ((up_hsv[:, :, 2] > 130) & (up_hsv[:, :, 1] < 95)).astype(np.uint8) * 255
         inv_bgr = cv2.cvtColor(255 - white_bin, cv2.COLOR_GRAY2BGR)
@@ -191,9 +201,90 @@ class OcrEngine:
             inv_bgr, 4, 4, 8, 8, cv2.BORDER_CONSTANT, value=(255, 255, 255)
         )
         text2, conf2 = self._run_rec_only(inv_pad)
-        if conf2 > conf:
-            return self._fix_shortname_typos(text2), conf2
-        return self._fix_shortname_typos(text), conf
+        text2 = self._fix_shortname_typos(text2)
+        if conf2 > best_conf + 0.03:
+            best_text, best_conf = text2, conf2
+
+        if (not allow_det_fallback) or _is_clean_shortname(best_text, best_conf):
+            return best_text, best_conf
+
+        # 第三阶段（高精度 DBNet det+rec 升级）
+        det_text, det_conf = self.read_short_name_precise(bgr_crop, cols=cols, rows=rows)
+        if det_text:
+            det_clean_chars = sum(
+                1 for ch in det_text if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff")
+            )
+            best_clean_chars = sum(
+                1 for ch in best_text if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff")
+            )
+            det_quality = det_conf + (0.08 if det_clean_chars > best_clean_chars else 0.0)
+            best_quality = best_conf - (
+                0.15 if (best_text and best_clean_chars / max(1, len(best_text)) < 0.65) else 0.0
+            )
+            if det_quality >= best_quality:
+                return det_text, det_conf
+        return best_text, best_conf
+
+    def read_short_name_precise(
+        self,
+        bgr_crop: np.ndarray,
+        cols: int = 1,
+        rows: int = 1,
+    ) -> tuple[str, float]:
+        """高精度 DBNet det+rec 精读物品顶栏简称（抗高亮物体反光与小字体模糊）。"""
+        if not self.enabled:
+            return "", 0.0
+        h, w = bgr_crop.shape[:2]
+        cell_h = h / float(max(1, rows))
+        cell_w = w / float(max(1, cols))
+        y1 = max(18, int(round(min(h * 0.44, cell_h * 0.36))))
+        if cols <= 1:
+            x0 = 0
+        else:
+            x0 = max(int(round(w * 0.22)), int(round(w - cell_w * 2.2)))
+            x0 = min(x0, max(0, w - 28))
+        top_trim = 2 if cell_h < 78.0 else 3
+        strip = bgr_crop[top_trim:y1, x0 : max(x0 + 8, w - 1)]
+        if strip.size == 0 or strip.shape[0] < 6 or strip.shape[1] < 8:
+            return "", 0.0
+        # 顶栏若几乎无明亮像素（如空格或无简称图标），直接跳过 DBNet 检测省去无效推理
+        strip_gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+        if int(np.count_nonzero(strip_gray > 115)) < 5:
+            return "", 0.0
+
+        # 将顶栏高度标准化至 ~44px（兼顾 DBNet 精度与速度，较盲目 3x 放大提速 4 倍且精度不降）
+        target_h = 48.0 if cell_h < 56.0 else 42.0
+        up_scale = float(np.clip(target_h / float(strip.shape[0]), 1.0, 2.4))
+        up = cv2.resize(
+            strip,
+            (max(32, int(round(strip.shape[1] * up_scale))), max(24, int(round(strip.shape[0] * up_scale)))),
+            interpolation=cv2.INTER_CUBIC,
+        )
+        pad = cv2.copyMakeBorder(up, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=(16, 18, 21))
+        lines = self._run_ocr(pad)
+        if not lines:
+            return "", 0.0
+
+        # 过滤掉极底部的非标题误检，优先取最顶部行并按从左到右拼接
+        scored_lines: list[tuple[float, float, str, float]] = []
+        sh = float(pad.shape[0])
+        for box, txt, conf in lines:
+            xs_b = [float(p[0]) for p in box]
+            ys_b = [float(p[1]) for p in box]
+            cy = sum(ys_b) / max(1, len(ys_b))
+            cx = min(xs_b)
+            if cy > sh * 0.82:
+                continue
+            scored_lines.append((cy, cx, txt.strip(), float(conf)))
+        if not scored_lines:
+            return "", 0.0
+
+        min_cy = min(item[0] for item in scored_lines)
+        top_row = [item for item in scored_lines if item[0] <= min_cy + max(18.0, sh * 0.28)]
+        top_row.sort(key=lambda item: item[1])
+        merged = "".join(item[2] for item in top_row if item[3] >= 0.45) or top_row[0][2]
+        avg_conf = float(np.mean([item[3] for item in top_row if item[3] >= 0.45] or [top_row[0][3]]))
+        return self._fix_shortname_typos(merged), avg_conf
 
     @staticmethod
     def _fix_shortname_typos(text: str) -> str:

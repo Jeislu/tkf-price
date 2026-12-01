@@ -206,13 +206,23 @@ class TarkovApiClient:
         etag = resp.headers.get("etag", "")
         raw_root: dict[str, Any] = resp.json()
 
-        # 拉取简体中文翻译字典
+        # 拉取简体中文翻译字典 + 英文原生名称字典（解决简中客户端大量物品右上角保留英文简称的错位问题）
         zh_resp = self._get_with_polite_backoff(client, lang_url)
         zh_resp.raise_for_status()
         zh_map: dict[str, str] = zh_resp.json().get("data", {})
 
+        en_map: dict[str, str] = {}
+        if lang.lower() != "en":
+            try:
+                en_url = f"{JSON_CDN_BASE}/{game_mode}/items_en"
+                en_resp = self._get_with_polite_backoff(client, en_url)
+                if en_resp.status_code == 200:
+                    en_map = en_resp.json().get("data", {})
+            except Exception as exc:
+                logger.warning("拉取英文简称补充字典失败，继续仅使用中文词库: %s", exc)
+
         raw_items_dict: dict[str, dict[str, Any]] = raw_root.get("data", {}).get("items", {})
-        records = self._parse_json_cdn_items(raw_items_dict, zh_map)
+        records = self._parse_json_cdn_items(raw_items_dict, zh_map, en_map)
         usd_rate = self.cfg.fallback_usd_to_rub
         eur_rate = self.cfg.fallback_eur_to_rub
         for rec in records:
@@ -234,7 +244,9 @@ class TarkovApiClient:
         self,
         raw_items_dict: dict[str, dict[str, Any]],
         zh_map: dict[str, str],
+        en_map: dict[str, str] | None = None,
     ) -> list[ItemRecord]:
+        en_dict = en_map or {}
         records: list[ItemRecord] = []
         for uid_key, raw in raw_items_dict.items():
             uid = str(raw.get("id") or uid_key)
@@ -245,6 +257,8 @@ class TarkovApiClient:
             short_key = str(raw.get("shortName") or "")
             name = str(zh_map.get(name_key, name_key)).strip()
             short_name = str(zh_map.get(short_key, short_key)).strip()
+            en_name = str(en_dict.get(name_key, "")).strip()
+            en_short_name = str(en_dict.get(short_key, "")).strip()
 
             types = [str(t) for t in (raw.get("types") or [])]
             flea_allowed = "noFlea" not in types
@@ -280,6 +294,8 @@ class TarkovApiClient:
                     uid=uid,
                     name=name,
                     short_name=short_name,
+                    en_name=en_name,
+                    en_short_name=en_short_name,
                     tags=types,
                     slots=w * h,
                     width=w,

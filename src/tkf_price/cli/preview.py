@@ -12,6 +12,7 @@ import numpy as np
 
 from tkf_price.capture.replay_capture import ImageReplayCaptureBackend
 from tkf_price.config import AppConfig, load_config
+from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
 from tkf_price.data.icon_index import IconIndex
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.models import OverlayTag
@@ -99,6 +100,10 @@ def main(argv: list[str] | None = None) -> int:
     data_dir = cfg.data.resolved_data_dir()
     db = PriceDatabase(data_dir / "tarkov_prices.db", mode=cfg.game.mode)
     icon_index = IconIndex.load(data_dir / "icon_index.npz")
+    deep_index = DeepVisualIndex.load(
+        data_dir / "deep_index.npz",
+        data_dir / "models" / DINOV2_MODEL_FILENAME,
+    )
 
     if db.item_count == 0 or icon_index.total_indexed == 0:
         logger.error("本地物价库或视觉索引尚未构建，请先运行: uv run tkf-sync")
@@ -111,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg=cfg,
         db=db,
         icon_index=icon_index,
+        deep_index=deep_index,
         ocr=OcrEngine(enabled=not args.no_ocr),
         skip_state_gate=True,
     )

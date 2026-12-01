@@ -477,9 +477,23 @@ class IconIndex:
         if cols != rows:
             b_rot = self.buckets.get((rows, cols))
             if b_rot is not None:
-                rot_vars = [cv2.rotate(v, cv2.ROTATE_90_COUNTERCLOCKWISE) for v in variants]
-                _eval_bucket(b_rot, rot_vars)
+                rot_ccw = [cv2.rotate(v, cv2.ROTATE_90_COUNTERCLOCKWISE) for v in variants]
+                rot_cw = [cv2.rotate(v, cv2.ROTATE_90_CLOCKWISE) for v in variants]
+                _eval_bucket(b_rot, rot_ccw + rot_cw)
         return scores
+
+    def get_twin_info(self, uid: str, cols: int, rows: int) -> tuple[bool, tuple[str, ...]]:
+        """查询某 UID 在指定尺寸分桶（含旋转分桶）中是否属于视觉孪生家族。"""
+        for dims in ((cols, rows), (rows, cols)) if cols != rows else ((cols, rows),):
+            bucket = self.buckets.get(dims)
+            if bucket is None:
+                continue
+            try:
+                i = bucket.uids.index(uid)
+            except ValueError:
+                continue
+            return bool(bucket.has_twin[i]), bucket.twin_map.get(uid, ())
+        return False, ()
 
 
 class IconIndexBuilder:
