@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 _COINIT_MULTITHREADED = 0x0
 _DXGI_RETRY_COOLDOWN_SEC = 5.0
 
-# 常见虚拟键码映射（用于可选手动精查热键）
+# 常见虚拟键码映射（用于快捷键触发扫描与清空价签）
 VK_MAP: dict[str, int] = {
     "F1": 0x70,
     "F2": 0x71,
@@ -42,6 +42,20 @@ VK_MAP: dict[str, int] = {
     "F12": 0x7B,
     "XBUTTON1": 0x05,
     "XBUTTON2": 0x06,
+    "TAB": 0x09,
+    "CAPSLOCK": 0x14,
+    "PAUSE": 0x13,
+    "PAGEUP": 0x21,
+    "PAGEDOWN": 0x22,
+    "END": 0x23,
+    "HOME": 0x24,
+    "INSERT": 0x2D,
+    "DELETE": 0x2E,
+    "SCROLLLOCK": 0x91,
+    "GRAVE": 0xC0,
+    "~": 0xC0,
+    "`": 0xC0,
+    **{f"NUMPAD{i}": 0x60 + i for i in range(10)},
 }
 
 
@@ -52,19 +66,24 @@ class WindowsCaptureBackend(CaptureBackend):
         self,
         window_title: str = "EscapeFromTarkov",
         manual_hotkey: str = "F2",
+        clear_hotkey: str = "F3",
     ) -> None:
         if sys.platform != "win32":
             raise RuntimeError("WindowsCaptureBackend 仅支持在 Windows 系统运行")
 
         self.window_title = window_title
         self.vk_code = VK_MAP.get(manual_hotkey.upper().strip(), 0)
+        self.clear_vk_code = VK_MAP.get(clear_hotkey.upper().strip(), 0)
         self._prev_hotkey_down = False
+        self._prev_clear_down = False
 
         self._user32 = ctypes.windll.user32
         self._configure_win32_signatures()
-        # 构造时先读取一次清零 GetAsyncKeyState 的历史 LSB 锁存位，防止启动前按过 F2 导致首帧误触发
+        # 构造时先读取一次清零 GetAsyncKeyState 的历史 LSB 锁存位，防止启动前按过快捷键导致首帧误触发
         if self.vk_code:
             self._user32.GetAsyncKeyState(self.vk_code)
+        if self.clear_vk_code:
+            self._user32.GetAsyncKeyState(self.clear_vk_code)
 
         self._dxcam_camera = None
         self._dxcam_size: tuple[int, int] | None = None
@@ -199,16 +218,72 @@ class WindowsCaptureBackend(CaptureBackend):
             return rx, ry
         return None
 
+    def set_hotkeys(self, scan_hotkey: str, clear_hotkey: str) -> None:
+        """热更新配置时在线切换触发键与清空键。"""
+        self.vk_code = VK_MAP.get(scan_hotkey.upper().strip(), 0)
+        self.clear_vk_code = VK_MAP.get(clear_hotkey.upper().strip(), 0)
+        self._prev_hotkey_down = False
+        self._prev_clear_down = False
+        if self.vk_code:
+            self._user32.GetAsyncKeyState(self.vk_code)
+        if self.clear_vk_code:
+            self._user32.GetAsyncKeyState(self.clear_vk_code)
+
     def _poll_hotkey_edge(self) -> bool:
         if not self.vk_code:
             return False
         state = self._user32.GetAsyncKeyState(self.vk_code)
         is_down = bool(state & 0x8000)
-        # 同时检查 LSB 锁存位 (0x0001)：即便单帧处理 150ms+，玩家快速轻点 60ms 的 F2 也不会漏检
+        # 同时检查 LSB 锁存位 (0x0001)：即便单帧处理 150ms+，玩家快速轻点 60ms 的快捷键也不会漏检
         was_tapped = bool(state & 0x0001)
         triggered = (is_down or was_tapped) and not self._prev_hotkey_down
         self._prev_hotkey_down = is_down
         return triggered
+
+    def _poll_clear_edge(self) -> bool:
+        if not self.clear_vk_code:
+            return False
+        state = self._user32.GetAsyncKeyState(self.clear_vk_code)
+        is_down = bool(state & 0x8000)
+        was_tapped = bool(state & 0x0001)
+        triggered = (is_down or was_tapped) and not self._prev_clear_down
+        self._prev_clear_down = is_down
+        return triggered
+
+    def poll_hotkeys(self) -> tuple[bool, bool]:
+        """轻量轮询 (scan_pressed, clear_pressed)，零截屏开销。"""
+        return self._poll_hotkey_edge(), self._poll_clear_edge()
+
+    def get_foreground_window_rect(self) -> WindowRect | None:
+        """零截屏开销查询塔科夫窗口矩形与前台状态（供快捷键模式待机使用）。"""
+        found = self._find_game_window()
+        return found[1] if found is not None else None
+
+    def grab_single_frame(self) -> FrameGrab | None:
+        """立即抓取一帧当前塔科夫前台画面（专供快捷键触发高精度扫描与轻量化关包检测）。"""
+        self._ensure_worker_initialized()
+        found = self._find_game_window()
+        if found is None:
+            self._last_frame_bgr = None
+            self._last_rect_sig = None
+            return None
+        _, rect = found
+        if not rect.is_foreground:
+            return FrameGrab(
+                frame_bgr=np.empty((0, 0, 3), dtype=np.uint8),
+                window_rect=rect,
+                cursor_rel_pos=None,
+                manual_hotkey_pressed=False,
+            )
+        frame_bgr = self._capture_region(rect)
+        if frame_bgr is None or frame_bgr.size == 0:
+            return None
+        return FrameGrab(
+            frame_bgr=frame_bgr,
+            window_rect=rect,
+            cursor_rel_pos=self._get_cursor_rel(rect),
+            manual_hotkey_pressed=False,
+        )
 
     def grab(self) -> FrameGrab | None:
         self._ensure_worker_initialized()

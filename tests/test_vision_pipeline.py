@@ -249,6 +249,13 @@ def test_full_hybrid_pipeline_synthetic_1080p(tmp_path: Path) -> None:
     uids_after_remove = {r.item.uid for r in out5.results if r.item is not None}
     assert "bolt" not in uids_after_remove
 
+    # 验证快捷键单次高精度快照扫描：一次扫描即可精准标出全部高置信物品 + 同步强制悬停 Tooltip 转正钥匙，零低置信 "?" 噪点！
+    snap_out = pipeline.scan_snapshot_high_precision(frame_bgr, cursor_pos=(kx, ky), max_budget_sec=2.6)
+    snap_uids = {r.item.uid for r in snap_out.results if r.item is not None and not r.is_low_confidence}
+    assert {"gpu", "battery", "fuel", "medkit", "bolt", "key314"}.issubset(snap_uids)
+    assert all(not t.is_low_confidence for t in snap_out.tags)
+    assert snap_out.elapsed_ms < 2600.0
+
 
 def test_frame_cache_invalidates_on_stack_corner_change() -> None:
     from tkf_price.models import GridCellBox, RecognitionResult

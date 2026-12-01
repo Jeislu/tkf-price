@@ -120,9 +120,10 @@ def _configure_logging(log_dir: Path) -> Path:
 
 
 class VisionWorker(QObject):
-    """在独立后台线程运行截屏与视觉管线，确保 Qt UI 主线程零阻塞且全程线程安全。"""
+    """在独立后台线程运行截屏与视觉管线（默认快捷键单次 <3s 高精度锁屏扫描，亦支持切换自动模式）。"""
 
     frame_ready = Signal(object, object)  # (WindowRect | None, FrameOutput | None)
+    status_banner = Signal(object, str, int)  # (WindowRect | None, banner_text, auto_clear_ms)
 
     def __init__(
         self,
@@ -146,7 +147,7 @@ class VisionWorker(QObject):
                 self._pending_reset = True
 
     def request_reset(self) -> None:
-        """跨线程安全请求清空视觉缓存（由工作线程在下一轮安全执行，杜绝并发修改字典）。"""
+        """跨线程安全请求清空视觉缓存与当前锁屏价签。"""
         with self._lock:
             self._pending_reset = True
 
@@ -154,7 +155,10 @@ class VisionWorker(QObject):
         self._stop_event.set()
 
     def run_loop(self) -> None:
-        logger.info("视觉识别后台线程已启动")
+        logger.info("视觉识别后台线程已启动 (模式=%s)", self.cfg.vision.trigger_mode)
+        locked_active = False
+        locked_close_streak = 0
+        last_close_check_ts = 0.0
         try:
             while not self._stop_event.is_set():
                 with self._lock:
@@ -164,12 +168,122 @@ class VisionWorker(QObject):
 
                 if need_reset:
                     self.pipeline.reset()
+                    if locked_active:
+                        locked_active = False
+                        locked_close_streak = 0
+                        self.frame_ready.emit(None, None)
+                        self.status_banner.emit(None, "", 0)
 
                 if paused:
+                    if locked_active:
+                        locked_active = False
                     self.frame_ready.emit(None, None)
-                    self._stop_event.wait(0.25)
+                    self.status_banner.emit(None, "", 0)
+                    self._stop_event.wait(0.20)
                     continue
 
+                trigger_mode = self.cfg.vision.trigger_mode.lower().strip()
+                if trigger_mode != "auto" and hasattr(self.capture, "poll_hotkeys"):
+                    # ===== 快捷键单次高精度扫描模式（默认推荐：平时零截屏零占用，按 F2 一次性 <3s 精扫并锁屏零闪烁） =====
+                    scan_pressed, clear_pressed = self.capture.poll_hotkeys()
+                    rect = self.capture.get_foreground_window_rect()
+
+                    if rect is None or not rect.is_foreground:
+                        if locked_active:
+                            locked_active = False
+                            locked_close_streak = 0
+                            self.frame_ready.emit(rect, None)
+                            self.status_banner.emit(None, "", 0)
+                        self._stop_event.wait(0.12)
+                        continue
+
+                    if clear_pressed:
+                        locked_active = False
+                        locked_close_streak = 0
+                        self.frame_ready.emit(rect, None)
+                        self.status_banner.emit(None, "", 0)
+                        self._stop_event.wait(0.05)
+                        continue
+
+                    if scan_pressed:
+                        scan_hk = self.cfg.vision.scan_hotkey.upper()
+                        clear_hk = self.cfg.vision.clear_hotkey.upper()
+                        self.status_banner.emit(rect, "正在高精度扫描...", 0)
+                        try:
+                            grab = self.capture.grab_single_frame()
+                        except Exception as exc:
+                            logger.warning("快捷键抓帧失败: %s", exc)
+                            self.status_banner.emit(rect, "抓帧失败，请确认游戏为无边框窗口", 2200)
+                            self._stop_event.wait(0.15)
+                            continue
+
+                        if grab is None or not grab.window_rect.is_foreground or grab.frame_bgr.size == 0:
+                            self.status_banner.emit(None, "", 0)
+                            self._stop_event.wait(0.10)
+                            continue
+
+                        try:
+                            out = self.pipeline.scan_snapshot_high_precision(
+                                bgr_frame=grab.frame_bgr,
+                                cursor_pos=grab.cursor_rel_pos,
+                                max_budget_sec=self.cfg.vision.scan_timeout_sec,
+                            )
+                        except Exception as exc:
+                            logger.exception("高精度快照扫描异常: %s", exc)
+                            self.status_banner.emit(grab.window_rect, "扫描出错，请重试", 2200)
+                            self._stop_event.wait(0.15)
+                            continue
+
+                        if out.tags:
+                            locked_active = True
+                            locked_close_streak = 0
+                            last_close_check_ts = time.monotonic()
+                            self.frame_ready.emit(grab.window_rect, out)
+                            hint = f"扫描完成 · {len(out.tags)}件 · {out.elapsed_ms / 1000.0:.1f}s（{scan_hk}重扫 / {clear_hk}隐藏）"
+                            self.status_banner.emit(grab.window_rect, hint, 2200)
+                            logger.info(
+                                "快捷键高精度扫描完成: %d 件高置信物品, 耗时 %.0f ms",
+                                len(out.tags),
+                                out.elapsed_ms,
+                            )
+                        else:
+                            locked_active = False
+                            self.frame_ready.emit(grab.window_rect, None)
+                            self.status_banner.emit(
+                                grab.window_rect,
+                                f"未检测到可标价物品（请打开背包/仓库后按 {scan_hk}）",
+                                2200,
+                            )
+                        self._stop_event.wait(0.05)
+                        continue
+
+                    # 锁屏展示期间：不做任何重识别，仅每 0.6s 轻量检测是否已关闭背包回到 3D 战斗画面（自动防挡准星！）
+                    if locked_active:
+                        now = time.monotonic()
+                        if (now - last_close_check_ts) >= 0.60:
+                            last_close_check_ts = now
+                            try:
+                                chk = self.capture.grab_single_frame()
+                                if chk is not None and chk.frame_bgr.size > 0:
+                                    still_inv = self.pipeline.state_detector.detect_raw(
+                                        chk.frame_bgr, already_active=True
+                                    )
+                                    if still_inv:
+                                        locked_close_streak = 0
+                                    else:
+                                        locked_close_streak += 1
+                                        if locked_close_streak >= 2:
+                                            locked_active = False
+                                            locked_close_streak = 0
+                                            self.frame_ready.emit(rect, None)
+                                            self.status_banner.emit(None, "", 0)
+                            except Exception:
+                                pass
+                    self._stop_event.wait(0.05)
+                    continue
+
+                # ===== 可选持续自动识别模式 (trigger_mode == "auto") =====
+                locked_active = False
                 try:
                     grab = self.capture.grab()
                 except Exception as exc:
@@ -261,9 +375,11 @@ class TarkovPriceApp(QObject):
             )
         from tkf_price.capture.win_capture import WindowsCaptureBackend
 
+        scan_hk = cfg.vision.scan_hotkey or cfg.vision.manual_scan_hotkey
         self.capture = WindowsCaptureBackend(
             window_title=cfg.game.window_title,
-            manual_hotkey=cfg.vision.manual_scan_hotkey,
+            manual_hotkey=scan_hk,
+            clear_hotkey=cfg.vision.clear_hotkey,
         )
 
         self.worker_thread = QThread()
@@ -271,9 +387,14 @@ class TarkovPriceApp(QObject):
         self.worker.moveToThread(self.worker_thread)
         self.worker_thread.started.connect(self.worker.run_loop)
         self.worker.frame_ready.connect(self._on_frame_ready)
+        self.worker.status_banner.connect(self._on_status_banner)
         self.sync_finished.connect(self._on_sync_finished)
         self.update_notice.connect(self._on_update_notice)
         self.update_restart_ready.connect(self._on_update_restart_ready)
+
+        self._banner_clear_timer = QTimer()
+        self._banner_clear_timer.setSingleShot(True)
+        self._banner_clear_timer.timeout.connect(self._clear_status_banner)
 
         self.tray = TrayController(
             initial_mode=cfg.game.mode,
@@ -283,6 +404,9 @@ class TarkovPriceApp(QObject):
             on_toggle_debug=self._on_toggle_debug,
             on_quit=self.shutdown,
             on_check_update=self.trigger_hot_update,
+            initial_trigger_mode=cfg.vision.trigger_mode,
+            scan_hotkey=scan_hk,
+            on_switch_trigger_mode=self._on_switch_trigger_mode,
         )
         self._update_tray_status()
 
@@ -330,7 +454,12 @@ class TarkovPriceApp(QObject):
             logger.info("本地 %s 物价库仍新鲜，启动跳过远端拉取", self.cfg.game.mode.upper())
 
     def _update_tray_status(self, extra: str = "") -> None:
-        state = "已暂停" if self._paused else "运行中"
+        if self._paused:
+            state = "已暂停"
+        elif self.cfg.vision.trigger_mode.lower() != "auto":
+            state = f"按 {self.cfg.vision.scan_hotkey.upper()} 扫描"
+        else:
+            state = "自动运行中"
         mode = self.cfg.game.mode.upper()
         if self.icon_index.total_indexed == 0:
             base = f"{state} · {mode} · 缺少图标索引(请运行 tkf-sync)"
@@ -413,6 +542,7 @@ class TarkovPriceApp(QObject):
     def _on_frame_ready(self, rect, out: FrameOutput | None) -> None:
         if rect is None or not rect.is_foreground:
             self.overlay.clear_tags()
+            self.overlay.set_status_banner("")
             if self.overlay.isVisible():
                 self.overlay.hide()
             return
@@ -421,6 +551,42 @@ class TarkovPriceApp(QObject):
             self.overlay.clear_tags()
         else:
             self.overlay.set_tags(out.tags, cell_px=out.cell_px)
+
+    def _on_status_banner(self, rect, text: str, auto_clear_ms: int) -> None:
+        self._banner_clear_timer.stop()
+        if rect is None or not rect.is_foreground or not text:
+            self.overlay.set_status_banner("")
+            if not self.overlay._tags and self.overlay.isVisible():
+                self.overlay.hide()
+            return
+        self.overlay.sync_to_window(rect)
+        self.overlay.set_status_banner(text)
+        if auto_clear_ms > 0:
+            self._banner_clear_timer.start(auto_clear_ms)
+
+    def _clear_status_banner(self) -> None:
+        self.overlay.set_status_banner("")
+        if not self.overlay._tags and self.overlay.isVisible():
+            self.overlay.hide()
+
+    def _on_switch_trigger_mode(self, trigger_mode: str) -> None:
+        if trigger_mode == self.cfg.vision.trigger_mode:
+            return
+        self.cfg.vision.trigger_mode = trigger_mode
+        self.worker.request_reset()
+        self.overlay.clear_tags()
+        self.overlay.set_status_banner("")
+        self._update_tray_status()
+        if trigger_mode == "hotkey":
+            hk = self.cfg.vision.scan_hotkey.upper()
+            ck = self.cfg.vision.clear_hotkey.upper()
+            self.tray.show_message(
+                "已切换为快捷键高精度模式",
+                f"打开背包/仓库后按 {hk} 一键全屏高精度扫描（<3s），按 {ck} 随时隐藏。",
+                duration_ms=3000,
+            )
+        else:
+            self.tray.show_message("已切换为自动识别模式", "打开背包后将自动持续识别并锁存静止物品。", duration_ms=2500)
 
     def _on_toggle_pause(self, paused: bool) -> None:
         self._paused = paused
@@ -515,6 +681,11 @@ class TarkovPriceApp(QObject):
             self.pipeline.grid_detector.cell_px_override = new_cfg.game.cell_px_override
             self.pipeline.cache.stable_frames_required = max(1, new_cfg.vision.stable_frames_required)
             self.worker.cfg = new_cfg
+            if hasattr(self.capture, "set_hotkeys"):
+                self.capture.set_hotkeys(
+                    new_cfg.vision.scan_hotkey or new_cfg.vision.manual_scan_hotkey,
+                    new_cfg.vision.clear_hotkey,
+                )
             if new_cfg.game.mode != old_mode:
                 self.db.reload(new_cfg.game.mode)
             self.worker.request_reset()
@@ -632,6 +803,7 @@ class TarkovPriceApp(QObject):
     def shutdown(self, quit_app: bool = True) -> None:
         self.refresh_timer.stop()
         self.hot_reload_timer.stop()
+        self._banner_clear_timer.stop()
         self.worker.stop()
         self.worker_thread.quit()
         if not self.worker_thread.wait(3500):

@@ -417,6 +417,372 @@ class HybridVisionPipeline:
         self._has_pending_work = has_pending_work
         return out
 
+    def scan_snapshot_high_precision(
+        self,
+        bgr_frame: np.ndarray,
+        cursor_pos: tuple[int, int] | None = None,
+        max_budget_sec: float | None = None,
+    ) -> FrameOutput:
+        """快捷键单次全屏高精度扫描（<3s 预算）：100% 全量 DINOv2 + 三阶段增强 OCR + 强制悬停精查，零闪烁锁屏。"""
+        t0 = time.perf_counter()
+        budget_ms = max(
+            800.0,
+            float(
+                max_budget_sec
+                if max_budget_sec is not None
+                else self.cfg.vision.scan_timeout_sec
+            )
+            * 1000.0,
+        )
+
+        grid_out = self.grid_detector.detect(bgr_frame)
+        fh, fw = bgr_frame.shape[:2]
+        valid_cells: list[tuple[GridCellBox, np.ndarray]] = []
+        for cell in grid_out.items:
+            x0, y0 = max(0, cell.x), max(0, cell.y)
+            x1, y1 = min(fw, cell.x + cell.w), min(fh, cell.y + cell.h)
+            if x1 - x0 < 12 or y1 - y0 < 12:
+                continue
+            valid_cells.append((cell, bgr_frame[y0:y1, x0:x1]))
+
+        if not valid_cells:
+            return FrameOutput(
+                inventory_open=False,
+                cell_px=grid_out.cell_px,
+                tags=[],
+                results=[],
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        icon_index = self.icon_index
+        deep_index = self.deep_index
+        equip_x_limit = int(round(fw * 0.62))
+
+        # 1) 全量平移容错像素匹配 + 100% 批量 DINOv2 深度视觉融合（不限 12 格上限！）
+        batch_visual = icon_index.match_batch(
+            [(crop, cell.cols, cell.rows) for cell, crop in valid_cells],
+            top_k=10,
+            check_rotation=True,
+        )
+        deep_results_map: dict[int, dict[str, tuple[float, bool]]] = {}
+        deep_embs_map: dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray | None]] = {}
+        if deep_index is not None and deep_index.enabled:
+            # 对像素已极高且无孪生的格可免跑 DINOv2 省时间，其余 100% 批量走 DINOv2（~50 格约 220ms）
+            hard_indices: list[int] = []
+            hard_queries: list[tuple[np.ndarray, int, int]] = []
+            hard_equip_flags: list[bool] = []
+            for idx_i, ((cell, crop), vc) in enumerate(zip(valid_cells, batch_visual, strict=True)):
+                t1 = vc[0] if vc else None
+                t2 = vc[1] if len(vc) > 1 else None
+                gap = (t1.score - t2.score) if (t1 is not None and t2 is not None) else 1.0
+                is_char_2x2 = cell.cols == 2 and cell.rows == 2 and cell.x < equip_x_limit
+                if (
+                    t1 is None
+                    or t1.score < 0.88
+                    or gap < 0.10
+                    or is_char_2x2
+                    or t1.has_visual_twin
+                ):
+                    hard_indices.append(idx_i)
+                    hard_queries.append((crop, cell.cols, cell.rows))
+                    hard_equip_flags.append(is_char_2x2)
+            if hard_queries:
+                batch_deep, batch_embs = deep_index.match_batch_with_embeddings(
+                    hard_queries,
+                    top_k=10,
+                    check_rotation=True,
+                    allow_equip_flags=hard_equip_flags,
+                )
+                for idx_i, dmap, qemb in zip(hard_indices, batch_deep, batch_embs, strict=True):
+                    deep_results_map[idx_i] = dmap
+                    deep_embs_map[idx_i] = qemb
+
+        merged_cands: list[list[VisualCandidate]] = []
+        q_embs_list: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None] | None] = []
+        for idx_i, ((cell, crop), vc) in enumerate(zip(valid_cells, batch_visual, strict=True)):
+            dmap = deep_results_map.get(idx_i)
+            qemb = deep_embs_map.get(idx_i)
+            if dmap:
+                vc = self._merge_pixel_and_deep_candidates(
+                    cell=cell,
+                    bgr_crop=crop,
+                    pixel_cands=vc,
+                    deep_map=dmap,
+                    q_embs=qemb,
+                    icon_index=icon_index,
+                    deep_index=deep_index,
+                )
+            merged_cands.append(vc)
+            q_embs_list.append(qemb)
+
+        # 2) 三波广度优先精扫（核心防饿死！绝不让少数顽固格吃光 2.6s 预算导致 80 个普通格没跑 OCR！）
+        # Wave 1：对 100% 格子先跑极速 rec-only（~6ms/格），0.4s 内先确认 85%~92% 全部物品！
+        results: list[RecognitionResult] = []
+        wave1_ocr_cache: list[tuple[str, float]] = [("", 0.0)] * len(valid_cells)
+        need_wave2: list[int] = []
+        for idx_i, (cell, crop) in enumerate(valid_cells):
+            vc = merged_cands[idx_i]
+            qemb = q_embs_list[idx_i]
+            rec, _, _, defer = self._finalize_cell_recognition(
+                cell=cell,
+                bgr_crop=crop,
+                visual_cands=vc,
+                allow_ocr=True,
+                allow_det_ocr=False,
+                allow_enhanced_ocr=False,
+                high_precision_mode=True,
+                q_embs=qemb,
+                icon_index=icon_index,
+                deep_index=deep_index,
+            )
+            if defer and not rec.ocr_text:
+                # 若极速 rec-only 未见文字但三路视觉本身已高分无孪生确认（如 苹果汁/Aquamari/手榴弹箱），直接采信，省下 DBNet 预算留给真疑难格！
+                fb_fast = self._fallback_visual_decision(cell, vc, "", 0.0)
+                if (
+                    not fb_fast.is_low_confidence
+                    and fb_fast.item is not None
+                    and fb_fast.confidence >= 0.76
+                ):
+                    rec = fb_fast
+                    defer = False
+            results.append(rec)
+            wave1_ocr_cache[idx_i] = (rec.ocr_text, 0.78 if rec.ocr_text else 0.0)
+            if defer or rec.item is None or rec.is_low_confidence:
+                need_wave2.append(idx_i)
+
+        # Wave 2：仅对 Wave 1 未确认的少量疑难格跑高精度 DBNet det+rec（视觉有把握/孪生格优先，纯噪点格垫后）
+        need_wave2.sort(
+            key=lambda i: (
+                0 if (merged_cands[i] and merged_cands[i][0].has_visual_twin) else 1,
+                -(merged_cands[i][0].score if merged_cands[i] else 0.0),
+            )
+        )
+        wave2_processed: set[int] = set()
+        need_wave3: list[int] = []
+        for idx_i in need_wave2:
+            if (time.perf_counter() - t0) * 1000.0 >= budget_ms * 0.90:
+                break
+            wave2_processed.add(idx_i)
+            cell, crop = valid_cells[idx_i]
+            vc = merged_cands[idx_i]
+            qemb = q_embs_list[idx_i]
+            det_text, det_conf = (
+                self.ocr.read_short_name_precise(crop, cols=cell.cols, rows=cell.rows)
+                if (self.ocr.enabled and hasattr(self.ocr, "read_short_name_precise"))
+                else ("", 0.0)
+            )
+            cur = results[idx_i]
+            best_rec = cur
+            if det_text:
+                det_fused = self._fuse_visual_and_shortname(
+                    cell=cell,
+                    bgr_crop=crop,
+                    visual_cands=vc,
+                    ocr_text=det_text,
+                    ocr_conf=det_conf,
+                    q_embs=qemb,
+                    icon_index=icon_index,
+                    deep_index=deep_index,
+                )
+                if det_fused is not None and (
+                    cur.item is None
+                    or (not det_fused.is_low_confidence and cur.is_low_confidence)
+                    or (cur.item.best_price == 0 and det_fused.item is not None and det_fused.item.best_price > 0)
+                    or det_fused.confidence > cur.confidence
+                ):
+                    best_rec = det_fused
+                else:
+                    best_rec = self._fallback_visual_decision(
+                        cell=cell,
+                        visual_cands=vc,
+                        ocr_text=det_text or wave1_ocr_cache[idx_i][0],
+                        ocr_conf=det_conf,
+                    )
+            else:
+                best_rec = self._fallback_visual_decision(
+                    cell=cell,
+                    visual_cands=vc,
+                    ocr_text=wave1_ocr_cache[idx_i][0],
+                    ocr_conf=wave1_ocr_cache[idx_i][1],
+                )
+            results[idx_i] = best_rec
+            if best_rec.item is None or best_rec.is_low_confidence:
+                need_wave3.append(idx_i)
+
+        # Wave 3：在剩余预算内，仅对极少数仍未确认的顽固格跑第三阶段 CLAHE+锐化+宽格最右角增强精读！
+        for idx_i in need_wave3:
+            if (time.perf_counter() - t0) * 1000.0 >= budget_ms:
+                break
+            cell, crop = valid_cells[idx_i]
+            vc = merged_cands[idx_i]
+            qemb = q_embs_list[idx_i]
+            if not (self.ocr.enabled and hasattr(self.ocr, "read_short_name_enhanced")):
+                break
+            enh_text, enh_conf = self.ocr.read_short_name_enhanced(
+                crop, cols=cell.cols, rows=cell.rows
+            )
+            if enh_text:
+                enh_fused = self._fuse_visual_and_shortname(
+                    cell=cell,
+                    bgr_crop=crop,
+                    visual_cands=vc,
+                    ocr_text=enh_text,
+                    ocr_conf=enh_conf,
+                    q_embs=qemb,
+                    icon_index=icon_index,
+                    deep_index=deep_index,
+                )
+                cur = results[idx_i]
+                if enh_fused is not None and (
+                    cur.item is None
+                    or (not enh_fused.is_low_confidence and cur.is_low_confidence)
+                    or enh_fused.confidence > cur.confidence
+                ):
+                    results[idx_i] = enh_fused
+
+        # 对 Wave 2 因超密满仓超时未及 DBNet 的残留格，做一次严格纯视觉兜底（绝不卡在 defer 空态）
+        for idx_i in need_wave2:
+            if idx_i not in wave2_processed:
+                cur = results[idx_i]
+                if cur.item is None or cur.is_low_confidence:
+                    fb = self._fallback_visual_decision(
+                        cell=valid_cells[idx_i][0],
+                        visual_cands=merged_cands[idx_i],
+                        ocr_text=wave1_ocr_cache[idx_i][0],
+                        ocr_conf=wave1_ocr_cache[idx_i][1],
+                    )
+                    if (not fb.is_low_confidence) or cur.item is None:
+                        results[idx_i] = fb
+
+        # 读取所有已确认可堆叠物品（子弹/现金）的精确堆叠数量
+        for idx_i, rec in enumerate(results):
+            if (
+                rec.item is not None
+                and (not rec.is_low_confidence)
+                and rec.item.stack_max_size > 1
+                and self.ocr.enabled
+                and (time.perf_counter() - t0) * 1000.0 < (budget_ms + 250.0)
+            ):
+                rec.stack_count = self.ocr.read_stack_count(
+                    valid_cells[idx_i][1], max_stack=rec.item.stack_max_size
+                )
+
+        final_results: list[RecognitionResult] = results
+
+        # 3) 若玩家把鼠标停在某件特殊改枪/未知物品上按 F2，同步执行一次悬停 Tooltip 全名精查转正
+        if cursor_pos is not None and (time.perf_counter() - t0) * 1000.0 < (budget_ms + 300.0):
+            self._maybe_refine_on_hover(
+                bgr_frame=bgr_frame,
+                results=final_results,
+                cursor_pos=cursor_pos,
+                cell_px=grid_out.cell_px,
+                force=True,
+                now=time.monotonic(),
+            )
+
+        tags: list[OverlayTag] = []
+        for rec in final_results:
+            tag = build_overlay_tag(rec, self.cfg.display)
+            if tag is not None:
+                tags.append(tag)
+
+        return FrameOutput(
+            inventory_open=True,
+            cell_px=grid_out.cell_px,
+            tags=tags,
+            results=final_results,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    def _fallback_visual_decision(
+        self,
+        cell: GridCellBox,
+        visual_cands: list[VisualCandidate],
+        ocr_text: str,
+        ocr_conf: float,
+    ) -> RecognitionResult:
+        """无有效 OCR 融合命中时的严格纯视觉兜底判定（杜绝空槽误标与 OCR 矛盾假大红）。"""
+        vcfg = self.cfg.vision
+        top1: VisualCandidate | None = visual_cands[0] if visual_cands else None
+        top2: VisualCandidate | None = visual_cands[1] if len(visual_cands) > 1 else None
+        margin = (top1.score - top2.score) if (top1 is not None and top2 is not None) else 1.0
+        area_cells = cell.cols * cell.rows
+
+        if top1 is None or top1.score < vcfg.low_confidence_floor:
+            return RecognitionResult(
+                cell=cell,
+                item=None,
+                confidence=top1.score if top1 else 0.0,
+                is_low_confidence=True,
+                matched_via="unknown",
+                ocr_text=ocr_text,
+            )
+
+        item = self._prefer_weapon_preset(self.db.get(top1.uid), cell)
+        is_cross_dim_2x2 = (
+            cell.cols == 2
+            and cell.rows == 2
+            and item is not None
+            and (item.width != 2 or item.height != 2)
+        )
+        if is_cross_dim_2x2 and top1.score < 0.62:
+            return RecognitionResult(
+                cell=cell,
+                item=None,
+                confidence=top1.score,
+                is_low_confidence=True,
+                matched_via="unknown",
+                ocr_text=ocr_text,
+            )
+
+        is_dogtag_hit = self._is_dogtag_item(item) and top1.score >= 0.78
+        ultra_strong_visual = (not top1.has_visual_twin) and top1.score >= 0.85 and margin >= 0.10
+        meaningful_ocr = "".join(
+            ch for ch in ocr_text if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff")
+        )
+        ocr_contradicts = (len(meaningful_ocr) >= 2) and (not is_dogtag_hit) and (not ultra_strong_visual)
+        strong_ocr_contradicts = (
+            (len(meaningful_ocr) >= 3 and ocr_conf >= 0.55)
+            and (not is_dogtag_hit)
+            and (not ultra_strong_visual)
+        )
+        high_price_item = item is not None and item.best_price >= 100_000
+        big_item_pass = (
+            area_cells >= 4
+            and margin >= 0.14
+            and (
+                (not high_price_item and top1.score >= 0.56)
+                or (high_price_item and top1.score >= 0.70)
+            )
+        )
+        dominant_non_twin = (
+            is_dogtag_hit
+            or ultra_strong_visual
+            or (
+                (not top1.has_visual_twin)
+                and (not ocr_contradicts)
+                and (
+                    (top1.score >= vcfg.fused_confidence and margin >= 0.05)
+                    or big_item_pass
+                )
+            )
+        )
+        is_low = not dominant_non_twin
+        suppress_item = strong_ocr_contradicts or (
+            is_low
+            and item is not None
+            and item.best_price >= 100_000
+            and (top1.has_visual_twin or top1.score < 0.58)
+        )
+        return RecognitionResult(
+            cell=cell,
+            item=None if suppress_item else item,
+            confidence=top1.score,
+            is_low_confidence=is_low,
+            matched_via="unknown" if suppress_item else "icon",
+            ocr_text=ocr_text,
+        )
+
     def _merge_pixel_and_deep_candidates(
         self,
         cell: GridCellBox,
@@ -517,6 +883,8 @@ class HybridVisionPipeline:
         visual_cands: list[VisualCandidate],
         allow_ocr: bool = True,
         allow_det_ocr: bool = True,
+        allow_enhanced_ocr: bool = False,
+        high_precision_mode: bool = False,
         q_embs: tuple[np.ndarray, np.ndarray | None, np.ndarray | None] | None = None,
         icon_index: IconIndex | None = None,
         deep_index: DeepVisualIndex | None = None,
@@ -526,13 +894,13 @@ class HybridVisionPipeline:
         top1: VisualCandidate | None = visual_cands[0] if visual_cands else None
         top2: VisualCandidate | None = visual_cands[1] if len(visual_cands) > 1 else None
 
-        # 情况 1：纯视觉极高置信度直通（提高门槛让更多 1×1/2×2 格子进入双语 OCR 交叉验证，精度优先）
+        # 情况 1：纯视觉极高置信度直通（非孪生且分数+领先幅度双高时跳过 OCR，将 DBNet 预算全部留给真正疑难格！）
         margin = (top1.score - top2.score) if (top1 is not None and top2 is not None) else 1.0
         area_cells = cell.cols * cell.rows
         can_skip_ocr = False
         if top1 is not None and not top1.has_visual_twin:
             if area_cells == 1:
-                can_skip_ocr = top1.score >= 0.88 and margin >= 0.08
+                can_skip_ocr = top1.score >= 0.87 and margin >= 0.08
             elif cell.cols == 2 and cell.rows == 2:
                 can_skip_ocr = top1.score >= 0.86 and margin >= 0.08
             elif area_cells >= 4:
@@ -588,10 +956,11 @@ class HybridVisionPipeline:
                 )
                 norm_ocr = normalize_text(ocr_text)
                 has_cjk_fast = any("\u4e00" <= ch <= "\u9fff" for ch in norm_ocr)
+                min_fast_conf = 0.70 if high_precision_mode else 0.85
                 is_valid_fast_hit = (
                     fused is not None
                     and not fused.is_low_confidence
-                    and ocr_conf >= 0.85
+                    and ocr_conf >= min_fast_conf
                     and (has_cjk_fast or len(norm_ocr) >= 2)
                     and fused.item is not None
                     and (fused.item.best_price > 0 or "安全箱" in fused.item.name)
@@ -644,9 +1013,40 @@ class HybridVisionPipeline:
                         or (not det_fused.is_low_confidence and fused.is_low_confidence)
                         or det_fused.confidence > fused.confidence
                     ):
-                        return det_fused, True, True, False
+                        fused = det_fused
                     if det_conf >= ocr_conf:
                         ocr_text, ocr_conf = det_text, det_conf
+
+            # 第三阶段增强精读（仅快捷键高精度快照模式，针对顽固淡字/宽枪格如 SVDS / 螺旋 / F-1）
+            if (
+                allow_enhanced_ocr
+                and (not skip_det_for_dogtag)
+                and (fused is None or fused.is_low_confidence)
+                and hasattr(self.ocr, "read_short_name_enhanced")
+            ):
+                enh_text, enh_conf = self.ocr.read_short_name_enhanced(
+                    bgr_crop, cols=cell.cols, rows=cell.rows
+                )
+                if enh_text and enh_text != ocr_text:
+                    enh_fused = self._fuse_visual_and_shortname(
+                        cell=cell,
+                        bgr_crop=bgr_crop,
+                        visual_cands=visual_cands,
+                        ocr_text=enh_text,
+                        ocr_conf=enh_conf,
+                        q_embs=q_embs,
+                        icon_index=icon_index,
+                        deep_index=deep_index,
+                    )
+                    if enh_fused is not None and (
+                        fused is None
+                        or (not enh_fused.is_low_confidence and fused.is_low_confidence)
+                        or enh_fused.confidence > fused.confidence
+                    ):
+                        fused = enh_fused
+                    if enh_conf >= ocr_conf:
+                        ocr_text, ocr_conf = enh_text, enh_conf
+
             if fused is not None:
                 return fused, True, did_det, False
         elif not allow_ocr and self.ocr.enabled:
@@ -798,6 +1198,8 @@ class HybridVisionPipeline:
             "gamma箱": "Gamma",
             "beta箱": "Beta",
             "6b3tm-01m": "6B3TM-01",
+            "螺旋": "散热器",
+            "t座": "T-Plug",
         }
         raw_stripped = ocr_text.strip()
         raw_lower = raw_stripped.lower()

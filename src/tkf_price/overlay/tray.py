@@ -39,6 +39,9 @@ class TrayController:
         on_toggle_debug: Callable[[bool], None],
         on_quit: Callable[[], None],
         on_check_update: Callable[[], None] | None = None,
+        initial_trigger_mode: str = "hotkey",
+        scan_hotkey: str = "F2",
+        on_switch_trigger_mode: Callable[[str], None] | None = None,
     ) -> None:
         self.tray = QSystemTrayIcon(_create_tray_icon())
         self.tray.setToolTip("塔科夫物价悬浮窗")
@@ -70,6 +73,25 @@ class TrayController:
         mode_menu.addAction(self._pvp_action)
         mode_menu.addAction(self._pve_action)
 
+        # 触发模式切换（默认快捷键高精度单次锁屏扫描 / 可选后台持续识别）
+        trigger_menu = menu.addMenu("识别模式")
+        trigger_group = QActionGroup(trigger_menu)
+        self._hotkey_mode_action = QAction(
+            f"快捷键高精度 ({scan_hotkey.upper()} · 推荐)", trigger_menu, checkable=True
+        )
+        self._auto_mode_action = QAction("持续自动识别", trigger_menu, checkable=True)
+        trigger_group.addAction(self._hotkey_mode_action)
+        trigger_group.addAction(self._auto_mode_action)
+        if initial_trigger_mode.lower() == "auto":
+            self._auto_mode_action.setChecked(True)
+        else:
+            self._hotkey_mode_action.setChecked(True)
+        if on_switch_trigger_mode is not None:
+            self._hotkey_mode_action.triggered.connect(lambda: on_switch_trigger_mode("hotkey"))
+            self._auto_mode_action.triggered.connect(lambda: on_switch_trigger_mode("auto"))
+        trigger_menu.addAction(self._hotkey_mode_action)
+        trigger_menu.addAction(self._auto_mode_action)
+
         refresh_action = QAction("立即更新物价库", menu)
         refresh_action.triggered.connect(on_refresh_prices)
         menu.addAction(refresh_action)
@@ -95,6 +117,8 @@ class TrayController:
         self._menu = menu
         self._mode_menu = mode_menu
         self._mode_group = mode_group
+        self._trigger_menu = trigger_menu
+        self._trigger_group = trigger_group
         self.tray.setContextMenu(self._menu)
         self.tray.show()
 

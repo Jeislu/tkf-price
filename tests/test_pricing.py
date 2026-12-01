@@ -91,9 +91,19 @@ def test_build_overlay_tag_badges_and_low_confidence() -> None:
         best_price=493_454,
         best_source=PriceSource.TRADER,
     )
+    # 默认 show_low_confidence_tags=False：隐藏低置信度估算，保证屏幕上无满屏 "?" 干扰
+    assert (
+        build_overlay_tag(
+            RecognitionResult(cell=cell, item=btc, confidence=0.52, is_low_confidence=True, matched_via="icon"),
+            cfg,
+        )
+        is None
+    )
+
+    cfg_show_low = DisplayConfig(show_low_confidence_tags=True)
     tag_btc = build_overlay_tag(
         RecognitionResult(cell=cell, item=btc, confidence=0.52, is_low_confidence=True, matched_via="icon"),
-        cfg,
+        cfg_show_low,
     )
     assert tag_btc is not None
     assert tag_btc.price_text == "?49.3万"
@@ -161,8 +171,12 @@ def test_pricing_spike_guard_and_question_mark_flags() -> None:
         best_price=50_000,
         best_source=PriceSource.FLEA,
     )
-    # show_low_confidence_hint=False 必须彻底关闭低置信度 "?" 前缀
-    cfg_no_hint = DisplayConfig(show_low_confidence_hint=False, show_unknown_question_mark=False)
+    # show_low_confidence_tags=True 且 show_low_confidence_hint=False 时关闭 "?" 前缀
+    cfg_no_hint = DisplayConfig(
+        show_low_confidence_tags=True,
+        show_low_confidence_hint=False,
+        show_unknown_question_mark=False,
+    )
     tag_no_hint = build_overlay_tag(
         RecognitionResult(cell=cell, item=item, confidence=0.5, is_low_confidence=True, matched_via="icon"),
         cfg_no_hint,
@@ -173,5 +187,7 @@ def test_pricing_spike_guard_and_question_mark_flags() -> None:
     # show_unknown_question_mark=False 默认不画无价格纯 "?" 噪点标签
     unknown_rec = RecognitionResult(cell=cell, item=None, confidence=0.2, is_low_confidence=True, matched_via="unknown")
     assert build_overlay_tag(unknown_rec, DisplayConfig(show_unknown_question_mark=False)) is None
-    unknown_shown = build_overlay_tag(unknown_rec, DisplayConfig(show_unknown_question_mark=True))
+    unknown_shown = build_overlay_tag(
+        unknown_rec, DisplayConfig(show_low_confidence_tags=True, show_unknown_question_mark=True)
+    )
     assert unknown_shown is not None and unknown_shown.price_text == "?"

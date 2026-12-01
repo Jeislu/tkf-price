@@ -112,7 +112,20 @@ def test_windows_capture_backend_init_and_hotkey_mocked_win32() -> None:
         GetClientRect=MagicMock(return_value=1),
         ClientToScreen=MagicMock(return_value=1),
         GetCursorPos=MagicMock(return_value=1),
-        GetAsyncKeyState=MagicMock(side_effect=[0x0001, 0x0000, 0x8001, 0x8000, 0x0000]),
+        GetAsyncKeyState=MagicMock(
+            side_effect=[
+                0x0001,  # init clear scan_hotkey (F2)
+                0x0001,  # init clear clear_hotkey (F3)
+                0x0000,  # poll 1: F2 up
+                0x0000,  # poll 1: F3 up
+                0x8001,  # poll 2: F2 tapped
+                0x0000,  # poll 2: F3 up
+                0x8000,  # poll 3: F2 held
+                0x8001,  # poll 3: F3 tapped
+                0x0000,  # poll 4: F2 up
+                0x0000,  # poll 4: F3 up
+            ]
+        ),
     )
     fake_ole32 = SimpleNamespace(
         CoInitializeEx=MagicMock(return_value=0),
@@ -124,17 +137,20 @@ def test_windows_capture_backend_init_and_hotkey_mocked_win32() -> None:
         patch.object(wc.sys, "platform", "win32"),
         patch.object(wc.ctypes, "windll", fake_windll, create=True),
     ):
-        backend = wc.WindowsCaptureBackend(window_title="EscapeFromTarkov", manual_hotkey="F2")
+        backend = wc.WindowsCaptureBackend(
+            window_title="EscapeFromTarkov", manual_hotkey="F2", clear_hotkey="F3"
+        )
         # 确认在绑定 _user32 并配置 64 位签名后才调用 GetAsyncKeyState 清零历史锁存位
         assert fake_user32.GetAsyncKeyState.argtypes == [ctypes.c_int]
         assert fake_user32.GetAsyncKeyState.restype == ctypes.c_short
-        assert fake_user32.GetAsyncKeyState.call_count == 1
+        assert fake_user32.GetAsyncKeyState.call_count == 2
 
-        # 边缘触发校验：未按下 -> False；刚按下 -> True；持续按住 -> False；松开 -> False
-        assert backend._poll_hotkey_edge() is False
-        assert backend._poll_hotkey_edge() is True
-        assert backend._poll_hotkey_edge() is False
-        assert backend._poll_hotkey_edge() is False
+        # 边缘触发校验：(F2扫描键, F3清空键) 互不干扰且按住不连发
+        assert backend.poll_hotkeys() == (False, False)
+        assert backend.poll_hotkeys() == (True, False)
+        assert backend.poll_hotkeys() == (False, True)
+        assert backend.poll_hotkeys() == (False, False)
+        assert backend.get_foreground_window_rect() is None
 
         # 验证 dxcam 边界检查与安全关闭
         backend._dxcam_camera = object()

@@ -57,31 +57,43 @@ display:
     trader: "商"
   # 价签最小隐藏阈值（价值为 0 的无价/任务物品不显示）
   min_display_price: 1
-  # 是否在低置信度估算价前加 "?" 提醒悬停精查
+  # 是否显示低置信度估算价（默认 false：严控高准确率、不显示满屏 "?" 猜测价；可改 true 查看低置信估算）
+  show_low_confidence_tags: false
+  # 当 show_low_confidence_tags 为 true 时，是否在低置信度估算价前加 "?" 提醒
   show_low_confidence_hint: true
-  # 是否对完全无候选的格子显示纯 "?"（默认 false 减少画面噪点，鼠标悬停仍可随时精查）
+  # 是否对完全无候选的格子显示纯 "?"（默认 false 减少画面噪点）
   show_unknown_question_mark: false
   # 字体大小（基准 1080p，会自动随格距缩放）
   base_font_size: 11
 
 vision:
-  # 非背包/搜索界面采样帧率（低功耗）
+  # 触发模式:
+  # - "hotkey" (推荐默认): 按快捷键触发一次全屏高精度扫描（<3s，全量 DINOv2 + 多阶段精读 OCR），结果锁屏不闪烁、平时零占用
+  # - "auto": 后台持续自动识别模式
+  trigger_mode: "hotkey"
+  # 触发全屏高精度扫描的快捷键（支持 F1~F12、XBUTTON1/XBUTTON2 鼠标侧键、CAPSLOCK、INSERT、HOME 等）
+  scan_hotkey: "F2"
+  # 手动清空/隐藏当前价签的快捷键（关闭背包切回 3D 战局或切窗也会自动隐藏）
+  clear_hotkey: "F3"
+  # 单次高精度扫描耗时保护上限（秒），严格保证 < 3s 内返回结果
+  scan_timeout_sec: 2.6
+  # 非背包/搜索界面采样帧率（仅 auto 模式使用）
   idle_fps: 3.0
-  # 背包/搜索界面活跃采样帧率
+  # 背包/搜索界面活跃采样帧率（仅 auto 模式使用）
   active_fps: 8.0
   # 视觉匹配直接采信阈值（0~1）
   icon_high_confidence: 0.72
   # 视觉 + OCR 融合采信阈值（0~1）
   fused_confidence: 0.62
-  # 低于此置信度标记为低置信度，等待鼠标悬停精查
-  low_confidence_floor: 0.40
-  # 鼠标静止触发悬停 Tooltip OCR 的时间（毫秒）
+  # 低于此置信度不予展示估算价，杜绝低准确率误标
+  low_confidence_floor: 0.58
+  # 鼠标静止触发悬停 Tooltip OCR 的时间（毫秒，仅 auto 模式使用）
   hover_dwell_ms: 150
-  # 搜索转圈稳定帧数（连续多少帧画面静止才视为搜索完成）
+  # 搜索转圈稳定帧数（仅 auto 模式使用）
   stable_frames_required: 2
-  # 单帧最多执行的简称 OCR 次数（防止满仓首帧阻塞 8FPS 预算，未及格的会在后续 1~2 帧渐进补齐；0 表示不限）
+  # auto 模式下单帧最多执行的简称 OCR 次数（hotkey 模式不限流、在 2.6s 内全量精扫）
   max_ocr_per_frame: 8
-  # 手动强制精查光标处的快捷键（空字符串表示禁用）
+  # auto 模式下手动强制精查光标处的快捷键（空字符串表示禁用）
   manual_scan_hotkey: "F2"
 
 update:

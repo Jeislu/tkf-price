@@ -189,6 +189,7 @@ class PriceOverlayWindow(QWidget):
         self.display_cfg = display_cfg
         self._tags: list[OverlayTag] = []
         self._cell_px: float = 63.0
+        self._status_text: str = ""
         self.debug_boxes: bool = False
         self._win32_hwnd: int = 0
 
@@ -339,19 +340,58 @@ class PriceOverlayWindow(QWidget):
             self._tags = []
             self.update()
 
+    def set_status_banner(self, text: str | None) -> None:
+        new_text = (text or "").strip()
+        if new_text != self._status_text:
+            self._status_text = new_text
+            self.update()
+
+    def _paint_status_banner(self, painter: QPainter, phys_w: float) -> None:
+        if not self._status_text:
+            return
+        font_family = "Microsoft YaHei UI" if sys.platform == "win32" else "PingFang SC"
+        scale = max(0.85, min(1.8, self._cell_px / 63.0))
+        font = QFont(font_family)
+        font.setPixelSize(int(round(13 * scale)))
+        font.setBold(True)
+        fm = QFontMetricsF(font)
+        tw = fm.horizontalAdvance(self._status_text)
+        th = fm.height()
+        pad_x = 12.0 * scale
+        pad_y = 5.0 * scale
+        bw = tw + pad_x * 2
+        bh = th + pad_y * 2
+        bx = max(12.0, (phys_w - bw) * 0.5)
+        by = 14.0 * scale
+
+        rect = QRectF(bx, by, bw, bh)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 6.0 * scale, 6.0 * scale)
+        painter.fillPath(path, QColor(12, 16, 22, 220))
+        painter.setPen(QPen(QColor("#38BDF8"), 1.2))
+        painter.drawPath(path)
+        painter.setFont(font)
+        painter.setPen(QColor("#F8FAFC"))
+        baseline_y = by + (bh - th) / 2.0 + fm.ascent()
+        painter.drawText(QPointF(bx + pad_x, baseline_y), self._status_text)
+
     def paintEvent(self, event) -> None:
-        if not self._tags:
+        if not self._tags and not self._status_text:
             return
         painter = QPainter(self)
         # OverlayTag 坐标与 cell_px 均以抓帧物理像素为单位；按 1/dpr 反向缩放，确保与游戏画面 1:1 像素对齐
         dpr = float(self.devicePixelRatioF())
         if dpr > 0.0 and abs(dpr - 1.0) > 1e-3:
             painter.scale(1.0 / dpr, 1.0 / dpr)
-        paint_overlay_tags(
-            painter=painter,
-            tags=self._tags,
-            display_cfg=self.display_cfg,
-            cell_px=self._cell_px,
-            debug_boxes=self.debug_boxes,
-        )
+        if self._tags:
+            paint_overlay_tags(
+                painter=painter,
+                tags=self._tags,
+                display_cfg=self.display_cfg,
+                cell_px=self._cell_px,
+                debug_boxes=self.debug_boxes,
+            )
+        if self._status_text:
+            phys_w = float(self.width()) * (dpr if dpr > 0.0 else 1.0)
+            self._paint_status_banner(painter, phys_w)
         painter.end()

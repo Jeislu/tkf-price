@@ -90,7 +90,11 @@ def build_overlay_tag(
 
     item = result.item
     if item is None:
-        if not (display_cfg.show_low_confidence_hint and display_cfg.show_unknown_question_mark):
+        if not (
+            display_cfg.show_low_confidence_tags
+            and display_cfg.show_low_confidence_hint
+            and display_cfg.show_unknown_question_mark
+        ):
             return None
         return OverlayTag(
             x=cell.x,
@@ -107,6 +111,9 @@ def build_overlay_tag(
             item_name="",
             matched_via=result.matched_via,
         )
+
+    if result.is_low_confidence and not display_cfg.show_low_confidence_tags:
+        return None
 
     qty = max(1, int(result.stack_count))
     unit_price = max(0, int(item.best_price))

@@ -93,6 +93,7 @@ class DisplayConfig:
     colors: ColorConfig = field(default_factory=ColorConfig)
     badges: BadgeConfig = field(default_factory=BadgeConfig)
     min_display_price: int = 1
+    show_low_confidence_tags: bool = False
     show_low_confidence_hint: bool = True
     # 是否对完全未匹配到候选（无任何估算价格）的格子显示单独的 "?"（默认关闭以保持画面清爽，悬停精查依然生效）
     show_unknown_question_mark: bool = False
@@ -101,11 +102,15 @@ class DisplayConfig:
 
 @dataclass
 class VisionConfig:
+    trigger_mode: str = "hotkey"
+    scan_hotkey: str = "F2"
+    clear_hotkey: str = "F3"
+    scan_timeout_sec: float = 2.6
     idle_fps: float = 3.0
     active_fps: float = 8.0
     icon_high_confidence: float = 0.72
     fused_confidence: float = 0.62
-    low_confidence_floor: float = 0.40
+    low_confidence_floor: float = 0.58
     hover_dwell_ms: int = 150
     stable_frames_required: int = 2
     max_ocr_per_frame: int = 8
@@ -189,6 +194,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
                 **{k: v for k, v in badges_d.items() if k in BadgeConfig.__annotations__}
             ),
             min_display_price=disp_d.get("min_display_price", 1),
+            show_low_confidence_tags=disp_d.get("show_low_confidence_tags", False),
             show_low_confidence_hint=disp_d.get("show_low_confidence_hint", True),
             show_unknown_question_mark=disp_d.get("show_unknown_question_mark", False),
             base_font_size=disp_d.get("base_font_size", 11),

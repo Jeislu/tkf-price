@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 _STACK_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([kK])?")
 _LEADING_HOTKEY_CJK_RE = re.compile(r"^[0-9](?=[\u4e00-\u9fff])")
 
-# 高频塔科夫简中 OCR 形近错字纠偏表（精准针对 2~3 字高频物资/货币）
+# 高频塔科夫简中 OCR 形近错字纠偏表（精准针对 2~4 字高频物资/货币）
 _SHORTNAME_OCR_FIXES: dict[str, str] = {
     "户布": "卢布",
     "关元": "美元",
@@ -30,6 +30,10 @@ _SHORTNAME_OCR_FIXES: dict[str, str] = {
     "金凤桶": "金属桶",
     "获萝汁": "菠萝汁",
     "劳力士": "劳力土",
+    "火锅": "火镰",
+    "娜旋": "螺旋",
+    "纯牛肉罐头": "炖牛肉罐头",
+    "力直汀": "力百汀",
 }
 
 
@@ -285,6 +289,79 @@ class OcrEngine:
         merged = "".join(item[2] for item in top_row if item[3] >= 0.45) or top_row[0][2]
         avg_conf = float(np.mean([item[3] for item in top_row if item[3] >= 0.45] or [top_row[0][3]]))
         return self._fix_shortname_typos(merged), avg_conf
+
+    def read_short_name_enhanced(
+        self,
+        bgr_crop: np.ndarray,
+        cols: int = 1,
+        rows: int = 1,
+    ) -> tuple[str, float]:
+        """第三阶段增强精读（专供快捷键 <3s 高精度快照模式）：CLAHE 对比度增强 + 锐化 + 宽格最右角专裁。"""
+        if not self.enabled:
+            return "", 0.0
+        h, w = bgr_crop.shape[:2]
+        if h < 20 or w < 20:
+            return "", 0.0
+
+        cell_h = h / float(max(1, rows))
+        cell_w = w / float(max(1, cols))
+        y1 = max(18, int(round(min(h * 0.44, cell_h * 0.34))))
+        top_trim = 1 if cell_h < 78.0 else 2
+
+        rois: list[np.ndarray] = []
+        if cols <= 1:
+            rois.append(bgr_crop[top_trim:y1, 0 : max(8, w - 1)])
+        else:
+            # 宽格物品（步枪/狙击枪/胸挂如 SVDS/AK-74M）简称紧贴最右上角，单裁最右 48% 避免左侧枪身反光干扰
+            x_far = max(int(round(w * 0.48)), int(round(w - cell_w * 1.65)))
+            x_far = min(x_far, max(0, w - 28))
+            rois.append(bgr_crop[top_trim:y1, x_far : max(x_far + 8, w - 1)])
+
+        best_text, best_conf, best_score = "", 0.0, -1.0
+        clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(4, 4))
+        for strip in rois:
+            if strip.size == 0 or strip.shape[0] < 6 or strip.shape[1] < 8:
+                continue
+            gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+            if int(np.count_nonzero(gray > 105)) < 5:
+                continue
+            # CLAHE 局部对比度增强 + 轻量非锐化掩模，显著拯救 720p/1080p 淡灰细字
+            eq = clahe.apply(gray)
+            blur = cv2.GaussianBlur(eq, (0, 0), 1.0)
+            sharp = cv2.addWeighted(eq, 1.55, blur, -0.55, 0)
+            sharp_bgr = cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
+            scale = float(np.clip(54.0 / float(sharp_bgr.shape[0]), 1.4, 3.0))
+            up = cv2.resize(
+                sharp_bgr,
+                (max(36, int(round(sharp_bgr.shape[1] * scale))), max(28, int(round(sharp_bgr.shape[0] * scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+            pad = cv2.copyMakeBorder(up, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=(14, 16, 18))
+            lines = self._run_ocr(pad)
+            if not lines:
+                continue
+            sh = float(pad.shape[0])
+            scored = []
+            for box, txt, conf in lines:
+                ys_b = [float(p[1]) for p in box]
+                xs_b = [float(p[0]) for p in box]
+                cy = sum(ys_b) / max(1, len(ys_b))
+                if cy > sh * 0.82:
+                    continue
+                scored.append((cy, min(xs_b), txt.strip(), float(conf)))
+            if not scored:
+                continue
+            min_cy = min(s[0] for s in scored)
+            top_row = [s for s in scored if s[0] <= min_cy + max(18.0, sh * 0.28)]
+            top_row.sort(key=lambda s: s[1])
+            merged = "".join(s[2] for s in top_row if s[3] >= 0.45) or top_row[0][2]
+            avg_conf = float(np.mean([s[3] for s in top_row if s[3] >= 0.45] or [top_row[0][3]]))
+            fixed = self._fix_shortname_typos(merged)
+            clean_chars = sum(1 for ch in fixed if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff"))
+            q = avg_conf + 0.05 * min(6, clean_chars)
+            if fixed and q > best_score:
+                best_text, best_conf, best_score = fixed, avg_conf, q
+        return best_text, best_conf
 
     @staticmethod
     def _fix_shortname_typos(text: str) -> str:
