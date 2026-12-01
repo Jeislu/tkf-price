@@ -203,10 +203,12 @@ def test_full_hybrid_pipeline_synthetic_1080p(tmp_path: Path) -> None:
     assert abs(out1.cell_px - 63.0) <= 2.0
     assert len(out1.tags) == 0  # 未满 2 帧稳定，尚不贴标
 
-    # 第 2 帧：稳定触发全盘识别
+    # 第 2 帧：稳定触发全盘识别（静态帧复用 _last_grid_out 时，绝不能卡死在 cell.is_searching=True 导致零价签！）
     out2 = pipeline.process_frame(frame_bgr, now_ts=1.15)
     found_uids = {r.item.uid for r in out2.results if r.item is not None}
     assert {"gpu", "battery", "fuel", "medkit", "bolt"}.issubset(found_uids)
+    assert all(not r.cell.is_searching for r in out2.results)
+    assert len(out2.tags) >= 5
     # 确认正常与旋转显卡均成功识别（共 2 张显卡）
     gpu_hits = [r for r in out2.results if r.item and r.item.uid == "gpu"]
     assert len(gpu_hits) == 2
@@ -287,3 +289,56 @@ def test_resolution_presets_and_empty_mesh_rejection() -> None:
     mesh = np.where((xx + yy) % 2 == 0, 52, 26).astype(np.uint8)
     gd = GridDetector()
     assert gd._is_empty_cell(mesh, None) is True
+
+
+def test_grid_detector_multi_pocket_dark_gap_splitting() -> None:
+    """回归测试：多口袋胸挂/弹窗之间存在 6~9px 纯暗槽时，X-Y 递归切分必须消除晶格累积漂移并 100% 检出物品。"""
+    from tkf_price.vision.grid_detector import GridDetector
+
+    canvas = Image.new("RGB", (1920, 1080), (14, 15, 17))
+    draw = ImageDraw.Draw(canvas)
+    pitch = 63
+    gap = 8
+
+    def draw_pocket(px: int, py: int, cols: int, rows: int) -> None:
+        w = cols * pitch + 1
+        h = rows * pitch + 1
+        draw.rectangle([px, py, px + w - 1, py + h - 1], fill=(22, 25, 28), outline=(92, 98, 104), width=1)
+        for c in range(1, cols):
+            draw.line([(px + c * pitch, py), (px + c * pitch, py + h - 1)], fill=(92, 98, 104), width=1)
+        for r in range(1, rows):
+            draw.line([(px, py + r * pitch), (px + w - 1, py + r * pitch)], fill=(92, 98, 104), width=1)
+
+    # 模拟 1080p 胸挂多口袋：[2x2 胸挂本体] --8px暗槽-- [1x2 口袋A] --8px暗槽-- [1x2 口袋B] --8px暗槽-- [1x2 口袋C]
+    base_y = 200
+    x0 = 700
+    x1 = x0 + 2 * pitch + gap
+    x2 = x1 + 1 * pitch + gap
+    x3 = x2 + 1 * pitch + gap
+    draw_pocket(x0, base_y, 2, 2)
+    draw_pocket(x1, base_y, 1, 2)
+    draw_pocket(x2, base_y, 1, 2)
+    draw_pocket(x3, base_y, 1, 2)
+
+    # 再画一个常规 5x5 仓库确保 cell_px 稳定在 63px
+    draw_pocket(1240, 200, 5, 5)
+
+    # 在 4 个独立口袋中各放实体物品（合计 6 个物品：1 个 2x2 + 5 个 1x1）
+    expected_centers: list[tuple[int, int]] = []
+    b0 = _paste_item(canvas, x0, base_y, 0, 0, _make_sprite(2, 2, "fuel"))
+    expected_centers.append((b0[0] + b0[2] // 2, b0[1] + b0[3] // 2))
+    for px, sprite_name in [(x1, "medkit"), (x2, "bolt"), (x3, "medkit")]:
+        ba = _paste_item(canvas, px, base_y, 0, 0, _make_sprite(1, 1, sprite_name))
+        bb = _paste_item(canvas, px, base_y, 0, 1, _make_sprite(1, 1, "bolt" if sprite_name == "medkit" else "medkit"))
+        expected_centers.append((ba[0] + ba[2] // 2, ba[1] + ba[3] // 2))
+        expected_centers.append((bb[0] + bb[2] // 2, bb[1] + bb[3] // 2))
+
+    frame_bgr = cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR)
+    out = GridDetector().detect(frame_bgr)
+    assert abs(out.cell_px - 63.0) <= 2.0
+
+    # 确认全部 7 个跨暗槽物品均被精准命中且无重叠框
+    for cx, cy in expected_centers:
+        hits = [b for b in out.items if b.x <= cx <= b.x + b.w and b.y <= cy <= b.y + b.h]
+        assert len(hits) == 1, f"Missing or duplicated multi-pocket item at ({cx}, {cy}), found={hits}"
+

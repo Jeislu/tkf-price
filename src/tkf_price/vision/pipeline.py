@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -191,10 +191,12 @@ class HybridVisionPipeline:
                 continue
             if status == "unstable":
                 has_pending_work = True
-                cell.is_searching = True
+                # 严禁原地修改 self._last_grid_out.items 中的 cell.is_searching，
+                # 否则下一静态帧复用 _last_grid_out 时所有格子会永久卡死在 is_searching=True 导致零价签！
+                searching_cell = replace(cell, is_searching=True)
                 results.append(
                     RecognitionResult(
-                        cell=cell,
+                        cell=searching_cell,
                         item=None,
                         confidence=0.0,
                         is_low_confidence=True,
@@ -433,9 +435,15 @@ class HybridVisionPipeline:
             "compass": "指南针",
             "gamma箱": "Gamma",
             "beta箱": "Beta",
+            "6b3tm-01m": "6B3TM-01",
         }
         raw_stripped = ocr_text.strip()
-        clean_ocr_raw = _legacy_aliases.get(raw_stripped.lower(), raw_stripped)
+        raw_lower = raw_stripped.lower()
+        clean_ocr_raw = _legacy_aliases.get(raw_lower, raw_stripped)
+        if cell.cols * cell.rows >= 4 and raw_lower == "m2":
+            clean_ocr_raw = "ANA M2"
+        elif cell.cols * cell.rows >= 2 and raw_lower == "f5":
+            clean_ocr_raw = "F5 弹簧刀"
 
         # 组装候选池：视觉 Top-8 + 同外观孪生体 + 同占格尺寸的简称精确/高分命中物品！
         # 关键修复：即使某弹药/药品未排进视觉 Top-8，只要简称 OCR 清晰命中且视觉核验过关，也能精准锁定

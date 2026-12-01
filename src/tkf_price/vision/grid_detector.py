@@ -142,8 +142,8 @@ class GridDetector:
             h_mask[bot_bar_cut:, :] = 0
             v_mask[bot_bar_cut:, :] = 0
 
-        # 4. 对每个连通容器面板做相位锁定，并剔除嵌套在已有大容器内部的伪小框（如 PSU 外壳误成 1x1 区域）
-        regions = self._find_grid_regions(h_mask, v_mask, border_h, border_v, cell_px, w, h)
+        # 4. 对每个连通容器面板执行递归 X-Y 暗槽子口袋切分与相位锁定，并剔除嵌套伪小框
+        regions = self._find_grid_regions(gray, h_mask, v_mask, border_h, border_v, cell_px, w, h)
 
         # 5. 在每个容器网格内使用区域自适应边线 + 矩形闭包合并多格物品，并过滤空格网格纹理
         items: list[GridCellBox] = []
@@ -192,7 +192,11 @@ class GridDetector:
         b, g, r = cv2.split(bgr)
         max_c = np.maximum(np.maximum(b, g), r)
         min_c = np.minimum(np.minimum(b, g), r)
-        neutral = (gray <= 165) & ((max_c - min_c) <= 48)
+        # 除常规中性灰网格框外，同步放行塔科夫已投保装备（胸挂/背包/主武器）的琥珀金细边框
+        insured_gold = (
+            (gray <= 185) & (r >= g) & (g >= b) & ((max_c - min_c) <= 85)
+        )
+        neutral = ((gray <= 165) & ((max_c - min_c) <= 48)) | insured_gold
 
         d = max(2, int(stride))
         rv_h = np.zeros_like(gray_f)
@@ -218,8 +222,30 @@ class GridDetector:
         )
         sstep_v[:, d:-d] = r_v - l_v
 
+        # raw_h/raw_v 仅用单尺度锐利脊谷提取，防止 1440p+ 双尺度加宽峰拉偏 _estimate_cell_pitch 步长估计
         raw_h = (((rv_h >= 3.2) | (np.abs(sstep_h) >= 16.0)) & neutral).astype(np.uint8) * 255
         raw_v = (((rv_v >= 3.2) | (np.abs(sstep_v) >= 16.0)) & neutral).astype(np.uint8) * 255
+
+        # 1440p+ 双壁亮格线宽达 3~4px，d=2 会在中线产生抵消；为 seam 测量与 border 掩码补融 d=3 多尺度脊谷
+        if d == 2 and gray_f.shape[0] >= 1150:
+            d3 = 3
+            c3_h = gray_f[d3:-d3, :]
+            u3_h = gray_f[: -2 * d3, :]
+            d3_h = gray_f[2 * d3 :, :]
+            rv3_h = np.maximum(
+                np.minimum(c3_h - u3_h, c3_h - d3_h),
+                np.minimum(u3_h - c3_h, d3_h - c3_h),
+            )
+            rv_h[d3:-d3, :] = np.maximum(rv_h[d3:-d3, :], rv3_h)
+
+            c3_v = gray_f[:, d3:-d3]
+            l3_v = gray_f[:, : -2 * d3]
+            r3_v = gray_f[:, 2 * d3 :]
+            rv3_v = np.maximum(
+                np.minimum(c3_v - l3_v, c3_v - r3_v),
+                np.minimum(l3_v - c3_v, r3_v - c3_v),
+            )
+            rv_v[:, d3:-d3] = np.maximum(rv_v[:, d3:-d3], rv3_v)
 
         border_h = ((rv_h >= 2.5) & neutral).astype(np.uint8) * 255
         border_v = ((rv_v >= 2.5) & neutral).astype(np.uint8) * 255
@@ -284,6 +310,7 @@ class GridDetector:
 
     def _find_grid_regions(
         self,
+        gray: np.ndarray,
         h_mask: np.ndarray,
         v_mask: np.ndarray,
         border_h: np.ndarray,
@@ -292,7 +319,7 @@ class GridDetector:
         frame_w: int,
         frame_h: int,
     ) -> list[DetectedGridRegion]:
-        """对连通容器骨架做相位锁定，自动拆分与仓库叠交的弹窗容器并滤除嵌套伪小框。"""
+        """对连通容器骨架做递归暗槽子口袋拆分与相位锁定，自动兼容多口袋胸挂、多隔层背包与叠交弹窗。"""
         combined = cv2.bitwise_or(h_mask, v_mask)
         closed = cv2.morphologyEx(
             combined,
@@ -304,9 +331,10 @@ class GridDetector:
         raw_regions: list[DetectedGridRegion] = []
         min_side = int(round(cell_px * 0.85))
 
-        # 收集候选窗口；若弹窗容器（如物品箱/钥匙收纳）与右侧仓库边线相碰形成 >13.5 格超宽连通块，
-        # 自动拆成“弹窗左半段”和“右侧 10 列仓库段”分别独立相位锁定，彻底避免整个仓库与弹窗同时丢失！
-        cand_rects: list[tuple[int, int, int, int]] = []
+        # 1) 收集连通块，对与右侧仓库碰边的超宽弹窗先拆左/右段；
+        # 2) 对每个容器面板递归沿 3~14px 纯暗槽切开子口袋与容器图标槽（如 M2/TV-110/BlackRock/F5），
+        #    彻底消除多口袋间 6~9px 黑缝导致的刚性步长漂移漏检！
+        pre_rects: list[tuple[int, int, int, int]] = []
         for i in range(1, num_labels):
             x = int(stats[i, cv2.CC_STAT_LEFT])
             y = int(stats[i, cv2.CC_STAT_TOP])
@@ -317,15 +345,22 @@ class GridDetector:
             if w > int(round(cell_px * 13.5)):
                 stash_left = max(x, frame_w - int(round(cell_px * 10.8)))
                 if stash_left < x + w - min_side:
-                    cand_rects.append((stash_left, y, (x + w) - stash_left, h))
-                popup_right = min(x + w, max(stash_left + int(round(cell_px * 2.0)), x + int(round(w * 0.65))))
+                    pre_rects.append((stash_left, y, (x + w) - stash_left, h))
+                popup_right = min(
+                    x + w, max(stash_left + int(round(cell_px * 2.0)), x + int(round(w * 0.65)))
+                )
                 if popup_right - x >= min_side:
-                    cand_rects.append((x, y, popup_right - x, h))
-                # 兼容极宽自定义布局（如 Scav 垃圾箱 20×15 全屏窗口）
+                    pre_rects.append((x, y, popup_right - x, h))
                 if w <= int(round(cell_px * 21.5)):
-                    cand_rects.append((x, y, w, h))
+                    pre_rects.append((x, y, w, h))
             else:
-                cand_rects.append((x, y, w, h))
+                pre_rects.append((x, y, w, h))
+
+        cand_rects: list[tuple[int, int, int, int]] = []
+        for rx, ry, rw, rh in pre_rects:
+            cand_rects.extend(
+                self._xy_split_dark_gaps(gray, border_h, border_v, rx, ry, rw, rh, cell_px)
+            )
 
         for x, y, w, h in cand_rects:
             sub_v = v_mask[y : y + h, x : x + w]
@@ -423,6 +458,104 @@ class GridDetector:
                     continue
             kept.append(reg)
         return kept
+
+    @staticmethod
+    def _xy_split_dark_gaps(
+        gray: np.ndarray,
+        border_h: np.ndarray,
+        border_v: np.ndarray,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        cell_px: float,
+        depth: int = 0,
+    ) -> list[tuple[int, int, int, int]]:
+        """沿塔科夫多口袋胸挂/背包/弹窗之间的 3~14px 纯暗槽递归做 X-Y 切分，使每个独立口袋回归精确均匀步长。"""
+        min_side = int(round(cell_px * 0.85))
+        if depth >= 6 or w < min_side or h < min_side:
+            return [(x, y, w, h)]
+
+        min_gap = max(3, int(round(cell_px * 0.035)))
+        max_gutter_gap = max(14, int(round(cell_px * 0.32)))
+        sub_g = gray[y : y + h, x : x + w]
+        sub_bh = border_h[y : y + h, x : x + w] > 0
+        sub_bv = border_v[y : y + h, x : x + w] > 0
+
+        def _find_gutters(g_mat: np.ndarray, b_mat: np.ndarray, axis: int) -> list[tuple[int, int, float]]:
+            p82 = np.percentile(g_mat, 82, axis=axis)
+            p10 = np.percentile(g_mat, 10, axis=axis)
+            p90 = np.percentile(g_mat, 90, axis=axis)
+            dark = (p82 <= 22.0) | ((p90 <= 26.0) & ((p90 - p10) <= 10.0))
+            n = len(dark)
+            runs: list[tuple[int, int, float]] = []
+            b_proj = np.mean(b_mat, axis=axis)
+            i = 0
+            while i < n:
+                if not dark[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < n and dark[j]:
+                    j += 1
+                gap_w = j - i
+                # 窄缝（3~0.32*cell_px）：经典胸挂/多口袋 4~14px 暗槽；宽暗带仅允许极黑面板空底（p90 <= 16），绝不切开正常空网格格！
+                valid_width = (min_gap <= gap_w <= max_gutter_gap) or (
+                    gap_w > max_gutter_gap and float(np.max(p90[i:j])) <= 16.0
+                )
+                if (
+                    valid_width
+                    and i >= int(cell_px * 0.78)
+                    and (n - j) >= int(cell_px * 0.78)
+                ):
+                    left_b = float(np.max(b_proj[max(0, i - 4) : min(n, i + 2)]))
+                    right_b = float(np.max(b_proj[max(0, j - 2) : min(n, j + 4)]))
+                    if left_b >= 0.22 and right_b >= 0.22 and (left_b + right_b) >= 0.50:
+                        runs.append((i, j, left_b + right_b))
+                i = j
+            return runs
+
+        h_runs = _find_gutters(sub_g, sub_bh, axis=1)
+        v_runs = _find_gutters(sub_g, sub_bv, axis=0)
+        best_h = max(h_runs, key=lambda r: r[2]) if h_runs else None
+        best_v = max(v_runs, key=lambda r: r[2]) if v_runs else None
+        if best_h is None and best_v is None:
+            return [(x, y, w, h)]
+
+        out: list[tuple[int, int, int, int]] = []
+        if best_h is not None and (best_v is None or best_h[2] >= best_v[2]):
+            cur = 0
+            for r0, r1, _ in h_runs:
+                if r0 - cur >= min_side:
+                    out.extend(
+                        GridDetector._xy_split_dark_gaps(
+                            gray, border_h, border_v, x, y + cur, w, r0 - cur, cell_px, depth + 1
+                        )
+                    )
+                cur = r1
+            if h - cur >= min_side:
+                out.extend(
+                    GridDetector._xy_split_dark_gaps(
+                        gray, border_h, border_v, x, y + cur, w, h - cur, cell_px, depth + 1
+                    )
+                )
+        else:
+            cur = 0
+            for c0, c1, _ in v_runs:
+                if c0 - cur >= min_side:
+                    out.extend(
+                        GridDetector._xy_split_dark_gaps(
+                            gray, border_h, border_v, x + cur, y, c0 - cur, h, cell_px, depth + 1
+                        )
+                    )
+                cur = c1
+            if w - cur >= min_side:
+                out.extend(
+                    GridDetector._xy_split_dark_gaps(
+                        gray, border_h, border_v, x + cur, y, w - cur, h, cell_px, depth + 1
+                    )
+                )
+        return out if out else [(x, y, w, h)]
 
     @staticmethod
     def _lock_axis_ticks(
@@ -530,8 +663,11 @@ class GridDetector:
         best_med = -999.0
         best_cov = 0.0
         best_iqr = 999.0
-        for dx in (-2, -1, 0, 1, 2):
+        r_win = 2 if cell_px < 72.0 else 3
+        for dx in range(-r_win, r_win + 1):
             x = sx + dx
+            if x < 0 or x >= fw:
+                continue
             col_rv = rv_v[ys, x]
             med = float(np.median(col_rv))
             if med > best_med:
@@ -593,8 +729,11 @@ class GridDetector:
         best_med = -999.0
         best_cov = 0.0
         best_iqr = 999.0
-        for dy in (-2, -1, 0, 1, 2):
+        r_win = 2 if cell_px < 72.0 else 3
+        for dy in range(-r_win, r_win + 1):
             y = sy + dy
+            if y < 0 or y >= fh:
+                continue
             row_rv = rv_h[y, xs]
             med = float(np.median(row_rv))
             if med > best_med:
