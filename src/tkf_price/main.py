@@ -157,6 +157,7 @@ class VisionWorker(QObject):
     def run_loop(self) -> None:
         logger.info("视觉识别后台线程已启动 (模式=%s)", self.cfg.vision.trigger_mode)
         locked_active = False
+        locked_out: FrameOutput | None = None
         locked_close_streak = 0
         last_close_check_ts = 0.0
         try:
@@ -170,6 +171,7 @@ class VisionWorker(QObject):
                     self.pipeline.reset()
                     if locked_active:
                         locked_active = False
+                        locked_out = None
                         locked_close_streak = 0
                         self.frame_ready.emit(None, None)
                         self.status_banner.emit(None, "", 0)
@@ -199,6 +201,7 @@ class VisionWorker(QObject):
 
                     if clear_pressed:
                         locked_active = False
+                        locked_out = None
                         locked_close_streak = 0
                         self.frame_ready.emit(rect, None)
                         self.status_banner.emit(None, "", 0)
@@ -236,18 +239,23 @@ class VisionWorker(QObject):
 
                         if out.tags:
                             locked_active = True
+                            locked_out = out
                             locked_close_streak = 0
                             last_close_check_ts = time.monotonic()
                             self.frame_ready.emit(grab.window_rect, out)
-                            hint = f"扫描完成 · {len(out.tags)}件 · {out.elapsed_ms / 1000.0:.1f}s（{scan_hk}重扫 / {clear_hk}隐藏）"
-                            self.status_banner.emit(grab.window_rect, hint, 2200)
+                            missed_n = max(0, len(out.results) - len(out.tags))
+                            miss_tip = f"，{missed_n}格可悬停精查" if missed_n > 0 else ""
+                            hint = f"扫描完成 · {len(out.tags)}/{len(out.results)}格 · {out.elapsed_ms / 1000.0:.1f}s{miss_tip}（{scan_hk}重扫 / {clear_hk}隐藏）"
+                            self.status_banner.emit(grab.window_rect, hint, 2600)
                             logger.info(
-                                "快捷键高精度扫描完成: %d 件高置信物品, 耗时 %.0f ms",
+                                "快捷键高精度扫描完成: %d/%d 件高置信物品, 耗时 %.0f ms",
                                 len(out.tags),
+                                len(out.results),
                                 out.elapsed_ms,
                             )
                         else:
                             locked_active = False
+                            locked_out = None
                             self.frame_ready.emit(grab.window_rect, None)
                             self.status_banner.emit(
                                 grab.window_rect,
@@ -257,10 +265,10 @@ class VisionWorker(QObject):
                         self._stop_event.wait(0.05)
                         continue
 
-                    # 锁屏展示期间：不做任何重识别，仅每 0.6s 轻量检测是否已关闭背包回到 3D 战斗画面（自动防挡准星！）
+                    # 锁屏展示期间：不做全屏重扫，每 0.45s 轻量检测是否已退出背包 + 悬停未标格时按需 Tooltip 精查
                     if locked_active:
                         now = time.monotonic()
-                        if (now - last_close_check_ts) >= 0.60:
+                        if (now - last_close_check_ts) >= 0.45:
                             last_close_check_ts = now
                             try:
                                 chk = self.capture.grab_single_frame()
@@ -270,10 +278,25 @@ class VisionWorker(QObject):
                                     )
                                     if still_inv:
                                         locked_close_streak = 0
+                                        if locked_out is not None and chk.cursor_rel_pos is not None:
+                                            if self.pipeline.refine_locked_output_on_hover(
+                                                chk.frame_bgr, locked_out, chk.cursor_rel_pos
+                                            ):
+                                                from dataclasses import replace as _dc_replace
+
+                                                self.frame_ready.emit(
+                                                    chk.window_rect,
+                                                    _dc_replace(
+                                                        locked_out,
+                                                        results=list(locked_out.results),
+                                                        tags=list(locked_out.tags),
+                                                    ),
+                                                )
                                     else:
                                         locked_close_streak += 1
                                         if locked_close_streak >= 2:
                                             locked_active = False
+                                            locked_out = None
                                             locked_close_streak = 0
                                             self.frame_ready.emit(rect, None)
                                             self.status_banner.emit(None, "", 0)

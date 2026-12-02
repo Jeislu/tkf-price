@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 from typing import Any
@@ -19,8 +20,14 @@ import numpy as np
 logger = logging.getLogger(__name__)
 _STACK_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([kK])?")
 _LEADING_HOTKEY_CJK_RE = re.compile(r"^[0-9](?=[\u4e00-\u9fff])")
+# 塔科夫可绑定快捷栏（4~9, 0）的英文简称医疗/针剂/手雷/补给白名单（绝不误伤 6B47/7N39/5.45/9x19/416）
+_LEADING_HOTKEY_EN_RE = re.compile(
+    r"^[4-90]\s*(?=(?:Salewa|IFAK|IFAI|AFAK|AI-?2|AI\b|Grizzly|CMS|Surv12|Propital|Zagustin|eTG|"
+    r"SJ6|SJ1|M\.?U\.?L\.?E|Meldonin|Morphine|RGD|F-?1|VOG|M67|Calok|CAT|Esmarch|Alu|NRG|Water|MRE|Iskra|Splint|Bandage))",
+    re.IGNORECASE,
+)
 
-# 高频塔科夫简中 OCR 形近错字纠偏表（精准针对 2~4 字高频物资/货币）
+# 高频塔科夫简中 OCR 形近错字纠偏表（精准针对 2~4 字高频物资/货币/旋转物品）
 _SHORTNAME_OCR_FIXES: dict[str, str] = {
     "户布": "卢布",
     "关元": "美元",
@@ -37,6 +44,15 @@ _SHORTNAME_OCR_FIXES: dict[str, str] = {
     "NaCi": "NaCl",
     "纯牛肉罐头": "炖牛肉罐头",
     "力直汀": "力百汀",
+    "是卡": "显卡",
+    "住时器": "注射器",
+    "NRG饮": "NRG饮料",
+    "ComTacV1": "ComTac VI",
+    "ComTacVl": "ComTac VI",
+    "IFAI": "IFAK",
+    "Aityn": "Altyn",
+    "Salga": "Saiga",
+    "laska": "Maska",
 }
 
 
@@ -64,8 +80,12 @@ class OcrEngine:
             try:
                 from rapidocr_onnxruntime import RapidOCR
 
+                n_threads = min(6, max(2, (os.cpu_count() or 4) // 2))
                 self._engine = RapidOCR(
-                    det_use_cuda=False, cls_use_cuda=False, rec_use_cuda=False
+                    det_use_cuda=False,
+                    cls_use_cuda=False,
+                    rec_use_cuda=False,
+                    intra_op_num_threads=n_threads,
                 )
                 logger.info("RapidOCR (PP-OCRv4 ONNX) 初始化完成")
             except Exception as exc:
@@ -128,6 +148,29 @@ class OcrEngine:
         best_conf = max(c for _, _, c in lines)
         return best_text.strip(), float(best_conf)
 
+    @staticmethod
+    def _mask_top_left_hotbar_badge(strip: np.ndarray, cell_w: float, cell_h: float, is_single_col: bool) -> np.ndarray:
+        """检测并遮罩塔科夫物品左上角快捷栏白/灰数字方框（4~9, 0），避免 4Salewa/9Surv12/0NRG 污染 OCR。"""
+        if not is_single_col or strip.size == 0:
+            return strip
+        sh, sw = strip.shape[:2]
+        bw = min(sw // 2, max(10, int(round(cell_w * 0.28))))
+        bh = min(sh, max(10, int(round(cell_h * 0.26))))
+        if bw < 8 or bh < 8:
+            return strip
+        corner = strip[:bh, :bw]
+        hsv = cv2.cvtColor(corner, cv2.COLOR_BGR2HSV)
+        # 快捷键方框是高亮度低饱和实心浅灰/白底块（面积占比 >= 35%）
+        bright_box = (hsv[:, :, 2] >= 145) & (hsv[:, :, 1] <= 55)
+        if float(np.mean(bright_box)) >= 0.35:
+            out = strip.copy()
+            # 沿实际方框右缘扩 1px 抹平为塔科夫暗底色，保留右侧全部简称文字
+            cols_bright = np.where(np.mean(bright_box, axis=0) >= 0.30)[0]
+            cut_x = min(sw - 6, int(cols_bright[-1]) + 2) if cols_bright.size else bw
+            out[:, :cut_x] = (14, 16, 18)
+            return out
+        return strip
+
     def read_short_name(
         self,
         bgr_crop: np.ndarray,
@@ -146,7 +189,8 @@ class OcrEngine:
         # 并只截取最顶行连续文字带，避免把下方物品高光带入）
         cell_h = h / float(max(1, rows))
         cell_w = w / float(max(1, cols))
-        y1 = max(16, int(round(min(h * 0.46, cell_h * 0.38))))
+        y1_min = 12 if cell_h < 48.0 else 16
+        y1 = max(y1_min, int(round(min(h * 0.46, cell_h * 0.38))))
         if cols <= 1:
             x0 = int(round(w * 0.04))
         else:
@@ -155,16 +199,18 @@ class OcrEngine:
         roi = bgr_crop[1:y1, x0 : max(x0 + 8, w - 1)]
         if roi.size == 0:
             return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
+        roi = self._mask_top_left_hotbar_badge(roi, cell_w, cell_h, is_single_col=(cols <= 1))
 
         # 提取明亮低饱和文字掩码并紧裁最顶部单行文字外接框
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        text_mask = (hsv[:, :, 2] > 128) & (hsv[:, :, 1] < 95)
+        v_thr = 104 if cell_h < 48.0 else 128
+        text_mask = (hsv[:, :, 2] > v_thr) & (hsv[:, :, 1] < 95)
         ys, xs = np.where(text_mask)
         if len(xs) < 6:
             return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
 
         # 仅保留最顶部单行文字高度范围（避免下方明亮物体高光拉高裁剪框导致字体缩小失真）
-        max_line_h = max(13, int(round(cell_h * 0.25)))
+        max_line_h = max(10 if cell_h < 48.0 else 13, int(round(cell_h * 0.25)))
         y_top = int(ys.min())
         in_top_line = ys <= (y_top + max_line_h)
         ys = ys[in_top_line]
@@ -190,14 +236,17 @@ class OcrEngine:
         best_text, best_conf = self._run_rec_only(padded)
         best_text = self._fix_shortname_typos(best_text)
 
-        def _is_clean_shortname(txt: str, c: float) -> bool:
-            if not txt or c < 0.85:
+        def _is_clean_shortname(txt: str, c: float, min_c: float = 0.85) -> bool:
+            if not txt or c < min_c:
                 return False
             alnum_cjk = sum(1 for ch in txt if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff"))
             has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in txt)
             return alnum_cjk >= (1 if has_cjk else 2) and (alnum_cjk / max(1, len(txt))) >= 0.70
 
-        if _is_clean_shortname(best_text, best_conf):
+        # Wave 1（allow_det_fallback=False）若首轮已读出清晰简称 (>=0.72) 直接返回，
+        # 省去约 140ms 冗余反转二次推理（任何真漏读由后续批量 DBNet Wave 2 精准接管）
+        pass1_thr = 0.72 if not allow_det_fallback else 0.85
+        if _is_clean_shortname(best_text, best_conf, min_c=pass1_thr):
             return best_text, best_conf
 
         # 第二阶段：白底黑字增强图补跑 rec-only（~6ms）
@@ -244,7 +293,7 @@ class OcrEngine:
         h, w = bgr_crop.shape[:2]
         cell_h = h / float(max(1, rows))
         cell_w = w / float(max(1, cols))
-        y1 = max(18, int(round(min(h * 0.44, cell_h * 0.36))))
+        y1 = max(12 if cell_h < 48.0 else 18, int(round(min(h * 0.44, cell_h * 0.36))))
         if cols <= 1:
             x0 = 0
         else:
@@ -254,9 +303,10 @@ class OcrEngine:
         strip = bgr_crop[top_trim:y1, x0 : max(x0 + 8, w - 1)]
         if strip.size == 0 or strip.shape[0] < 6 or strip.shape[1] < 8:
             return "", 0.0
+        strip = self._mask_top_left_hotbar_badge(strip, cell_w, cell_h, is_single_col=(cols <= 1))
         # 顶栏若几乎无明亮像素（如空格或无简称图标），直接跳过 DBNet 检测省去无效推理
         strip_gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
-        if int(np.count_nonzero(strip_gray > 115)) < 5:
+        if int(np.count_nonzero(strip_gray > (86 if cell_h < 48.0 else 115))) < 5:
             return "", 0.0
 
         # 将顶栏高度标准化至 ~44px（兼顾 DBNet 精度与速度，较盲目 3x 放大提速 4 倍且精度不降）
@@ -383,8 +433,12 @@ class OcrEngine:
             return out
 
         clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(4, 4)) if enhanced else None
-        prepared: list[tuple[int, np.ndarray]] = []
-        target_h = 48 if enhanced else 44
+        prepared: list[tuple[int, np.ndarray, int]] = []
+        small_cell_cnt = sum(1 for c, _, r in queries if (c.shape[0] / max(1, r)) <= 48.0)
+        is_small_res = small_cell_cnt > (n // 2)
+        target_h = 54 if is_small_res else (48 if enhanced else 44)
+        max_scale = 3.5 if is_small_res else 2.8
+        eff_chunk = min(chunk_size, 12) if is_small_res else chunk_size
 
         for idx, (bgr_crop, cols, rows) in enumerate(queries):
             h, w = bgr_crop.shape[:2]
@@ -392,7 +446,9 @@ class OcrEngine:
                 continue
             cell_h = h / float(max(1, rows))
             cell_w = w / float(max(1, cols))
-            y1 = max(18, int(round(min(h * 0.44, cell_h * (0.34 if enhanced else 0.36)))))
+            is_tiny_cell = cell_h <= 46.0
+            y1_min = 12 if is_tiny_cell else 18
+            y1 = max(y1_min, int(round(min(h * 0.44, cell_h * (0.34 if enhanced else 0.36)))))
             top_trim = 1 if cell_h < 90.0 else 2
             if cols <= 1:
                 x0 = 0
@@ -406,67 +462,77 @@ class OcrEngine:
             strip = bgr_crop[top_trim:y1, x0 : max(x0 + 8, w - 1)]
             if strip.size == 0 or strip.shape[0] < 6 or strip.shape[1] < 8:
                 continue
+            strip = self._mask_top_left_hotbar_badge(strip, cell_w, cell_h, is_single_col=(cols <= 1))
             gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
-            if int(np.count_nonzero(gray > (102 if enhanced else 112))) < 5:
+            bright_thr = (78 if enhanced else 86) if is_tiny_cell else (102 if enhanced else 112)
+            if int(np.count_nonzero(gray > bright_thr)) < 5:
                 continue
 
             if clahe is not None:
-                eq = clahe.apply(gray)
-                blur = cv2.GaussianBlur(eq, (0, 0), 1.0)
-                sharp = cv2.addWeighted(eq, 1.55, blur, -0.55, 0)
-                src_img = cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
+                if is_tiny_cell:
+                    # 窗口化/720p 超小字带 (12~16px高) 禁用破坏性 CLAHE(4,4)，改用温和线性拉伸保真笔画！
+                    g_min = float(np.percentile(gray, 15))
+                    g_max = max(g_min + 35.0, float(np.percentile(gray, 99)))
+                    lin = np.clip(((gray.astype(np.float32) - g_min) / (g_max - g_min)) * 255.0, 0, 255).astype(np.uint8)
+                    src_img = cv2.cvtColor(lin, cv2.COLOR_GRAY2BGR)
+                else:
+                    eq = clahe.apply(gray)
+                    blur = cv2.GaussianBlur(eq, (0, 0), 1.0)
+                    sharp = cv2.addWeighted(eq, 1.55, blur, -0.55, 0)
+                    src_img = cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
             else:
                 src_img = strip
 
-            scale = float(np.clip(float(target_h) / float(src_img.shape[0]), 1.0, 2.8))
-            new_w = int(np.clip(round(src_img.shape[1] * scale), 32, 260))
+            scale = float(np.clip(float(target_h) / float(src_img.shape[0]), 1.0, max_scale))
+            new_w = int(np.clip(round(src_img.shape[1] * scale), 32, 280))
             new_h = max(24, int(round(src_img.shape[0] * scale)))
             up = cv2.resize(src_img, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
-            prepared.append((idx, up))
+            prepared.append((idx, up, cols))
 
         if not prepared:
             return out
 
         gutter = 24
-        for start in range(0, len(prepared), chunk_size):
-            chunk = prepared[start : start + chunk_size]
-            cols_g = min(4, len(chunk))
+        for start in range(0, len(prepared), eff_chunk):
+            chunk = prepared[start : start + eff_chunk]
+            cols_g = min(3 if is_small_res else 4, len(chunk))
             rows_g = (len(chunk) + cols_g - 1) // cols_g
-            tile_w = max(im.shape[1] for _, im in chunk)
-            tile_h = max(im.shape[0] for _, im in chunk)
+            tile_w = max(im.shape[1] for _, im, _ in chunk)
+            tile_h = max(im.shape[0] for _, im, _ in chunk)
 
             canvas_h = rows_g * (tile_h + gutter) + gutter
             canvas_w = cols_g * (tile_w + gutter) + gutter
             canvas = np.full((canvas_h, canvas_w, 3), (14, 16, 18), dtype=np.uint8)
 
-            # 记录每个拼图瓦片的精确放置区 (x0, y0, w, h, orig_idx)
-            slot_rects: list[tuple[int, int, int, int, int]] = []
-            for slot_i, (orig_idx, im) in enumerate(chunk):
+            # 记录每个拼图瓦片的精确放置区 (x0, y0, w, h, orig_idx, item_cols)
+            slot_rects: list[tuple[int, int, int, int, int, int]] = []
+            for slot_i, (orig_idx, im, it_cols) in enumerate(chunk):
                 rg, cg = divmod(slot_i, cols_g)
                 px = gutter + cg * (tile_w + gutter)
                 py = gutter + rg * (tile_h + gutter)
                 ih, iw = im.shape[:2]
                 canvas[py : py + ih, px : px + iw] = im
-                slot_rects.append((px, py, iw, ih, orig_idx))
+                slot_rects.append((px, py, iw, ih, orig_idx, it_cols))
 
             lines = self._run_ocr(canvas)
             if not lines:
                 continue
 
-            # 按文本框中心点回映至所属拼图瓦片
-            by_slot: dict[int, list[tuple[float, float, str, float]]] = {}
+            # 按文本框中心点回映至所属拼图瓦片（同时记录 max_x 以便多格容器剔除左上角玩家自定义彩色标签如 BOXES/储备站/建筑材料）
+            by_slot: dict[int, list[tuple[float, float, float, str, float, int, int]]] = {}
             for box, txt, conf in lines:
                 xs_b = [float(p[0]) for p in box]
                 ys_b = [float(p[1]) for p in box]
                 cx = sum(xs_b) / max(1, len(xs_b))
                 cy = sum(ys_b) / max(1, len(ys_b))
                 min_x = min(xs_b)
-                for sx, sy, sw, sh, orig_idx in slot_rects:
+                max_x = max(xs_b)
+                for sx, sy, sw, sh, orig_idx, it_cols in slot_rects:
                     if (sx - 6) <= cx <= (sx + sw + 6) and (sy - 6) <= cy <= (sy + sh + 6):
                         rel_y = cy - sy
                         if rel_y <= sh * 0.85:
                             by_slot.setdefault(orig_idx, []).append(
-                                (rel_y, min_x - sx, txt.strip(), float(conf))
+                                (rel_y, min_x - sx, max_x - sx, txt.strip(), float(conf), sw, it_cols)
                             )
                         break
 
@@ -474,28 +540,87 @@ class OcrEngine:
                 min_ry = min(it[0] for it in items_in_slot)
                 top_row = [it for it in items_in_slot if it[0] <= min_ry + max(18.0, tile_h * 0.34)]
                 top_row.sort(key=lambda it: it[1])
-                valid_row = [it for it in top_row if it[3] >= 0.45] or [top_row[0]]
-                merged = "".join(it[2] for it in valid_row)
-                avg_conf = float(np.mean([it[3] for it in valid_row]))
+                # 多格容器（cols >= 2）左侧常带玩家自定义标签条（如 BOXES / SP-6 / 储备站 / 建筑材料 / 易燃物品），
+                # 当右侧已有清晰靠右简称时（右缘 >= 0.72*sw）丢弃远离它的最左独立标签块！
+                if len(top_row) >= 2 and top_row[0][6] >= 2:
+                    sw_tile = max(1, top_row[0][5])
+                    if top_row[-1][2] >= sw_tile * 0.72:
+                        right_group = [top_row[-1]]
+                        for cand_it in reversed(top_row[:-1]):
+                            gap = right_group[0][1] - cand_it[2]
+                            if gap <= sw_tile * 0.14:
+                                right_group.insert(0, cand_it)
+                            else:
+                                break
+                        top_row = right_group
+                valid_row = [it for it in top_row if it[4] >= 0.45] or [top_row[0]]
+                merged = "".join(it[3] for it in valid_row)
+                avg_conf = float(np.mean([it[4] for it in valid_row]))
                 out[orig_idx] = (self._fix_shortname_typos(merged), avg_conf)
 
         return out
 
     @staticmethod
     def _fix_shortname_typos(text: str) -> str:
-        # 剥离绑定快捷栏数字前导字符（如「5止痛药」->「止痛药」），仅在紧跟汉字时剥离，绝不误伤 314/7N39/6B47
+        # 剥离绑定快捷栏数字前导字符（如「5止痛药」->「止痛药」、「4Salewa」->「Salewa」、「9Surv12」->「Surv12」），
+        # 仅在紧跟汉字或白名单可绑快捷栏医疗/投掷物英文简称时剥离，绝不误伤 314/7N39/6B47/416
         cleaned = _LEADING_HOTKEY_CJK_RE.sub("", text.strip())
+        cleaned = _LEADING_HOTKEY_EN_RE.sub("", cleaned).strip()
         if cleaned in _SHORTNAME_OCR_FIXES:
             return _SHORTNAME_OCR_FIXES[cleaned]
         for wrong, right in _SHORTNAME_OCR_FIXES.items():
-            if wrong in cleaned:
+            # 严禁重复替换已包含正确全串的文本（如 "NRG饮料" 绝不能因 "NRG饮" 变成 "NRG饮料料"！）
+            if wrong in cleaned and right not in cleaned:
                 cleaned = cleaned.replace(wrong, right)
         return cleaned
 
-    def read_stack_count(self, bgr_crop: np.ndarray, max_stack: int = 1000) -> int:
-        """极速读取可堆叠物品（子弹/现金/硬币）右下角的堆叠数量，用于计算总价档位。
+    def detect_negative_ui_screen(self, bgr_frame: np.ndarray) -> str | None:
+        """极速单行 rec-only 扫描顶栏 0.5%..4.8% 标签条（~10ms，零 DBNet 开销），拦截商人交易/跳蚤市场/武器构建界面。"""
+        if not self.enabled or bgr_frame is None or bgr_frame.size == 0:
+            return None
+        h, w = bgr_frame.shape[:2]
+        if h < 360 or w < 640:
+            return None
+        y0 = max(0, int(round(h * 0.005)))
+        y1 = max(y0 + 20, int(round(h * 0.048)))
+        x1 = max(120, int(round(w * 0.42)))
+        tab_strip = bgr_frame[y0:y1, :x1]
+        if tab_strip.size == 0:
+            return None
+        scale_h = 40.0 / float(max(1, tab_strip.shape[0]))
+        new_w = max(64, min(720, int(round(tab_strip.shape[1] * scale_h))))
+        resized = cv2.resize(tab_strip, (new_w, 40), interpolation=cv2.INTER_CUBIC)
+        text, conf = self._run_rec_only(resized)
+        if not text or conf < 0.45:
+            return None
+        # 若已明确包含背包主栏关键字（总览/装备/健康/技能/地图），绝不因主播顶栏滚动文字误杀真实背包！
+        if any(k in text for k in ("总览", "装备", "装各", "健康", "技能", "character", "gear", "health")):
+            return None
+        low = text.lower()
+        # 1) 商人交易顶栏（BUY+SELL / TASKS+SERVICES / 购买+出售）
+        if (
+            ("buy" in low and "sell" in low)
+            or ("tasks" in low and "services" in low)
+            or ("购买" in text and "出售" in text)
+        ):
+            return "trader_screen"
+        # 2) 跳蚤市场顶栏
+        if any(k in text for k in ("跳蚤市场", "新报价单", "我的报价", "去除交换品")) or (
+            "fleamarket" in low.replace(" ", "") or "addoffer" in low.replace(" ", "")
+        ):
+            return "flea_market"
+        # 3) 武器构建 / 改装顶栏
+        if any(k in text for k in ("武器构建", "预设名称", "页设名称", "基础部件")) or (
+            "editpreset" in low.replace(" ", "") or "weaponbuild" in low.replace(" ", "")
+        ):
+            return "weapon_modding"
+        return None
 
-        通过连通域从右向左紧裁数字行，彻底过滤左侧钞票亮纹误读（如 RUB 164 -> 181664）。
+    def read_stack_count(self, bgr_crop: np.ndarray, max_stack: int = 1000) -> int:
+        """精准读取可堆叠物品（子弹/现金/硬币）右下角的堆叠数量，用于计算总价档位与弹药口径消歧。
+
+        针对 500000₽/236164₽/1037€ 现金堆叠采用“全宽底行 + 暗边填充 + INTER_CUBIC 三次插值”，
+        彻底避免连通域误截 5~6 位数字（cn_07 500000₽ / 236164₽ / cn_01 97517₽ 100% 精准读出！）。
         """
         if not self.enabled or max_stack <= 1:
             return 1
@@ -503,31 +628,64 @@ class OcrEngine:
         if h < 24 or w < 24:
             return 1
 
-        # 塔科夫堆叠数字紧贴最右下角底行（底部 26% 高度包住数字并切掉上方的 ✓ 勾）
-        y0 = max(0, int(round(h * 0.74)))
         is_currency = max_stack >= 1000
-        x0 = max(0, int(round(w * (0.12 if is_currency else 0.45))))
-        roi = bgr_crop[y0 : max(y0 + 6, h - 1), x0 : max(x0 + 6, w - 1)]
+        if is_currency:
+            y0 = max(0, int(round(h * 0.66)))
+            x0 = max(0, int(round(w * 0.02)))
+            roi_c = bgr_crop[y0 : max(y0 + 6, h - 1), x0:w]
+            if roi_c.size == 0:
+                return 1
+            scale_c = max(3.0, 48.0 / float(max(1, roi_c.shape[0])))
+            lum = np.maximum(roi_c[:, :, 1], roi_c[:, :, 2])
+            up_l = cv2.resize(lum, None, fx=scale_c, fy=scale_c, interpolation=cv2.INTER_CUBIC)
+            pad_l = cv2.copyMakeBorder(
+                cv2.cvtColor(up_l, cv2.COLOR_GRAY2BGR),
+                6, 6, 12, 12, cv2.BORDER_CONSTANT, value=(15, 15, 15),
+            )
+            t1, c1 = self._run_rec_only(pad_l)
+            q1 = self._parse_stack_qty(t1, max_stack)
+            if q1 is not None and c1 >= 0.86:
+                return q1
+
+            up_bgr = cv2.resize(roi_c, None, fx=scale_c, fy=scale_c, interpolation=cv2.INTER_CUBIC)
+            pad_bgr = cv2.copyMakeBorder(
+                up_bgr, 6, 6, 12, 12, cv2.BORDER_CONSTANT, value=(15, 15, 15)
+            )
+            t2, c2 = self._run_rec_only(pad_bgr)
+            q2 = self._parse_stack_qty(t2, max_stack)
+
+            inv = 255 - cv2.normalize(up_l, None, 0, 255, cv2.NORM_MINMAX)
+            pad_inv = cv2.copyMakeBorder(
+                cv2.cvtColor(inv, cv2.COLOR_GRAY2BGR),
+                8, 8, 14, 14, cv2.BORDER_CONSTANT, value=(245, 245, 245),
+            )
+            t3, c3 = self._run_rec_only(pad_inv)
+            q3 = self._parse_stack_qty(t3, max_stack)
+
+            cands = [(c, q) for q, c in ((q1, c1), (q2, c2), (q3, c3)) if q is not None and c >= 0.45]
+            if cands:
+                # 若两个以上通道读出一致数字直接采用；否则优先位数更全且置信度高的读数
+                counts: dict[int, float] = {}
+                for c_v, q_v in cands:
+                    counts[q_v] = counts.get(q_v, 0.0) + c_v
+                best_q = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                return best_q
+            return 1
+
+        # 720p 放宽底行至 32% 高度防止 50/32 贴边被裁，1080p+ 取底 28%
+        y_frac = 0.68 if h <= 48 else 0.72
+        y0 = max(0, int(round(h * y_frac)))
+        x0 = max(0, int(round(w * 0.42)))
+        roi = bgr_crop[y0 : max(y0 + 6, h - 1), x0:w]
         if roi.size == 0:
             return 1
 
-        if is_currency:
-            # 塔科夫现金数量（美元/欧元/卢布）统一使用橄榄浅绿色字体（G > B + 28），
-            # 用色差掩码直接将绿色数字从底下的白色钞票纹理中剥离！
-            b_ch = roi[:, :, 0].astype(np.int16)
-            g_ch = roi[:, :, 1].astype(np.int16)
-            bright = ((g_ch >= 98) & ((g_ch - b_ch) >= 26)).astype(np.uint8)
-            if int(bright.sum()) < 8:
-                hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-                bright = (hsv[:, :, 2] > 125).astype(np.uint8)
-        else:
-            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-            bright = ((hsv[:, :, 2] > 130) & (hsv[:, :, 1] < 110)).astype(np.uint8)
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        bright = ((hsv[:, :, 2] > 122) & (hsv[:, :, 1] < 115)).astype(np.uint8)
 
         n_cc, _, stats, _ = cv2.connectedComponentsWithStats(bright, connectivity=8)
         rh, rw = roi.shape[:2]
 
-        # 筛选合理的字形连通块，并从最右侧数字向左合并同基线、等间距的连续数字串
         glyphs: list[tuple[int, int, int, int]] = []
         for i in range(1, n_cc):
             gx = int(stats[i, cv2.CC_STAT_LEFT])
@@ -535,16 +693,16 @@ class OcrEngine:
             gw = int(stats[i, cv2.CC_STAT_WIDTH])
             gh = int(stats[i, cv2.CC_STAT_HEIGHT])
             area = int(stats[i, cv2.CC_STAT_AREA])
-            if gh < max(5, int(rh * 0.35)) or gh > int(rh * 0.96):
+            if gh < max(4, int(rh * 0.28)) or gh > int(rh * 0.98):
                 continue
-            if gw < 1 or gw > int(rw * 0.55) or area < 5:
+            if gw < 1 or gw > int(rw * 0.72) or area < 4:
                 continue
             glyphs.append((gx, gy, gx + gw, gy + gh))
 
         if glyphs:
             glyphs.sort(key=lambda g: g[2], reverse=True)
             anchor = glyphs[0]
-            if anchor[2] >= int(rw * 0.45):
+            if anchor[2] >= int(rw * 0.40):
                 kept = [anchor]
                 cur_left = anchor[0]
                 ref_cy = 0.5 * (anchor[1] + anchor[3])
@@ -553,16 +711,17 @@ class OcrEngine:
                     gap = cur_left - g[2]
                     g_cy = 0.5 * (g[1] + g[3])
                     g_h = float(g[3] - g[1])
+                    # 放宽瘦高数字 '1' 与宽间距（1.25*ref_h）的容忍度，杜绝 181664 -> 1664 截断！
                     if (
-                        gap <= max(5.0, ref_h * 0.95)
-                        and abs(g_cy - ref_cy) <= max(3.0, ref_h * 0.38)
-                        and g_h >= ref_h * 0.58
+                        gap <= max(6.0, ref_h * 1.25)
+                        and abs(g_cy - ref_cy) <= max(3.5, ref_h * 0.45)
+                        and g_h >= ref_h * 0.42
                     ):
                         kept.append(g)
                         cur_left = min(cur_left, g[0])
-                    elif gap > max(8.0, ref_h * 1.4):
+                    elif gap > max(10.0, ref_h * 1.8):
                         break
-                tx0 = max(0, min(g[0] for g in kept) - 2)
+                tx0 = max(0, min(g[0] for g in kept) - 3)
                 ty0 = max(0, min(g[1] for g in kept) - 2)
                 tx1 = min(rw, max(g[2] for g in kept) + 3)
                 ty1 = min(rh, max(g[3] for g in kept) + 3)
@@ -578,28 +737,15 @@ class OcrEngine:
             ty1 = min(rh, int(ys.max()) + 3)
 
         tight = roi[ty0:ty1, tx0:tx1]
-        tight_mask = bright[ty0:ty1, tx0:tx1]
         if tight.shape[0] < 5 or tight.shape[1] < 3:
             return 1
 
-        scale = 34.0 / float(tight.shape[0])
-        new_w = max(16, int(round(tight.shape[1] * scale)))
-        if is_currency:
-            # 现金优先用剥离钞票背景后的白底黑字掩码图识别，彻底消除底层花纹干扰
-            mask_up = cv2.resize(
-                tight_mask * 255, (new_w, 34), interpolation=cv2.INTER_NEAREST
-            )
-            inv_bgr = cv2.cvtColor(255 - mask_up, cv2.COLOR_GRAY2BGR)
-            inv_pad = cv2.copyMakeBorder(
-                inv_bgr, 4, 4, 10, 10, cv2.BORDER_CONSTANT, value=(255, 255, 255)
-            )
-            text, conf = self._run_rec_only(inv_pad)
-            qty = self._parse_stack_qty(text, max_stack)
-            if qty is not None and conf >= 0.55:
-                return qty
+        target_sh = 36
+        scale = float(target_sh) / float(tight.shape[0])
+        new_w = max(18, int(round(tight.shape[1] * scale)))
 
-        up = cv2.resize(tight, (new_w, 34), interpolation=cv2.INTER_CUBIC)
-        padded = cv2.copyMakeBorder(up, 4, 4, 10, 10, cv2.BORDER_CONSTANT, value=(16, 18, 21))
+        up = cv2.resize(tight, (new_w, target_sh), interpolation=cv2.INTER_CUBIC)
+        padded = cv2.copyMakeBorder(up, 5, 5, 10, 10, cv2.BORDER_CONSTANT, value=(16, 18, 21))
 
         text, conf = self._run_rec_only(padded)
         qty = self._parse_stack_qty(text, max_stack)
@@ -607,9 +753,11 @@ class OcrEngine:
             return qty
 
         up_v = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)[:, :, 2]
-        inv_bgr = cv2.cvtColor(255 - ((up_v > 125).astype(np.uint8) * 255), cv2.COLOR_GRAY2BGR)
+        v_max = max(140.0, float(np.percentile(up_v, 98)))
+        v_soft = np.clip(((up_v.astype(np.float32) - 55.0) / max(30.0, v_max - 55.0)) * 255.0, 0.0, 255.0).astype(np.uint8)
+        inv_bgr = cv2.cvtColor(255 - v_soft, cv2.COLOR_GRAY2BGR)
         inv_pad = cv2.copyMakeBorder(
-            inv_bgr, 4, 4, 10, 10, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+            inv_bgr, 5, 5, 10, 10, cv2.BORDER_CONSTANT, value=(255, 255, 255)
         )
         text2, conf2 = self._run_rec_only(inv_pad)
         qty2 = self._parse_stack_qty(text2, max_stack)
@@ -619,12 +767,19 @@ class OcrEngine:
 
     @staticmethod
     def _parse_stack_qty(text: str, max_stack: int) -> int | None:
-        if not text or "/" in text:
+        if not text:
             return None
+        raw = text.strip()
+        if "/" in raw:
+            # 弹药/护甲/医疗的 "30/30" 属于耐久或装弹比，绝非堆叠；现金无耐久，'/' 常来自左下角带出对勾误识（如 "/ 185"）
+            if max_stack < 1000:
+                return None
+            raw = raw.rsplit("/", 1)[-1].strip()
+            if not raw:
+                return None
         # 常见 OCR 数字纠偏（仅作用于纯数字区，如单字符 '8' 易被读成 'B'）
         cleaned = (
-            text.strip()
-            .replace(" ", "")
+            raw.replace(" ", "")
             .replace("B", "8")
             .replace("S", "5")
             .replace("Z", "2")

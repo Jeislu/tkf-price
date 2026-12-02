@@ -105,7 +105,7 @@ class VisionConfig:
     trigger_mode: str = "hotkey"
     scan_hotkey: str = "F2"
     clear_hotkey: str = "F3"
-    scan_timeout_sec: float = 2.6
+    scan_timeout_sec: float = 2.75
     idle_fps: float = 3.0
     active_fps: float = 8.0
     icon_high_confidence: float = 0.72

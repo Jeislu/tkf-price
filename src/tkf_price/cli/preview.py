@@ -85,6 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None, help="保存标注结果 PNG 路径")
     p.add_argument("--config", default=None, help="自定义 config.yaml 路径")
     p.add_argument("--mode", choices=["pvp", "pve"], default=None, help="覆盖游戏模式")
+    p.add_argument("--scan-mode", choices=["hotkey", "auto"], default="hotkey", help="扫描模式（默认 hotkey 高精度模式）")
     p.add_argument("--no-ocr", action="store_true", help="禁用 OCR，仅测试图标匹配")
     p.add_argument("--debug", action="store_true", help="显示调试边界框与识别来源/置信度")
     p.add_argument("--gui", action="store_true", help="打开 PySide6 可视化预览窗口")
@@ -123,7 +124,10 @@ def main(argv: list[str] | None = None) -> int:
 
     cap = ImageReplayCaptureBackend(args.image)
     grab = cap.grab()
-    out = pipeline.process_frame(grab.frame_bgr)
+    if args.scan_mode == "auto":
+        out = pipeline.process_frame(grab.frame_bgr)
+    else:
+        out = pipeline.scan_snapshot_high_precision(grab.frame_bgr)
 
     logger.info(
         "识别完成：格距=%.1fpx，检测到 %d 个物品，渲染 %d 个价签，耗时 %.1f ms",

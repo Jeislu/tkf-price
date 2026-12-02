@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -69,6 +70,25 @@ CREATE INDEX IF NOT EXISTS idx_items_mode ON items(mode);
 """
 
 
+@dataclass
+class _DbSnapshot:
+    """不可变价格索引快照（reload 时单次引用替换，彻底消灭跨线程撕裂读与 PvP/PvE 缓存污染）。"""
+
+    mode: str
+    by_uid: dict[str, ItemRecord]
+    by_dims: dict[tuple[int, int], list[ItemRecord]]
+    by_slots: dict[int, list[ItemRecord]]
+    norm_name_to_uids: dict[str, list[str]]
+    norm_short_to_uids: dict[str, list[str]]
+    conf_short_to_uids: dict[str, list[str]]
+    uid_norm_forms: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]]
+    dim_uids_by_key: dict[tuple[int, int], tuple[str, ...]]
+    dim_key_by_id: dict[int, tuple[int, int]]
+    all_norm_names: list[str]
+    all_norm_shorts: list[str]
+    match_short_cache: dict[tuple[object, ...], list[tuple[ItemRecord, float]]]
+
+
 class PriceDatabase:
     """本地 SQLite 物价库，并在内存维护极速查询结构（支持离线运行）。"""
 
@@ -77,13 +97,32 @@ class PriceDatabase:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.mode = mode.lower()
 
-        self._by_uid: dict[str, ItemRecord] = {}
-        self._by_dims: dict[tuple[int, int], list[ItemRecord]] = defaultdict(list)
-        self._by_slots: dict[int, list[ItemRecord]] = defaultdict(list)
-        self._norm_name_to_uids: dict[str, list[str]] = defaultdict(list)
-        self._norm_short_to_uids: dict[str, list[str]] = defaultdict(list)
-        self._all_norm_names: list[str] = []
-        self._all_norm_shorts: list[str] = []
+        self._snap = _DbSnapshot(
+            mode=self.mode,
+            by_uid={},
+            by_dims={},
+            by_slots={},
+            norm_name_to_uids={},
+            norm_short_to_uids={},
+            conf_short_to_uids={},
+            uid_norm_forms={},
+            dim_uids_by_key={},
+            dim_key_by_id={},
+            all_norm_names=[],
+            all_norm_shorts=[],
+            match_short_cache={},
+        )
+        # 兼容外部直接读取旧属性名（单向镜像，主路径统一原子读取 self._snap）
+        self._by_uid = self._snap.by_uid
+        self._by_dims = self._snap.by_dims
+        self._by_slots = self._snap.by_slots
+        self._norm_name_to_uids = self._snap.norm_name_to_uids
+        self._norm_short_to_uids = self._snap.norm_short_to_uids
+        self._conf_short_to_uids = self._snap.conf_short_to_uids
+        self._uid_norm_forms = self._snap.uid_norm_forms
+        self._match_short_cache = self._snap.match_short_cache
+        self._all_norm_names = self._snap.all_norm_names
+        self._all_norm_shorts = self._snap.all_norm_shorts
 
         self._init_schema()
         self.reload(self.mode)
@@ -218,6 +257,8 @@ class PriceDatabase:
         by_slots: dict[int, list[ItemRecord]] = defaultdict(list)
         norm_name_to_uids: dict[str, list[str]] = defaultdict(list)
         norm_short_to_uids: dict[str, list[str]] = defaultdict(list)
+        conf_short_to_uids: dict[str, list[str]] = defaultdict(list)
+        uid_norm_forms: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]] = {}
 
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM items WHERE mode = ?", (target_mode,)).fetchall()
@@ -254,32 +295,87 @@ class PriceDatabase:
             if item.width > 0 and item.height > 0:
                 by_dims[(item.width, item.height)].append(item)
 
+            full_norms: list[str] = []
             for raw_n in (item.name, item.en_name):
                 norm_name = normalize_text(raw_n)
-                if norm_name and item.uid not in norm_name_to_uids[norm_name]:
-                    norm_name_to_uids[norm_name].append(item.uid)
+                if norm_name:
+                    if norm_name not in full_norms:
+                        full_norms.append(norm_name)
+                    if item.uid not in norm_name_to_uids[norm_name]:
+                        norm_name_to_uids[norm_name].append(item.uid)
+            short_pairs: list[tuple[str, str]] = []
+            seen_sn: set[str] = set()
             for raw_s in (item.short_name, item.en_short_name):
                 norm_short = normalize_text(raw_s)
-                if norm_short and item.uid not in norm_short_to_uids[norm_short]:
-                    norm_short_to_uids[norm_short].append(item.uid)
+                if norm_short:
+                    if norm_short not in seen_sn:
+                        seen_sn.add(norm_short)
+                        short_pairs.append((norm_short, norm_short.translate(_OCR_CONFUSABLE_TRANS)))
+                    if item.uid not in norm_short_to_uids[norm_short]:
+                        norm_short_to_uids[norm_short].append(item.uid)
+                if norm_short and len(norm_short) >= 3 and not any("\u4e00" <= ch <= "\u9fff" for ch in norm_short):
+                    cs = norm_short.translate(_OCR_CONFUSABLE_TRANS)
+                    if item.uid not in conf_short_to_uids[cs]:
+                        conf_short_to_uids[cs].append(item.uid)
+            uid_norm_forms[item.uid] = (tuple(short_pairs), tuple(full_norms))
 
         all_norm_names = list(norm_name_to_uids.keys())
         all_norm_shorts = list(norm_short_to_uids.keys())
 
-        # 原子替换整个索引引用，杜绝后台刷新/切换模式时 VisionWorker 遍历到被清空的字典
+        # 预构建不可变同尺寸 UID 元组（含旋转 90°），供 match_short_name 零碰撞 O(1) 缓存复用
+        dim_uids_by_key: dict[tuple[int, int], tuple[str, ...]] = {}
+        dim_key_by_id: dict[int, tuple[int, int]] = {}
+        all_dim_keys = set(by_dims.keys()) | {(h, w) for (w, h) in by_dims.keys()}
+        for cols, rows in all_dim_keys:
+            items_d = list(by_dims.get((cols, rows), []))
+            if cols != rows:
+                items_d.extend(by_dims.get((rows, cols), []))
+            if not items_d:
+                items_d = list(by_slots.get(cols * rows, []))
+            exact_uids = tuple(
+                it.uid
+                for it in items_d
+                if it.width <= 0
+                or it.height <= 0
+                or (it.width, it.height) in {(cols, rows), (rows, cols)}
+            )
+            dim_uids_by_key[(cols, rows)] = exact_uids
+            dim_key_by_id[id(exact_uids)] = (cols, rows)
+
+        snap = _DbSnapshot(
+            mode=target_mode,
+            by_uid=by_uid,
+            by_dims=dict(by_dims),
+            by_slots=dict(by_slots),
+            norm_name_to_uids=dict(norm_name_to_uids),
+            norm_short_to_uids=dict(norm_short_to_uids),
+            conf_short_to_uids=dict(conf_short_to_uids),
+            uid_norm_forms=uid_norm_forms,
+            dim_uids_by_key=dim_uids_by_key,
+            dim_key_by_id=dim_key_by_id,
+            all_norm_names=all_norm_names,
+            all_norm_shorts=all_norm_shorts,
+            match_short_cache={},
+        )
+
+        # 单引用原子切换整个不可变快照（杜绝跨线程撕裂读与 PvP/PvE 切模式缓存投毒！）
+        self._snap = snap
         self.mode = target_mode
-        self._by_uid = by_uid
-        self._by_dims = by_dims
-        self._by_slots = by_slots
-        self._norm_name_to_uids = norm_name_to_uids
-        self._norm_short_to_uids = norm_short_to_uids
-        self._all_norm_names = all_norm_names
-        self._all_norm_shorts = all_norm_shorts
+        self._by_uid = snap.by_uid
+        self._by_dims = snap.by_dims
+        self._by_slots = snap.by_slots
+        self._norm_name_to_uids = snap.norm_name_to_uids
+        self._norm_short_to_uids = snap.norm_short_to_uids
+        self._conf_short_to_uids = snap.conf_short_to_uids
+        self._uid_norm_forms = snap.uid_norm_forms
+        self._match_short_cache = snap.match_short_cache
+        self._all_norm_names = snap.all_norm_names
+        self._all_norm_shorts = snap.all_norm_shorts
         return len(by_uid)
 
     @property
     def item_count(self) -> int:
-        return len(self._by_uid)
+        return len(self._snap.by_uid)
 
     def get_meta(self, key: str) -> str | None:
         with self._connect() as conn:
@@ -292,7 +388,7 @@ class PriceDatabase:
 
     def has_bilingual_names(self) -> bool:
         """检查当前已加载物价库是否包含英文双语简称（用于旧库升级后自动穿透 304 自愈）。"""
-        return any(bool(it.en_short_name) for it in self._by_uid.values())
+        return any(bool(it.en_short_name) for it in self._snap.by_uid.values())
 
     def last_etag(self, mode: str | None = None) -> str | None:
         m = (mode or self.mode).lower()
@@ -316,20 +412,36 @@ class PriceDatabase:
             return False
 
     def all_items(self) -> list[ItemRecord]:
-        return list(self._by_uid.values())
+        return list(self._snap.by_uid.values())
 
     def get(self, uid: str) -> ItemRecord | None:
-        return self._by_uid.get(uid)
+        return self._snap.by_uid.get(uid)
 
     def candidates_by_dims(self, cols: int, rows: int, include_rotated: bool = True) -> list[ItemRecord]:
         """按格子尺寸获取候选物品（默认同时包含旋转 90° 的对应尺寸）。"""
-        result = list(self._by_dims.get((cols, rows), []))
+        snap = self._snap
+        result = list(snap.by_dims.get((cols, rows), []))
         if include_rotated and cols != rows:
-            result.extend(self._by_dims.get((rows, cols), []))
+            result.extend(snap.by_dims.get((rows, cols), []))
         if not result:
             # 尚未完成图标宽高回填时，退化为按总格数过滤
-            result = list(self._by_slots.get(cols * rows, []))
+            result = list(snap.by_slots.get(cols * rows, []))
         return result
+
+    def dim_candidate_uids(self, cols: int, rows: int) -> tuple[str, ...]:
+        """返回预构建的不可变精确尺寸候选 UID 元组，供 match_short_name 零碰撞缓存使用。"""
+        snap = self._snap
+        cached = snap.dim_uids_by_key.get((cols, rows))
+        if cached is not None:
+            return cached
+        items_d = self.candidates_by_dims(cols, rows, include_rotated=True)
+        return tuple(
+            it.uid
+            for it in items_d
+            if it.width <= 0
+            or it.height <= 0
+            or (it.width, it.height) in {(cols, rows), (rows, cols)}
+        )
 
     @staticmethod
     def _canonical_rank(item: ItemRecord) -> tuple[int, int, int]:
@@ -346,9 +458,10 @@ class PriceDatabase:
     ) -> list[tuple[ItemRecord, float]]:
         """根据悬停 Tooltip OCR 的完整物品中文名进行高精度模糊匹配（返回 0~100 分）。"""
         query = normalize_text(ocr_text)
-        by_uid = self._by_uid
-        all_names = self._all_norm_names
-        name_to_uids = self._norm_name_to_uids
+        snap = self._snap
+        by_uid = snap.by_uid
+        all_names = snap.all_norm_names
+        name_to_uids = snap.norm_name_to_uids
         if not query or not all_names:
             return []
 
@@ -382,90 +495,136 @@ class PriceDatabase:
     def match_short_name(
         self,
         ocr_text: str,
-        candidate_uids: list[str] | None = None,
+        candidate_uids: list[str] | tuple[str, ...] | None = None,
         limit: int = 5,
         min_score: float = 55.0,
     ) -> list[tuple[ItemRecord, float]]:
-        """根据物品格右上角简称 OCR 进行消歧匹配（支持限定候选集以大幅提升精度）。"""
+        """根据物品格右上角简称 OCR 进行消歧匹配（支持限定候选集，原子快照 + 零碰撞 O(1) 缓存）。"""
         query = normalize_text(ocr_text)
         if not query:
             return []
+        is_dotted_abbr = ocr_text.strip().endswith(".")
+
+        snap = self._snap
+        cache = snap.match_short_cache
+        cache_key: tuple[object, ...] | None = None
+        if candidate_uids is None:
+            cache_key = (None, query, is_dotted_abbr, limit, min_score)
+        elif isinstance(candidate_uids, tuple):
+            dim_key = snap.dim_key_by_id.get(id(candidate_uids))
+            if dim_key is not None:
+                # 仅对 reload 预构建的不可变同尺寸桶元组做缓存（彻底消灭动态 pool_uids 三点采样碰撞！）
+                cache_key = (dim_key, query, is_dotted_abbr, limit, min_score)
+
+        if cache_key is not None:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return list(cached)
+
+        def _store_cache(res: list[tuple[ItemRecord, float]]) -> list[tuple[ItemRecord, float]]:
+            if cache_key is not None:
+                if len(cache) >= 4096:
+                    cache.clear()
+                cache[cache_key] = list(res)
+            return res
+
+        by_uid = snap.by_uid
+        uid_forms = snap.uid_norm_forms
 
         if candidate_uids is not None:
             scored: list[tuple[ItemRecord, float]] = []
-            by_uid = self._by_uid
+            q_len = len(query)
             has_cjk_q = any("\u4e00" <= ch <= "\u9fff" for ch in query)
-            conf_q = query.translate(_OCR_CONFUSABLE_TRANS) if (not has_cjk_q and len(query) >= 3) else ""
+            conf_q = query.translate(_OCR_CONFUSABLE_TRANS) if (not has_cjk_q and q_len >= 3) else ""
+            allow_en_prefix = (not has_cjk_q) and (q_len >= 6 or (is_dotted_abbr and q_len >= 5))
+            allow_cjk_prefix = has_cjk_q and q_len >= 4
+            min_prefix_ratio = 0.54 if (is_dotted_abbr and q_len >= 5) else 0.72
+
             for uid in candidate_uids:
                 item = by_uid.get(uid)
                 if item is None:
                     continue
-                short_forms = [s for s in (normalize_text(item.short_name), normalize_text(item.en_short_name)) if s]
-                full_forms = [f for f in (normalize_text(item.name), normalize_text(item.en_name)) if f]
-                if not short_forms and not full_forms:
+                forms = uid_forms.get(uid)
+                if forms is not None:
+                    short_pairs, full_forms = forms
+                else:
+                    short_pairs = tuple(
+                        (s, s.translate(_OCR_CONFUSABLE_TRANS))
+                        for s in (normalize_text(item.short_name), normalize_text(item.en_short_name))
+                        if s
+                    )
+                    full_forms = tuple(
+                        f for f in (normalize_text(item.name), normalize_text(item.en_name)) if f
+                    )
+                if not short_pairs and not full_forms:
                     continue
                 score = 0.0
-                for sn in short_forms:
+                for sn, sn_conf in short_pairs:
                     s_cur = 0.0
+                    sn_len = len(sn)
                     if query == sn:
                         s_cur = 100.0
-                    elif conf_q and len(sn) == len(query) and conf_q == sn.translate(_OCR_CONFUSABLE_TRANS):
-                        # 数字/字母形近混淆完全一致（如 6845==6B45 / LSAWM==L5AWM / NaCi==NaCl / 281013==ZB1013），
-                        # 封顶 95.0 (< 96.0) 仍须过视觉佐证，兼顾高召回与零误报
+                    elif conf_q and sn_len == q_len and conf_q == sn_conf:
                         s_cur = 95.0
-                    elif len(sn) == 1:
-                        # 单字简称（如 "P" / "T" / "药"）必须精确相等，绝不允许 WRatio 子串匹配污染 Humpback/Compass/CPU！
+                    elif sn_len == 1:
                         s_cur = 0.0
                     elif (
-                        sn.startswith(query)
-                        and ((has_cjk_q and len(query) >= 4) or (not has_cjk_q and len(query) >= 6))
-                        and (len(query) / max(1, len(sn))) >= 0.72
+                        (allow_cjk_prefix or allow_en_prefix)
+                        and sn.startswith(query)
+                        and (q_len / max(1, sn_len)) >= min_prefix_ratio
                     ):
-                        # 仅对真正被格子右缘截断的长简称给前缀高分（上限 93.5 必须过视觉核验，
-                        # 彻底杜绝 Blac->Black 579万 / glock17->glock17viper / rpk16->rpk16drum / mp153->mp153660mm！）
-                        s_cur = 89.5 + 4.0 * (len(query) / max(1, len(sn)))
-                    elif len(sn) <= 4 or len(query) <= 4:
-                        # 短词（含 3~4 字英文简称如 CST / BT / CPU / Blac）禁用 WRatio 的 partial_ratio，
-                        # 彻底杜绝 "CST"->"STM缓冲管"(77.8万) 或 "LBT-1961A"->"BT" 的子串投毒！
+                        s_cur = 89.5 + 4.0 * (q_len / max(1, sn_len))
+                    elif sn_len <= 4 or q_len <= 4:
                         s_cur = float(fuzz.ratio(query, sn))
-                    elif len(query) >= 3 and query in sn:
-                        s_cur = 86.0 * (min(len(query), len(sn)) / max(len(query), len(sn))) + 6.0
+                    elif q_len >= 3 and query in sn:
+                        s_cur = 86.0 * (min(q_len, sn_len) / max(q_len, sn_len)) + 6.0
                     else:
                         s_cur = float(fuzz.WRatio(query, sn))
                     if s_cur > score:
                         score = s_cur
-                # 兼容旧版汉化/英文简称/截断简称直接来自物品全名的情况（严禁 2~5 字符短 ASCII 前缀投毒，
-                # 彻底杜绝 BL:->BloodSample 286万 / Bla->BlankRFID 53.4万 / .Tac->TacticalIdeas！）
-                if full_forms and score < 92.0 and len(query) >= 2:
+                if full_forms and score < 92.0 and q_len >= 2:
                     for fn in full_forms:
                         name_score = 0.0
                         if query == fn:
                             name_score = 94.0
                         elif (has_cjk_q and (fn.startswith(query) or query in fn)) or (
-                            (not has_cjk_q) and len(query) >= 6 and fn.startswith(query)
+                            (not has_cjk_q) and q_len >= 6 and fn.startswith(query)
                         ):
-                            name_score = 84.0 + 8.0 * (len(query) / max(1, len(fn)))
-                        elif (not has_cjk_q) and len(query) >= 6 and query in fn:
-                            # 长英文型号子串（如 324x42 -> March Tactical 3-24x42）
-                            name_score = 84.0 + 6.0 * (len(query) / max(1, len(fn)))
-                        elif len(query) >= 4:
+                            name_score = 84.0 + 8.0 * (q_len / max(1, len(fn)))
+                        elif (not has_cjk_q) and q_len >= 6 and query in fn:
+                            name_score = 84.0 + 6.0 * (q_len / max(1, len(fn)))
+                        elif q_len >= 4:
                             name_score = float(fuzz.ratio(query, fn)) * 0.88
                         if name_score > score:
                             score = name_score
                 if score >= min_score:
                     scored.append((item, score))
             scored.sort(key=lambda x: (x[1], self._canonical_rank(x[0])), reverse=True)
-            return scored[:limit]
+            return _store_cache(scored[:limit])
 
-        all_shorts = self._all_norm_shorts
-        short_to_uids = self._norm_short_to_uids
-        by_uid = self._by_uid
+        all_shorts = snap.all_norm_shorts
+        short_to_uids = snap.norm_short_to_uids
         if not all_shorts:
             return []
         if query in short_to_uids:
             hits = [by_uid[uid] for uid in short_to_uids[query] if uid in by_uid]
             hits.sort(key=self._canonical_rank, reverse=True)
-            return [(it, 100.0) for it in hits[:limit]]
+            return _store_cache([(it, 100.0) for it in hits[:limit]])
+
+        has_cjk_q = any("\u4e00" <= ch <= "\u9fff" for ch in query)
+        if not has_cjk_q and len(query) >= 3 and min_score <= 95.0:
+            conf_q = query.translate(_OCR_CONFUSABLE_TRANS)
+            conf_map = snap.conf_short_to_uids
+            if conf_q in conf_map:
+                c_hits = [
+                    by_uid[uid]
+                    for uid in conf_map[conf_q]
+                    if uid in by_uid
+                    and any(len(sn) == len(query) for sn, _ in uid_forms.get(uid, ((), ()))[0])
+                ]
+                if c_hits:
+                    c_hits.sort(key=self._canonical_rank, reverse=True)
+                    return _store_cache([(it, 95.0) for it in c_hits[:limit]])
 
         scorer = fuzz.ratio if len(query) <= 4 else fuzz.WRatio
         matches = process.extract(
@@ -490,5 +649,5 @@ class PriceDatabase:
                 seen.add(item.uid)
                 out.append((item, float(score)))
                 if len(out) >= limit:
-                    return out
-        return out
+                    return _store_cache(out)
+        return _store_cache(out)

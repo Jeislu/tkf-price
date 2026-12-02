@@ -924,6 +924,790 @@ def test_scrolled_edge_clipped_item_and_single_cjk_recovery(tmp_path: Path) -> N
     assert rec2.item is not None and rec2.item.uid == "antique_axe" and rec2.is_low_confidence is False
 
 
+def test_p0_adversarial_precision_and_badge_guardrails(tmp_path: Path) -> None:
+    """回归测试（来自 3-AI 对抗性审计 P0 清单）：
+    1. 严禁价格偏置决胜（白卡 9.5万 视觉略优时绝不能被 93.4万 蓝记号卡反客为主）；
+    2. 个人配给口/军粮 映射为 Iskra 而非 MRE；
+    3. 快捷栏英文医疗/投掷物角标数字剥离（4Salewa/9Surv12/0NRG），绝不误伤 6B47/7N39；
+    4. 全局检索支持形近字符混淆（M4AI -> M4A1）；
+    5. 单字母 'T' 严禁命中弹药盒（防止 BT gs 120发盒 误标成 450₽ T弹药盒）；
+    6. 精确简称并列（Fast MT）绝不输给模糊子串保底（Tac-Kek 仿制品）。
+    """
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+
+    # 3) 快捷栏英文/中文前缀剥离 + 防误伤
+    assert OcrEngine._fix_shortname_typos("4Salewa") == "Salewa"
+    assert OcrEngine._fix_shortname_typos("9Surv12") == "Surv12"
+    assert OcrEngine._fix_shortname_typos("6IFAI") == "IFAK"
+    assert OcrEngine._fix_shortname_typos("0NRG饮") == "NRG饮料"
+    assert OcrEngine._fix_shortname_typos("5止痛药") == "止痛药"
+    assert OcrEngine._fix_shortname_typos("是卡") == "显卡"
+    assert OcrEngine._fix_shortname_typos("6B47") == "6B47"
+    assert OcrEngine._fix_shortname_typos("7N39") == "7N39"
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "p0_reg.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="labs_card",
+                    name="TerraGroup实验室访问钥匙卡",
+                    short_name="钥匙卡",
+                    en_short_name="Keycard",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=95_000,
+                    best_source=PriceSource.TRADER,
+                ),
+                ItemRecord(
+                    uid="blue_marked",
+                    name="蓝色记号钥匙卡",
+                    short_name="钥匙卡",
+                    en_short_name="Keycard",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=934_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="iskra",
+                    name="Iskra（“火花”）单兵口粮",
+                    short_name="Iskra",
+                    en_short_name="Iskra",
+                    tags=["provisions"],
+                    slots=2,
+                    width=1,
+                    height=2,
+                    best_price=50_549,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="mre",
+                    name="MRE个人即食口粮",
+                    short_name="MRE",
+                    en_short_name="MRE",
+                    tags=["provisions"],
+                    slots=2,
+                    width=1,
+                    height=2,
+                    best_price=50_176,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="m4a1",
+                    name="柯尔特 M4A1 5.56x45 突击步枪",
+                    short_name="M4A1",
+                    en_short_name="M4A1",
+                    tags=["gun"],
+                    slots=10,
+                    width=5,
+                    height=2,
+                    best_price=90_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="t_box",
+                    name="5.45x39mm T弹药包（120发装）",
+                    short_name="T",
+                    en_short_name="T",
+                    tags=["ammoBox"],
+                    slots=2,
+                    width=1,
+                    height=2,
+                    best_price=450,
+                    best_source=PriceSource.TRADER,
+                ),
+                ItemRecord(
+                    uid="fast_mt_blk",
+                    name="Ops-Core FAST MT 超级高切头盔（黑色）",
+                    short_name="Fast MT",
+                    en_short_name="Fast MT",
+                    tags=["helmet"],
+                    slots=4,
+                    width=2,
+                    height=2,
+                    best_price=53_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="fast_mt_tan",
+                    name="Ops-Core FAST MT 超级高切头盔（沙色）",
+                    short_name="Fast MT",
+                    en_short_name="Fast MT",
+                    tags=["helmet"],
+                    slots=4,
+                    width=2,
+                    height=2,
+                    best_price=55_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="tackek",
+                    name="Tac-Kek Fast MT 头盔（不防弹的仿制品）",
+                    short_name="TK Fast MT",
+                    en_short_name="TK Fast MT",
+                    tags=["helmet"],
+                    slots=4,
+                    width=2,
+                    height=2,
+                    best_price=72_000,
+                    best_source=PriceSource.FLEA,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-02",
+        ),
+        mode="pve",
+    )
+
+    # 4) 全局混淆匹配 M4AI -> M4A1
+    m4_hits = db.match_short_name("M4AI", candidate_uids=None, limit=5, min_score=94.0)
+    assert m4_hits and m4_hits[0][0].uid == "m4a1" and m4_hits[0][1] == 95.0
+
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
+
+    # 1) 严禁价格偏置决胜：白卡视觉 0.72 vs 蓝记号 0.69，绝不能反选 93.4万 蓝记号！
+    res_card = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 63, 63, 1, 1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate("labs_card", 0.72, 0.80, 0.70, False, True, ("labs_card", "blue_marked")),
+            VisualCandidate("blue_marked", 0.69, 0.50, 0.68, False, True, ("labs_card", "blue_marked")),
+        ],
+        ocr_text="Keycard",
+        ocr_conf=0.95,
+    )
+    assert res_card is not None and res_card.item is not None and res_card.item.uid == "labs_card"
+
+    # 2) 个人配给口 -> Iskra（而非 MRE）
+    res_iskra = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 63, 126, 1, 2),
+        bgr_crop=np.zeros((126, 63, 3), dtype=np.uint8),
+        visual_cands=[VisualCandidate("iskra", 0.75, 0.75, 0.75, False, False, ())],
+        ocr_text="个人配给口",
+        ocr_conf=0.92,
+    )
+    assert res_iskra is not None and res_iskra.item is not None and res_iskra.item.uid == "iskra"
+
+    # 5) 单字母 'T' 严禁命中弹药盒
+    res_tbox = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 63, 126, 1, 2),
+        bgr_crop=np.zeros((126, 63, 3), dtype=np.uint8),
+        visual_cands=[VisualCandidate("t_box", 0.70, 0.70, 0.70, False, False, ())],
+        ocr_text="T",
+        ocr_conf=0.90,
+    )
+    assert res_tbox is None
+
+    # 6) 精确简称并列（Fast MT）胜过模糊子串保底（Tac-Kek）
+    res_mt = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 126, 126, 2, 2),
+        bgr_crop=np.zeros((126, 126, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate("fast_mt_blk", 0.42, 0.60, 0.50, False, False, ()),
+            VisualCandidate("fast_mt_tan", 0.35, 0.40, 0.45, False, False, ()),
+            VisualCandidate("tackek", 0.38, 0.45, 0.42, False, False, ()),
+        ],
+        ocr_text="FastMT",
+        ocr_conf=0.90,
+    )
+    assert res_mt is not None and res_mt.item is not None and res_mt.item.uid == "fast_mt_blk"
+
+
+def test_wave2_adversarial_p0_and_speed_regressions(tmp_path: Path) -> None:
+    """回归测试（来自第二轮 3-AI 对抗性审计 P0 清单）：
+    1. 'NRG饮料' 绝不被 'NRG饮' 重复替换成 'NRG饮料料'；
+    2. 带点缩写 'Flech.' 在限定候选集路径能命中 Flechette；
+    3. 现金堆叠解析支持前置带出勾误识 '/'（如 '/ 185' -> 185），弹药 '30/30' 仍被拒绝；
+    4. 1×1 狗牌高视觉 (>=0.72) 绝不被玩家名模糊匹配成实验室臂带；
+    5. 41.3万 钥匙收纳器（唯一 4 字精确简称）不被 1027₽ 机械钥匙截胡；
+    6. 高视觉 0.98 .300 CBJ 绝不被 'CB3' 模糊劫持成 Zenit B-3；
+    7. 1×1 切角 'MBSS' 绝不被模糊劫持成 M855 弹药包。
+    """
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+
+    assert OcrEngine._fix_shortname_typos("NRG饮料") == "NRG饮料"
+    assert OcrEngine._fix_shortname_typos("0NRG饮料") == "NRG饮料"
+    assert OcrEngine._fix_shortname_typos("0NRG饮") == "NRG饮料"
+    assert OcrEngine._fix_shortname_typos("Aityn") == "Altyn"
+    assert OcrEngine._fix_shortname_typos("Salga") == "Saiga"
+
+    assert OcrEngine._parse_stack_qty("/ 185", 50000) == 185
+    assert OcrEngine._parse_stack_qty("0/ 185", 50000) == 185
+    assert OcrEngine._parse_stack_qty("30/30", 60) is None
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "w2_reg.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="flechette",
+                    name="12/70 箭形弹",
+                    short_name="箭形弹",
+                    en_short_name="Flechette",
+                    tags=["ammo"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=150,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="keytool",
+                    name="钥匙收纳器",
+                    short_name="钥匙收纳",
+                    en_short_name="Key tool",
+                    tags=["container"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=412_501,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="machinery_key",
+                    name="机械钥匙",
+                    short_name="钥匙",
+                    en_short_name="Machinery",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=1027,
+                    best_source=PriceSource.TRADER,
+                ),
+                ItemRecord(
+                    uid="bear_dogtag",
+                    name="BEAR 狗牌",
+                    short_name="BEAR",
+                    en_short_name="BEAR",
+                    tags=["dogtag"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=459,
+                    best_source=PriceSource.TRADER,
+                ),
+                ItemRecord(
+                    uid="labs_armband",
+                    name="实验室雇员臂带",
+                    short_name="Labs",
+                    en_short_name="Labs",
+                    tags=["wearable"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=19_034,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="cbj_ammo",
+                    name=".300 Blackout CBJ",
+                    short_name="CBJ",
+                    en_short_name="CBJ",
+                    tags=["ammo"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=346,
+                    best_source=PriceSource.TRADER,
+                ),
+                ItemRecord(
+                    uid="zenit_b3",
+                    name="Zenit B-3 VSS/VAL 基座组合",
+                    short_name="B-3组合",
+                    en_short_name="B-3",
+                    tags=["mod"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=8559,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="mbss_bag",
+                    name="Flyye MBSS 背包",
+                    short_name="MBSS",
+                    en_short_name="MBSS",
+                    tags=["backpack"],
+                    slots=16,
+                    width=4,
+                    height=4,
+                    best_price=28_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="m855_box",
+                    name="5.56x45mm M855 弹药包（100发装）",
+                    short_name="M855",
+                    en_short_name="M855",
+                    tags=["ammoBox"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=84_000,
+                    best_source=PriceSource.FLEA,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-02",
+        ),
+        mode="pve",
+    )
+
+    dim_1x1 = [it.uid for it in db.candidates_by_dims(1, 1)]
+    fl_hits = db.match_short_name("Flech.", candidate_uids=dim_1x1, limit=5, min_score=75.0)
+    assert fl_hits and fl_hits[0][0].uid == "flechette"
+
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
+
+    # 狗牌玩家名 Lacbs- 绝不劫持成 Labs 臂带
+    res_dt = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 63, 63, 1, 1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate("bear_dogtag", 0.89, 0.98, 0.81, False, False, ()),
+            VisualCandidate("labs_armband", 0.30, 0.50, 0.25, False, False, ()),
+        ],
+        ocr_text="Lacbs-",
+        ocr_conf=0.83,
+    )
+    assert res_dt is None
+
+    # 钥匙收纳器 (comb=0.326) 不得被 1027₽ 机械钥匙截胡
+    res_kt = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 63, 63, 1, 1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate("machinery_key", 0.44, 0.86, 0.41, False, False, ()),
+            VisualCandidate("keytool", 0.326, 0.92, 0.24, False, False, ()),
+        ],
+        ocr_text="钥匙收纳",
+        ocr_conf=0.997,
+    )
+    assert res_kt is not None and res_kt.item is not None and res_kt.item.uid == "keytool"
+
+    # 0.982 视觉 .300 CBJ 绝不被 'CB3' 劫持成 Zenit B-3
+    res_cbj = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 63, 63, 1, 1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate("cbj_ammo", 0.982, 0.985, 0.976, False, False, ()),
+            VisualCandidate("zenit_b3", 0.635, 0.938, 0.545, False, False, ()),
+        ],
+        ocr_text="CB3",
+        ocr_conf=0.88,
+    )
+    assert res_cbj is None or (res_cbj.item is not None and res_cbj.item.uid == "cbj_ammo")
+
+    # 1×1 切角 'MBSS' 绝不被模糊劫持成 M855 弹药包
+    res_mbss = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 63, 63, 1, 1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[VisualCandidate("m855_box", 0.45, 0.70, 0.40, False, False, ())],
+        ocr_text="MBSS",
+        ocr_conf=0.95,
+    )
+    assert res_mbss is None
+
+
+def test_wave3_systems_and_p0_regressions(tmp_path: Path) -> None:
+    """回归测试（来自第三轮 3-AI 对抗性审计 P0 清单）：
+    1. PriceDatabase 动态 pool_uids 绝不发生缓存键碰撞，且 reload 切换模式后快照原子隔离；
+    2. Windows 中文路径下 _get_icon_fg_stats 通过 np.fromfile+imdecode 正常加载图标；
+    3. GridDetector 对塞满 5×2/4×3/3×3 大件的 10×10 真实仓库不得整盘漏检；
+    4. 2×2 穿戴槽 SV-98 绝不落入 edge_valid 变成 2×1 脚架；
+    5. 视觉确认的 1×1 M67 绝不被 3×3 手榴弹箱 (short_name='手榴弹') 误杀；
+    6. Killa Maska (22.4万) 绝不被同名默认预设 (8万) 触发 force_low_conf 隐藏；
+    7. 2 字符英文模糊 OCR 'BA' 绝不误标成 SBA3 臂箍。
+    """
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+    from tkf_price.vision.grid_detector import GridDetector
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "w3_reg.db", mode="pve")
+    filler = [
+        ItemRecord(
+            uid=f"item_{i:02d}",
+            name=f"杂物{i}",
+            short_name=f"ITEM{i:02d}",
+            en_short_name=f"ITEM{i:02d}",
+            tags=["barter"],
+            slots=1,
+            width=1,
+            height=1,
+            best_price=5000 + i,
+            best_source=PriceSource.FLEA,
+        )
+        for i in range(40)
+    ]
+    special = [
+        ItemRecord(
+            uid="m4a1_gun",
+            name="柯尔特 M4A1 5.56x45 突击步枪",
+            short_name="M4A1",
+            en_short_name="M4A1",
+            tags=["gun"],
+            slots=10,
+            width=5,
+            height=2,
+            best_price=90_000,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="sv98_gun",
+            name="SV-98 7.62x54R 栓动狙击步枪",
+            short_name="SV-98",
+            en_short_name="SV-98",
+            tags=["gun"],
+            slots=10,
+            width=5,
+            height=2,
+            best_price=49_000,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="sv98_bipod",
+            name="SV-98 脚架",
+            short_name="SV-98",
+            en_short_name="SV-98",
+            tags=["mod"],
+            slots=2,
+            width=2,
+            height=1,
+            best_price=5_388,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="grenade_case",
+            name="手榴弹箱",
+            short_name="手榴弹",
+            en_short_name="GCase",
+            tags=["container"],
+            slots=9,
+            width=3,
+            height=3,
+            best_price=320_000,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="m67_grenade",
+            name="M67手榴弹",
+            short_name="M67",
+            en_short_name="M67",
+            tags=["ammo"],
+            slots=1,
+            width=1,
+            height=1,
+            best_price=33_373,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="maska_killa",
+            name="Maska-1SCh 防弹头盔（Killa 版）",
+            short_name="Maska-1SCh KE",
+            en_short_name="Maska-1SCh KE",
+            tags=["helmet"],
+            slots=4,
+            width=2,
+            height=2,
+            best_price=224_439,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="maska_killa_def",
+            name="Maska-1SCh 防弹头盔（Killa 版）",
+            short_name="Maska-1SCh KE 默认",
+            en_short_name="Maska-1SCh KE Default",
+            tags=["helmet", "preset"],
+            slots=4,
+            width=2,
+            height=2,
+            best_price=79_793,
+            best_source=PriceSource.TRADER,
+        ),
+        ItemRecord(
+            uid="sba3_brace",
+            name="SB Tactical SBA3 AR-15 臂箍",
+            short_name="SBA3",
+            en_short_name="SBA3",
+            tags=["mod"],
+            slots=2,
+            width=2,
+            height=1,
+            best_price=15_553,
+            best_source=PriceSource.FLEA,
+        ),
+    ]
+    db.save_sync_payload(
+        SyncPayload(
+            items=filler + special,
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-02",
+        ),
+        mode="pve",
+    )
+
+    # 1) 动态 pool_uids 零缓存键碰撞
+    list_a = ["item_00", "m4a1_gun"] + [f"item_{i:02d}" for i in range(2, 32)]
+    list_b = ["item_00", "item_01"] + [f"item_{i:02d}" for i in range(2, 32)]
+    assert len(list_a) == len(list_b) == 32
+    hits_a = db.match_short_name("M4A1", candidate_uids=list_a, limit=5, min_score=80.0)
+    hits_b = db.match_short_name("M4A1", candidate_uids=list_b, limit=5, min_score=80.0)
+    assert hits_a and hits_a[0][0].uid == "m4a1_gun"
+    assert all(it.uid != "m4a1_gun" for it, _ in hits_b)
+
+    # 2) Windows 中文路径 _get_icon_fg_stats 加载验证
+    cn_icons = tmp_path / "塔科夫中文目录" / "icons"
+    cn_icons.mkdir(parents=True, exist_ok=True)
+    icon_img = np.full((64, 64, 4), (40, 60, 210, 255), dtype=np.uint8)
+    ok_enc, buf = cv2.imencode(".png", icon_img)
+    assert ok_enc
+    (cn_icons / "m67_grenade.png").write_bytes(buf.tobytes())
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
+    pipe._icons_dir = cn_icons
+    fg_st = pipe._get_icon_fg_stats("m67_grenade", portrait=False)
+    assert fg_st is not None and fg_st[1] > 140.0
+
+    # 3) 塞满 5×2 / 4×3 / 3×3 大件的真实 10×10 仓库绝不整盘漏检
+    pitch = 63
+    canvas = Image.new("RGB", (1920, 1080), (14, 15, 17))
+    draw = ImageDraw.Draw(canvas)
+    gx, gy = 1100, 120
+    gw, gh = 10 * pitch + 1, 10 * pitch + 1
+    draw.rectangle([gx, gy, gx + gw - 1, gy + gh - 1], fill=(20, 22, 25), outline=(88, 92, 96), width=1)
+    for c in range(1, 10):
+        draw.line([(gx + c * pitch, gy), (gx + c * pitch, gy + gh - 1)], fill=(78, 82, 86), width=1)
+    for r in range(1, 10):
+        draw.line([(gx, gy + r * pitch), (gx + gw - 1, gy + r * pitch)], fill=(78, 82, 86), width=1)
+    # 铺满多格大件，覆盖大量内部 1×1 格线
+    large_rects = [
+        (0, 0, 5, 2), (5, 0, 5, 2),
+        (0, 2, 5, 2), (5, 2, 5, 2),
+        (0, 4, 3, 3), (3, 4, 3, 3), (6, 4, 4, 3),
+        (0, 7, 4, 3), (4, 7, 3, 3), (7, 7, 3, 3),
+    ]
+    for ci, ri, cs, rs in large_rects:
+        x0, y0 = gx + ci * pitch, gy + ri * pitch
+        x1, y1 = gx + (ci + cs) * pitch, gy + (ri + rs) * pitch
+        draw.rectangle([x0, y0, x1, y1], fill=(34, 38, 42), outline=(92, 96, 100), width=1)
+        draw.rectangle([x0 + 12, y0 + 14, x1 - 12, y1 - 14], fill=(95, 105, 88))
+    gd_out = GridDetector().detect(cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR))
+    assert len(gd_out.regions) >= 1 and len(gd_out.items) >= 6
+
+    # 4) 2×2 穿戴槽 SV-98 必须走 equip_hits 命中整枪，绝不掉入 edge_valid 变成 2×1 脚架
+    res_sv98 = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(100, 300, 126, 126, 2, 2),
+        bgr_crop=np.zeros((126, 126, 3), dtype=np.uint8),
+        visual_cands=[],
+        ocr_text="SV-98",
+        ocr_conf=0.95,
+    )
+    assert res_sv98 is not None and res_sv98.item is not None and res_sv98.item.uid == "sv98_gun"
+
+    # 5) 视觉确认的 1×1 M67 绝不被 3×3 手榴弹箱 (short_name='手榴弹') 误杀
+    res_m67 = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(500, 500, 63, 63, 1, 1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[VisualCandidate("m67_grenade", 0.68, 0.70, 0.66, False, False, ())],
+        ocr_text="手榴弹",
+        ocr_conf=0.94,
+    )
+    assert res_m67 is not None and res_m67.item is not None and res_m67.item.uid == "m67_grenade"
+
+    # 6) Killa Maska (22.4万) 绝不被同名默认预设 (8万) 触发 force_low_conf 隐藏
+    res_killa = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(267, 139, 126, 126, 2, 2),
+        bgr_crop=np.zeros((126, 126, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate("maska_killa", 0.62, 0.62, 0.60, False, False, ()),
+            VisualCandidate("maska_killa_def", 0.61, 0.61, 0.59, False, False, ()),
+        ],
+        ocr_text="Maska-1SCh KE",
+        ocr_conf=0.95,
+    )
+    assert res_killa is not None and res_killa.item is not None and not res_killa.is_low_confidence
+
+    # 7) 2 字符英文模糊 OCR 'BA' 绝不误标成 SBA3 臂箍
+    res_ba = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(1484, 768, 126, 63, 2, 1),
+        bgr_crop=np.zeros((63, 126, 3), dtype=np.uint8),
+        visual_cands=[VisualCandidate("sba3_brace", 0.38, 0.50, 0.30, False, False, ())],
+        ocr_text="BA",
+        ocr_conf=0.96,
+    )
+    assert res_ba is None
+
+
+def test_wave4_micro_patch_regressions(tmp_path: Path) -> None:
+    """回归测试（来自第四轮 3-AI 对抗性审计 P0/P1 清单）：
+    1. 自定义改枪预设后缀（AK-12 AK-12Foregrips / SR-25 DG25 / M4A1 M4A101）可正常剥离命中整枪，
+       同时官方高价预设 M4A1 S0PM0D II (31.7万, 95.0) 仍受保护绝不被削成裸枪；
+    2. 3×1 / 1×3 单排轻错并格（黄卡 / 炼乳）正常触发 edge_valid 兜底，而 2×2 穿戴枪槽绝不误落入配件；
+    3. auto 模式下 Stash -> Trader (全屏大切换) 立即触发顶栏负面 UI 拦截关闭，
+       且 Stash -> 静态跳蚤 (_negative_streak > 0) 绝不会因像素静止永久卡死在打开态。
+    """
+    from tkf_price.data.icon_index import IconIndex
+    from tkf_price.models import GridCellBox
+    from tkf_price.vision.pipeline import FrameOutput
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "w4_reg.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="ak12_def",
+                    name="卡拉什尼科夫 AK-12 5.45x39 突击步枪 默认",
+                    short_name="AK-12",
+                    en_short_name="AK-12",
+                    tags=["gun", "preset"],
+                    slots=10,
+                    width=5,
+                    height=2,
+                    best_price=140_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="m4_bare",
+                    name="柯尔特 M4A1 5.56x45 卡宾枪",
+                    short_name="M4A1",
+                    en_short_name="M4A1",
+                    tags=["gun"],
+                    slots=8,
+                    width=4,
+                    height=2,
+                    best_price=42_811,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="m4_sopmod",
+                    name="柯尔特 M4A1 5.56x45 卡宾枪 SOPMOD II",
+                    short_name="M4A1 SOPMOD II",
+                    en_short_name="M4A1 SOPMOD II",
+                    tags=["gun", "preset"],
+                    slots=10,
+                    width=5,
+                    height=2,
+                    best_price=316_666,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="yellow_card",
+                    name="实验室钥匙卡·黄",
+                    short_name="黄卡",
+                    en_short_name="Yellow",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=297_542,
+                    best_source=PriceSource.FLEA,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-02",
+        ),
+        mode="pve",
+    )
+
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
+
+    # 1) 自定义改枪预设 AK-12 AK-12Foregrips 剥离成功；官方预设 M4A1 S0PM0D II 保持 31.7万
+    res_ak12 = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 378, 126, 6, 2),
+        bgr_crop=np.zeros((126, 378, 3), dtype=np.uint8),
+        visual_cands=[],
+        ocr_text="AK-12 AK-12Foregrips",
+        ocr_conf=0.95,
+    )
+    assert res_ak12 is not None and res_ak12.item is not None and res_ak12.item.uid == "ak12_def"
+
+    res_sopmod = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(0, 0, 441, 126, 7, 2),
+        bgr_crop=np.zeros((126, 441, 3), dtype=np.uint8),
+        visual_cands=[],
+        ocr_text="M4A1 S0PM0D II",
+        ocr_conf=0.95,
+    )
+    assert res_sopmod is not None and res_sopmod.item is not None and res_sopmod.item.uid == "m4_sopmod"
+
+    # 2) 3×1 单排合并格 '黄卡' 走 edge_valid 正常命中黄卡（供 2.5 节紧缩为 1×1）
+    res_yellow = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(801, 423, 192, 64, 3, 1),
+        bgr_crop=np.zeros((64, 192, 3), dtype=np.uint8),
+        visual_cands=[],
+        ocr_text="黄卡",
+        ocr_conf=0.95,
+    )
+    assert res_yellow is not None and res_yellow.item is not None and res_yellow.item.uid == "yellow_card"
+
+    # 3) auto 模式 Stash -> Trader (全屏切屏) & Stash -> 静态负面页 (_negative_streak > 0 不卡死)
+    class _FakeNegOcr:
+        enabled = True
+        neg_flag: str | None = None
+
+        def detect_negative_ui_screen(self, _bgr: np.ndarray) -> str | None:
+            return self.neg_flag
+
+    fake_ocr = _FakeNegOcr()
+    pipe_auto = HybridVisionPipeline(
+        cfg=cfg, db=db, icon_index=IconIndex({}), ocr=fake_ocr, skip_state_gate=False  # type: ignore[arg-type]
+    )
+    # 模拟已处于 Stash 打开态
+    stash_frame = np.full((720, 1280, 3), 25, dtype=np.uint8)
+    pipe_auto.state_detector._active = True
+    pipe_auto.state_detector._negative_streak = 0
+    assert pipe_auto.state_detector.is_active
+    pipe_auto._last_frame_thumb = cv2.resize(stash_frame, (160, 96), interpolation=cv2.INTER_AREA).astype(np.int16)
+    pipe_auto._last_output = FrameOutput(inventory_open=True, cell_px=63.0, tags=[], results=[], elapsed_ms=1.0)
+
+    # 3a) Stash -> 静态暗帧（状态检测器返回 False 连续 4 帧），即使第 2~5 帧像素完全静止，也必须关闭！
+    dark_flea = np.full((720, 1280, 3), 180, dtype=np.uint8)
+    closed_at = None
+    for frame_idx in range(1, 7):
+        out = pipe_auto.process_frame(dark_flea)
+        if not out.inventory_open:
+            closed_at = frame_idx
+            break
+    assert closed_at is not None and closed_at >= 2, (
+        f"auto 模式切到静态负面界面时 _negative_streak 异常（closed_at={closed_at}）！"
+    )
+
+    # 3b) Stash -> Trader (大面积切换 + state_detector 仍 True + 顶栏命中商人): 必须单帧立即关闭！
+    pipe_auto.state_detector._active = True
+    pipe_auto.state_detector._negative_streak = 0
+    assert pipe_auto.state_detector.is_active
+    pipe_auto.state_detector.update = lambda _f: True  # type: ignore[method-assign]
+    pipe_auto._last_frame_thumb = cv2.resize(stash_frame, (160, 96), interpolation=cv2.INTER_AREA).astype(np.int16)
+    pipe_auto._last_output = FrameOutput(inventory_open=True, cell_px=63.0, tags=[], results=[], elapsed_ms=1.0)
+    fake_ocr.neg_flag = "trader"
+    trader_frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    out_trader = pipe_auto.process_frame(trader_frame)
+    assert not out_trader.inventory_open, "auto 模式 Stash -> Trader 未触发全屏切换负面 UI 拦截！"
+
+
+
+
+
+
 
 
 

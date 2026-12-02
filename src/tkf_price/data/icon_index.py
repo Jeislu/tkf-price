@@ -487,6 +487,83 @@ class IconIndex:
                 _eval_bucket(b_rot, rot_ccw + rot_cw)
         return scores
 
+    def score_specific_uids_detailed(
+        self,
+        bgr_crop: np.ndarray,
+        cols: int,
+        rows: int,
+        uids: list[str],
+        any_bucket: bool = False,
+    ) -> dict[str, tuple[float, float, float]]:
+        """针对同名变体/穿戴装备槽精确计算三通道 (combined, color_sim, edge_zncc) 细粒度得分。
+
+        当 any_bucket=True 时，跨尺寸检索每个 UID 自身所在分桶（如 2×2 穿戴槽里的 5×5 T20 / 4×3 LBT-1961A），
+        彻底消除穿戴装备兜底盲选颜色/变体的 P0 缺陷！
+        """
+        if not uids:
+            return {}
+        uid_set = set(uids)
+        detailed: dict[str, tuple[float, float, float]] = {}
+        variants = self._build_shifted_variants(bgr_crop, cols, rows)
+
+        def _eval_bucket_det(bucket: BucketData | None, crops: list[np.ndarray]) -> None:
+            if bucket is None or not crops:
+                return
+            hit_idxs = [i for i, u in enumerate(bucket.uids) if u in uid_set]
+            if not hit_idxs:
+                return
+            a_l = bucket.a_l[hit_idxs]
+            p_l = bucket.p_l[hit_idxs]
+            w_ab = bucket.w_ab[hit_idxs]
+            ab_n2 = bucket.ab_norm2[hit_idxs]
+            a_g = bucket.a_g[hit_idxs]
+            p_g = bucket.p_g[hit_idxs]
+
+            ls, abs_l, gs = [], [], []
+            for crop in crops:
+                lq, abq, gq = extract_query_features(crop, bucket.tw, bucket.th)
+                ls.append(lq)
+                abs_l.append(abq)
+                gs.append(gq)
+            q_l = np.stack(ls, axis=1).astype(np.float32)
+            q_ab = np.stack(abs_l, axis=1).astype(np.float32)
+            q_g = np.stack(gs, axis=1).astype(np.float32)
+
+            mu_l = p_l @ q_l
+            std_l = np.sqrt(np.maximum(p_l @ (q_l * q_l) - mu_l * mu_l, 0.0020))
+            l_sc = np.clip((a_l @ q_l) / std_l, -1.0, 1.0)
+
+            mu_g = p_g @ q_g
+            std_g = np.sqrt(np.maximum(p_g @ (q_g * q_g) - mu_g * mu_g, 0.0012))
+            g_sc = np.clip((a_g @ q_g) / std_g, -1.0, 1.0)
+
+            q_ab_sq = q_ab[0::2, :] ** 2 + q_ab[1::2, :] ** 2
+            d_ab2 = ab_n2[:, None] + (p_l @ q_ab_sq) - 2.0 * (w_ab @ q_ab)
+            c_sc = np.exp(-32.0 * np.maximum(d_ab2, 0.0))
+
+            comb_mat = self._combine_scores(l_sc, g_sc, c_sc)
+            best_j = np.argmax(comb_mat, axis=1)
+            for local_i, b_idx in enumerate(hit_idxs):
+                u = bucket.uids[b_idx]
+                j = int(best_j[local_i])
+                tup = (float(comb_mat[local_i, j]), float(c_sc[local_i, j]), float(g_sc[local_i, j]))
+                if u not in detailed or tup[0] > detailed[u][0]:
+                    detailed[u] = tup
+
+        if any_bucket:
+            for bucket in self.buckets.values():
+                if any(u in uid_set for u in bucket.uids):
+                    _eval_bucket_det(bucket, variants)
+        else:
+            _eval_bucket_det(self.buckets.get((cols, rows)), variants)
+            if cols != rows:
+                b_rot = self.buckets.get((rows, cols))
+                if b_rot is not None:
+                    rot_ccw = [cv2.rotate(v, cv2.ROTATE_90_COUNTERCLOCKWISE) for v in variants]
+                    rot_cw = [cv2.rotate(v, cv2.ROTATE_90_CLOCKWISE) for v in variants]
+                    _eval_bucket_det(b_rot, rot_ccw + rot_cw)
+        return detailed
+
     def get_twin_info(self, uid: str, cols: int, rows: int) -> tuple[bool, tuple[str, ...]]:
         """查询某 UID 在指定尺寸分桶（含旋转分桶）中是否属于视觉孪生家族。"""
         for dims in ((cols, rows), (rows, cols)) if cols != rows else ((cols, rows),):

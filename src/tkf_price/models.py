@@ -72,6 +72,7 @@ class RecognitionResult:
     matched_via: str  # "icon" | "icon+ocr" | "hover_ocr" | "cache" | "unknown"
     ocr_text: str = ""
     stack_count: int = 1
+    ocr_conf: float = 0.0
 
 
 @dataclass(slots=True)
