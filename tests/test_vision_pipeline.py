@@ -845,6 +845,86 @@ def test_anti_flicker_cache_survives_jitter_hover_glow_pill_and_grid_blink() -> 
     assert st_empty != "hit"
 
 
+def test_scrolled_edge_clipped_item_and_single_cjk_recovery(tmp_path: Path) -> None:
+    """回归测试：滚动底边露出半格的 1×2 物品（如 Aquamari）与单字中文简称（如 1×2 斧）不得漏扫描。"""
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "edge.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="aquamari",
+                    name="Aquamari带滤嘴水瓶",
+                    short_name="Aquamari",
+                    en_short_name="Aquamari",
+                    width=1,
+                    height=2,
+                    best_price=30_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="antique_axe",
+                    name="古董斧头",
+                    short_name="斧",
+                    en_short_name="Axe",
+                    width=1,
+                    height=2,
+                    best_price=49_240,
+                    best_source=PriceSource.FLEA,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-01",
+        ),
+        mode="pve",
+    )
+
+    class _EdgeOcr(OcrEngine):
+        def __init__(self, txt: str, conf: float) -> None:
+            super().__init__(enabled=True)
+            self._t = txt
+            self._c = conf
+
+        def read_short_name(self, bgr_crop: np.ndarray, cols: int = 1, rows: int = 1, allow_det_fallback: bool = True):
+            return self._t, self._c
+
+    # 1) 1×2 Aquamari 滚动到底边仅露出 1×1，OCR 精准读出 "Aquamari" -> 必须找回！
+    pipe1 = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=_EdgeOcr("Aquamari", 0.96))
+    rec1, _, _, _ = pipe1._finalize_cell_recognition(
+        cell=GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1),
+        bgr_crop=np.zeros((63, 63, 3), dtype=np.uint8),
+        visual_cands=[],
+        allow_ocr=True,
+    )
+    assert rec1.item is not None and rec1.item.uid == "aquamari" and rec1.is_low_confidence is False
+
+    # 2) 1×2 古董斧头简称仅 1 个汉字 "斧" + 视觉佐证 -> 必须进入候选池并精准确认！
+    pipe2 = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=_EdgeOcr("斧", 0.92))
+    rec2, _, _, _ = pipe2._finalize_cell_recognition(
+        cell=GridCellBox(x=0, y=0, w=63, h=126, cols=1, rows=2),
+        bgr_crop=np.zeros((126, 63, 3), dtype=np.uint8),
+        visual_cands=[
+            VisualCandidate(
+                uid="antique_axe",
+                score=0.68,
+                color_score=0.68,
+                edge_score=0.68,
+                rotated=False,
+                has_visual_twin=False,
+                twin_uids=(),
+            )
+        ],
+        allow_ocr=True,
+    )
+    assert rec2.item is not None and rec2.item.uid == "antique_axe" and rec2.is_low_confidence is False
+
+
+
 
 
 

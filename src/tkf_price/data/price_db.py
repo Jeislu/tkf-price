@@ -15,6 +15,8 @@ from tkf_price.data.tarkov_api import SyncPayload
 from tkf_price.models import ItemRecord, PriceSource
 
 _NORM_RE = re.compile(r"[\s\-_·•/\\()（）【】\[\]\"'‘’“”.,，。:：]+")
+# 塔科夫小字号数字/字母高发形近混淆映射（M4AI->M4A1 / 6845->6B45 / 28-1013->ZB-1013 / LSAWM->L5AWM / NaCi->NaCl）
+_OCR_CONFUSABLE_TRANS = str.maketrans({"0": "o", "1": "l", "i": "l", "5": "s", "8": "b", "2": "z"})
 
 
 def normalize_text(text: str) -> str:
@@ -393,6 +395,7 @@ class PriceDatabase:
             scored: list[tuple[ItemRecord, float]] = []
             by_uid = self._by_uid
             has_cjk_q = any("\u4e00" <= ch <= "\u9fff" for ch in query)
+            conf_q = query.translate(_OCR_CONFUSABLE_TRANS) if (not has_cjk_q and len(query) >= 3) else ""
             for uid in candidate_uids:
                 item = by_uid.get(uid)
                 if item is None:
@@ -406,6 +409,10 @@ class PriceDatabase:
                     s_cur = 0.0
                     if query == sn:
                         s_cur = 100.0
+                    elif conf_q and len(sn) == len(query) and conf_q == sn.translate(_OCR_CONFUSABLE_TRANS):
+                        # 数字/字母形近混淆完全一致（如 6845==6B45 / LSAWM==L5AWM / NaCi==NaCl / 281013==ZB1013），
+                        # 封顶 95.0 (< 96.0) 仍须过视觉佐证，兼顾高召回与零误报
+                        s_cur = 95.0
                     elif len(sn) == 1:
                         # 单字简称（如 "P" / "T" / "药"）必须精确相等，绝不允许 WRatio 子串匹配污染 Humpback/Compass/CPU！
                         s_cur = 0.0

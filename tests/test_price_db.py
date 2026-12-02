@@ -364,3 +364,27 @@ def test_db_pass4_no_prefix_or_fn_poisoning(tmp_path: Path) -> None:
     assert legacy_db.has_bilingual_names() is False
 
 
+def test_db_ocr_confusable_exact_match_rescues_small_font_typos(tmp_path: Path) -> None:
+    """回归测试：6845->6B45 / LSAWM->L5AWM / NaCi->NaCl / 28-1013->ZB-1013 等形近字符以 95.0 (<96) 精准召回。"""
+    db = PriceDatabase(tmp_path / "confusable.db", mode="pve")
+    items = [
+        ItemRecord(uid="armor_6b45", name="6B45 防弹衣", short_name="6B45", en_short_name="6B45", width=3, height=4, best_price=108_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="key_zb1013", name="ZB-1013 钥匙", short_name="ZB-1013", en_short_name="ZB-1013", width=1, height=1, best_price=32_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="mag_l5", name="Lancer L5 AWM 弹匣", short_name="L5 AWM", en_short_name="L5 AWM", width=1, height=2, best_price=13_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="nacl", name="盐水溶液", short_name="NaCl", en_short_name="NaCl", width=1, height=1, best_price=98_000, best_source=PriceSource.FLEA),
+    ]
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
+        mode="pve",
+    )
+    uids = [it.uid for it in items]
+    for typo, expected_uid in [
+        ("6845", "armor_6b45"),
+        ("28-1013", "key_zb1013"),
+        ("LSAWM", "mag_l5"),
+        ("NaCi", "nacl"),
+    ]:
+        hits = db.match_short_name(typo, candidate_uids=uids, limit=1, min_score=90.0)
+        assert hits and hits[0][0].uid == expected_uid and hits[0][1] == 95.0, f"{typo} -> {hits}"
+
+
