@@ -81,7 +81,10 @@ def render_tags_on_bgr(
             )
 
         font_sz = max(10, int(round(display_cfg.base_font_size * scale)))
-        if tag.w <= int(72 * scale) and len(tag.price_text) >= 6:
+        is_inspect_card = bool(tag.detail_text) and tag.matched_via == "inspect_weapon"
+        if is_inspect_card:
+            font_sz = max(13, int(round((display_cfg.base_font_size + 4) * scale)))
+        elif tag.w <= int(72 * scale) and len(tag.price_text) >= 6:
             font_sz = max(8, int(round(font_sz * 0.76)))
         elif tag.w <= int(72 * scale) and len(tag.price_text) >= 5:
             font_sz = max(9, int(round(font_sz * 0.84)))
@@ -101,13 +104,27 @@ def render_tags_on_bgr(
         else:
             badge_w, badge_h, gap = 0, 0, 0
 
-        pad_x = max(1, int(round(2.0 * scale)))
-        pad_y = max(1, int(round(1.5 * scale)))
-        pill_w = pad_x * 2 + badge_w + gap + price_w
-        pill_h = max(price_h, badge_h) + pad_y * 2 + 2
+        pad_x = max(1, int(round((5.0 if is_inspect_card else 2.0) * scale)))
+        pad_y = max(1, int(round((3.0 if is_inspect_card else 1.5) * scale)))
+        detail_font = _load_cjk_font(max(10, int(round(10.5 * scale)))) if is_inspect_card else None
+        detail_w, detail_h, detail_gap = 0, 0, 0
+        title_suffix = " 整枪改配" if is_inspect_card else ""
+        suffix_w = 0
+        if is_inspect_card and detail_font is not None:
+            sb = draw.textbbox((0, 0), title_suffix, font=detail_font)
+            suffix_w = sb[2] - sb[0]
+            db_box = draw.textbbox((0, 0), tag.detail_text, font=detail_font)
+            detail_w = db_box[2] - db_box[0]
+            detail_h = db_box[3] - db_box[1]
+            detail_gap = max(2, int(round(3 * scale)))
+
+        line1_w = badge_w + gap + price_w + suffix_w
+        line1_h = max(price_h, badge_h)
+        pill_w = pad_x * 2 + max(line1_w, detail_w)
+        pill_h = line1_h + (detail_gap + detail_h if is_inspect_card else 0) + pad_y * 2 + 2
 
         # 若 1x1 格胶囊宽于 66% 格宽，二次微缩字号以保护右下角堆叠数量/耐久可读性
-        if tag.w <= int(72 * scale) and pill_w > int(tag.w * 0.66) and font_sz > 8:
+        if (not is_inspect_card) and tag.w <= int(72 * scale) and pill_w > int(tag.w * 0.66) and font_sz > 8:
             shrink = max(0.74, (tag.w * 0.66) / max(1.0, float(pill_w)))
             font_sz = max(8, int(round(font_sz * shrink)))
             price_font = _load_cjk_font(font_sz)
@@ -145,10 +162,11 @@ def render_tags_on_bgr(
         )
 
         cur_x = px + pad_x
+        line1_y = py + pad_y
         if has_badge:
             b_bg = flea_bg if tag.source == PriceSource.FLEA else trader_bg
             b_fg = flea_fg if tag.source == PriceSource.FLEA else trader_fg
-            by0 = py + (pill_h - badge_h) // 2
+            by0 = line1_y + (line1_h - badge_h) // 2 if is_inspect_card else py + (pill_h - badge_h) // 2
             draw.rounded_rectangle(
                 [cur_x, by0, cur_x + badge_w, by0 + badge_h],
                 radius=2,
@@ -166,12 +184,32 @@ def render_tags_on_bgr(
         p_col = low_fg if (tag.is_low_confidence and tag.price <= 0) else _tier_rgba(
             tag.tier, display_cfg, 200 if tag.is_low_confidence else 255
         )
+        text_y1 = (
+            line1_y + (line1_h - price_h) // 2 - pb[1]
+            if is_inspect_card
+            else py + (pill_h - price_h) // 2 - pb[1]
+        )
         draw.text(
-            (cur_x - pb[0], py + (pill_h - price_h) // 2 - pb[1]),
+            (cur_x - pb[0], text_y1),
             tag.price_text,
             font=price_font,
             fill=p_col,
         )
+        if is_inspect_card and detail_font is not None:
+            sb = draw.textbbox((0, 0), title_suffix, font=detail_font)
+            draw.text(
+                (cur_x + price_w - sb[0], line1_y + (line1_h - (sb[3] - sb[1])) // 2 - sb[1]),
+                title_suffix,
+                font=detail_font,
+                fill=(186, 230, 253, 230),
+            )
+            db_box = draw.textbbox((0, 0), tag.detail_text, font=detail_font)
+            draw.text(
+                (px + pad_x - db_box[0], line1_y + line1_h + detail_gap - db_box[1]),
+                tag.detail_text,
+                font=detail_font,
+                fill=(226, 232, 240, 235),
+            )
 
         if debug_boxes and tag.item_name:
             dbg_font = _load_cjk_font(max(9, int(round(9 * scale))))

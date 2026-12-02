@@ -73,15 +73,16 @@ def paint_overlay_tags(
             painter.drawRect(QRectF(tag.x + 0.5, tag.y + 0.5, tag.w - 1, tag.h - 1))
 
         # 动态微调字号，保证 1x1 格子绝不溢出且尽量避开右下角耐久/数量
-        base_px = max(9.0, display_cfg.base_font_size * scale)
-        if tag.w <= int(72 * scale) and len(tag.price_text) >= 5:
+        is_inspect_card = bool(tag.detail_text) and tag.matched_via == "inspect_weapon"
+        base_px = max(9.0, (display_cfg.base_font_size + (4.0 if is_inspect_card else 0.0)) * scale)
+        if not is_inspect_card and tag.w <= int(72 * scale) and len(tag.price_text) >= 5:
             base_px *= 0.78
-        elif tag.w <= int(72 * scale) and len(tag.price_text) >= 4:
+        elif not is_inspect_card and tag.w <= int(72 * scale) and len(tag.price_text) >= 4:
             base_px *= 0.86
 
         price_font = QFont(font_family)
         price_font.setPixelSize(int(round(base_px)))
-        price_font.setBold(tag.tier == ValueTier.RED or tag.tier == ValueTier.PURPLE)
+        price_font.setBold(is_inspect_card or tag.tier == ValueTier.RED or tag.tier == ValueTier.PURPLE)
         fm_price = QFontMetricsF(price_font)
 
         badge_font = QFont(font_family)
@@ -94,14 +95,31 @@ def paint_overlay_tags(
         gap = (2.0 * scale) if has_badge else 0.0
         price_w = fm_price.horizontalAdvance(tag.price_text)
 
-        pad_x = 2.0 * scale
-        pad_y = 1.5 * scale
+        pad_x = (5.0 if is_inspect_card else 2.0) * scale
+        pad_y = (3.0 if is_inspect_card else 1.5) * scale
         text_h = max(fm_price.height(), fm_badge.height())
-        pill_w = pad_x * 2 + badge_w + gap + price_w
-        pill_h = text_h + pad_y * 2
+        detail_font: QFont | None = None
+        fm_detail: QFontMetricsF | None = None
+        detail_w = 0.0
+        detail_h = 0.0
+        detail_gap = 0.0
+        title_suffix = " 整枪改配" if is_inspect_card else ""
+        suffix_w = 0.0
+        if is_inspect_card:
+            detail_font = QFont(font_family)
+            detail_font.setPixelSize(max(10, int(round(10.5 * scale))))
+            fm_detail = QFontMetricsF(detail_font)
+            suffix_w = fm_detail.horizontalAdvance(title_suffix)
+            detail_w = fm_detail.horizontalAdvance(tag.detail_text)
+            detail_h = fm_detail.height()
+            detail_gap = 2.5 * scale
+
+        line1_w = badge_w + gap + price_w + suffix_w
+        pill_w = pad_x * 2 + max(line1_w, detail_w)
+        pill_h = text_h + (detail_gap + detail_h if is_inspect_card else 0.0) + pad_y * 2
 
         # 若 1x1 格胶囊宽于 66% 格宽，二次微缩字号以保护右下角耐久/数量可读性
-        if tag.w <= int(72 * scale) and pill_w > tag.w * 0.66 and base_px > 8.5:
+        if (not is_inspect_card) and tag.w <= int(72 * scale) and pill_w > tag.w * 0.66 and base_px > 8.5:
             shrink = max(0.74, (tag.w * 0.66) / max(1.0, pill_w))
             base_px = max(8.0, base_px * shrink)
             price_font.setPixelSize(int(round(base_px)))
@@ -146,9 +164,15 @@ def paint_overlay_tags(
         painter.drawPath(path)
 
         cur_x = px + pad_x
+        line1_y = py + pad_y
         if has_badge:
-            badge_h = pill_h - 3.0 * scale
-            badge_rect = QRectF(cur_x, py + (pill_h - badge_h) / 2.0, badge_w, badge_h)
+            badge_h = (text_h if is_inspect_card else pill_h) - 3.0 * scale
+            badge_y0 = (
+                line1_y + (text_h - badge_h) / 2.0
+                if is_inspect_card
+                else py + (pill_h - badge_h) / 2.0
+            )
+            badge_rect = QRectF(cur_x, badge_y0, badge_w, badge_h)
             b_bg = flea_bg if tag.source == PriceSource.FLEA else trader_bg
             b_fg = flea_fg if tag.source == PriceSource.FLEA else trader_fg
             if tag.is_low_confidence:
@@ -169,8 +193,21 @@ def paint_overlay_tags(
         if tag.is_low_confidence and tag.price > 0:
             p_color = QColor(p_color.red(), p_color.green(), p_color.blue(), 195)
         painter.setPen(p_color)
-        baseline_y = py + (pill_h - fm_price.height()) / 2.0 + fm_price.ascent()
+        baseline_y = (
+            line1_y + (text_h - fm_price.height()) / 2.0 + fm_price.ascent()
+            if is_inspect_card
+            else py + (pill_h - fm_price.height()) / 2.0 + fm_price.ascent()
+        )
         painter.drawText(QPointF(cur_x, baseline_y), tag.price_text)
+
+        if is_inspect_card and detail_font is not None and fm_detail is not None:
+            painter.setFont(detail_font)
+            painter.setPen(QColor(186, 230, 253, 230))
+            suf_y = line1_y + (text_h - fm_detail.height()) / 2.0 + fm_detail.ascent()
+            painter.drawText(QPointF(cur_x + price_w, suf_y), title_suffix)
+            painter.setPen(QColor(226, 232, 240, 235))
+            det_y = line1_y + text_h + detail_gap + fm_detail.ascent()
+            painter.drawText(QPointF(px + pad_x, det_y), tag.detail_text)
 
         if debug_boxes and tag.item_name:
             dbg_font = QFont(font_family)

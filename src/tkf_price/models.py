@@ -69,10 +69,43 @@ class RecognitionResult:
     item: ItemRecord | None
     confidence: float
     is_low_confidence: bool
-    matched_via: str  # "icon" | "icon+ocr" | "hover_ocr" | "cache" | "unknown"
+    matched_via: str  # "icon" | "icon+ocr" | "hover_ocr" | "inspect_weapon" | "inspect_mod" | "inspect_item" | "cache" | "unknown"
     ocr_text: str = ""
     stack_count: int = 1
     ocr_conf: float = 0.0
+    override_price: int = 0  # >0 时覆盖单品价（用于武器检视窗完整改配总价）
+    detail_text: str = ""  # 可选紧凑明细副标题（如 "含12配件: TANGO6T 3.3万 · SLX68 2.3万"）
+
+
+@dataclass(slots=True)
+class InspectModEntry:
+    """武器检视窗口中识别出的单个已安装配件及其价格。"""
+
+    x: int
+    y: int
+    w: int
+    h: int
+    item: ItemRecord
+    price: int
+    confidence: float
+    ocr_text: str = ""
+
+
+@dataclass(slots=True)
+class InspectWindowSummary:
+    """物品/武器检视窗口的完整结构化估价结果。"""
+
+    x: int
+    y: int
+    w: int
+    h: int
+    is_weapon: bool
+    title_text: str
+    base_item: ItemRecord
+    base_price: int
+    mods: list[InspectModEntry]
+    total_price: int
+    detail_text: str = ""
 
 
 @dataclass(slots=True)
@@ -96,3 +129,4 @@ class OverlayTag:
     unit_price: int = 0
     anchor: str = "bottom_left"  # "bottom_left" | "top"（堆叠物品在格子头顶展示）
     is_weapon_base_estimate: bool = False  # 整枪未展开配件检视时标记为 ">基础价格" 下界估算
+    detail_text: str = ""  # 武器检视窗完整改配估价明细副标题（普通格为空）

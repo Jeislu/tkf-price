@@ -279,6 +279,8 @@ class DeepVisualIndex:
         self.buckets = buckets
         self.equip_bucket = equip_bucket
         self.embedder = embedder
+        self._uid_vec_cache: dict[str, np.ndarray] | None = None
+        self._uid_vec_lock = threading.Lock()
 
     @property
     def enabled(self) -> bool:
@@ -528,6 +530,54 @@ class DeepVisualIndex:
                 best = max(best, float(self.equip_bucket.embeddings[self.equip_bucket.uid_to_idx[uid]] @ q_norm))
             if best >= 0.0:
                 out[uid] = best
+        return out
+
+    def _get_uid_vec_map(self) -> dict[str, np.ndarray]:
+        """线程安全懒构建跨尺寸 UID -> DINOv2 向量映射（供武器检视窗 1×1 等比缩放配件槽复用）。"""
+        cached = self._uid_vec_cache
+        if cached is not None:
+            return cached
+        with self._uid_vec_lock:
+            if self._uid_vec_cache is not None:
+                return self._uid_vec_cache
+            vec_map: dict[str, np.ndarray] = {}
+            for bucket in self.buckets.values():
+                for i, uid in enumerate(bucket.uids):
+                    if uid not in vec_map:
+                        vec_map[uid] = bucket.embeddings[i]
+            if self.equip_bucket is not None:
+                for i, uid in enumerate(self.equip_bucket.uids):
+                    if uid not in vec_map:
+                        vec_map[uid] = self.equip_bucket.embeddings[i]
+            self._uid_vec_cache = vec_map
+            return vec_map
+
+    def embed_bgr_crops(self, bgr_crops: list[np.ndarray], batch_size: int = 32) -> np.ndarray:
+        """批量编码任意一组 BGR 裁剪块为 L2 归一化 DINOv2 向量。"""
+        if not bgr_crops or not self.enabled or self.embedder is None:
+            return np.zeros((len(bgr_crops), DINOV2_EMBED_DIM), dtype=np.float32)
+        if self.embedder._ensure_loaded() is None:
+            return np.zeros((len(bgr_crops), DINOV2_EMBED_DIM), dtype=np.float32)
+        return self.embedder.embed_bgr_batch(bgr_crops, batch_size=batch_size)
+
+    def score_any_uids_from_vec(
+        self,
+        q_vec: np.ndarray | None,
+        uids: list[str],
+    ) -> dict[str, float]:
+        """跨尺寸纯内存 0.01ms 点积：比较 1×1 配件槽查询向量与任意占格物品的等比信箱 DINOv2 向量。"""
+        if q_vec is None or not uids or not self.enabled:
+            return {}
+        if float(np.linalg.norm(q_vec)) < 1e-6:
+            return {}
+        vec_map = self._get_uid_vec_map()
+        out: dict[str, float] = {}
+        for uid in uids:
+            v = vec_map.get(uid)
+            if v is not None:
+                sc = float(v @ q_vec)
+                if sc >= 0.0:
+                    out[uid] = sc
         return out
 
 

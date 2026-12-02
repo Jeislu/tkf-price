@@ -116,8 +116,12 @@ def build_overlay_tag(
         return None
 
     qty = max(1, int(result.stack_count))
-    unit_price = max(0, int(item.best_price))
-    total_price = unit_price * qty
+    if result.override_price > 0:
+        unit_price = int(result.override_price)
+        total_price = unit_price
+    else:
+        unit_price = max(0, int(item.best_price))
+        total_price = unit_price * qty
     if total_price < display_cfg.min_display_price:
         return None
 
@@ -195,4 +199,5 @@ def build_overlay_tag(
         unit_price=unit_price,
         anchor=anchor,
         is_weapon_base_estimate=is_weapon_base_estimate,
+        detail_text=result.detail_text,
     )

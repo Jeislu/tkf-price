@@ -1171,3 +1171,59 @@ class OcrEngine:
             return None
         bx, by, bw, bh = best_box
         return roi[by : by + bh, bx : bx + bw]
+
+    def read_inspect_title(self, bgr_crop: np.ndarray) -> tuple[str, float]:
+        """读取物品/武器检视窗标题栏或子分类行文本（自动 2× 放大并使用 PP-OCRv4+v5 精读）。"""
+        if not self.enabled or bgr_crop is None or bgr_crop.size == 0:
+            return "", 0.0
+        h, w = bgr_crop.shape[:2]
+        if h < 8 or w < 24:
+            return "", 0.0
+        scale = 2.0 if h < 34 else 1.5
+        up = cv2.resize(bgr_crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        lines = self._run_ocr(up)
+        if lines:
+            # 过滤明显噪点并按从左到右拼接同一标题行
+            valid = [ln for ln in lines if ln[1].strip() and float(ln[2]) >= 0.45]
+            if valid:
+                valid.sort(key=lambda ln: min(p[0] for p in ln[0]) if ln[0] else 0.0)
+                text = " ".join(ln[1].strip() for ln in valid).strip()
+                conf = float(sum(float(ln[2]) for ln in valid) / len(valid))
+                if len(text) >= 2:
+                    return text, conf
+        # 兜底单行 rec-only（应对超窄标题栏）
+        new_w = max(48, int(round(w * (40.0 / max(1, h)))))
+        up_line = cv2.resize(bgr_crop, (new_w, 40), interpolation=cv2.INTER_CUBIC)
+        t_rec, c_rec = self._run_rec_only(up_line)
+        return (t_rec.strip(), float(c_rec)) if len(t_rec.strip()) >= 2 else ("", 0.0)
+
+    def read_mag_capacity(self, bgr_crop: np.ndarray) -> int:
+        """读取武器检视窗弹匣槽右下角 '16/20'、'0/50'、'7/30' 文本中的弹匣最大容量（如 20/30/50），失败返回 0。"""
+        if not self.enabled or bgr_crop is None or bgr_crop.size == 0:
+            return 0
+        h, w = bgr_crop.shape[:2]
+        if h < 32 or w < 32:
+            return 0
+        corner = bgr_crop[int(h * 0.64) : h - 1, int(w * 0.25) : w - 1]
+        if corner.size == 0:
+            return 0
+        gray = cv2.cvtColor(corner, cv2.COLOR_BGR2GRAY)
+        if float(np.mean(gray > 145)) < 0.012:
+            return 0
+        up = cv2.resize(corner, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+        t_rec, c_rec = self._run_rec_only(up)
+        if c_rec >= 0.55 and "/" in t_rec:
+            m = re.search(r"/\s*(\d{1,3})", t_rec)
+            if m:
+                cap = int(m.group(1))
+                if 4 <= cap <= 120:
+                    return cap
+        lines = self._run_ocr(up)
+        for _, txt, cf in lines:
+            if cf >= 0.50 and "/" in txt:
+                m = re.search(r"/\s*(\d{1,3})", txt)
+                if m:
+                    cap = int(m.group(1))
+                    if 4 <= cap <= 120:
+                        return cap
+        return 0

@@ -107,6 +107,7 @@ class _DbSnapshot:
     match_short_cache: dict[tuple[object, ...], list[tuple[ItemRecord, float]]]
     armband_uids: tuple[str, ...]
     armband_short_norms: frozenset[str]
+    mod_uids: tuple[str, ...]
 
 
 class PriceDatabase:
@@ -133,6 +134,7 @@ class PriceDatabase:
             match_short_cache={},
             armband_uids=(),
             armband_short_norms=frozenset(),
+            mod_uids=(),
         )
         # 兼容外部直接读取旧属性名（单向镜像，主路径统一原子读取 self._snap）
         self._by_uid = self._snap.by_uid
@@ -366,6 +368,9 @@ class PriceDatabase:
 
         armband_uid_list: list[str] = []
         armband_sn_set: set[str] = set()
+        mod_uid_list: list[str] = []
+        _mod_tag_set = ("mods", "pistolGrip", "suppressor", "ammo")
+        _mod_excl_set = ("ammoBox", "gun", "preset")
         for it in by_uid.values():
             if "臂带" in it.name or "armband" in it.en_name.lower():
                 armband_uid_list.append(it.uid)
@@ -373,6 +378,8 @@ class PriceDatabase:
                     ns = normalize_text(raw_sn)
                     if ns:
                         armband_sn_set.add(ns)
+            if any(t in _mod_tag_set for t in it.tags) and not any(t in _mod_excl_set for t in it.tags):
+                mod_uid_list.append(it.uid)
 
         snap = _DbSnapshot(
             mode=target_mode,
@@ -390,6 +397,7 @@ class PriceDatabase:
             match_short_cache={},
             armband_uids=tuple(armband_uid_list),
             armband_short_norms=frozenset(armband_sn_set),
+            mod_uids=tuple(mod_uid_list),
         )
 
         # 单引用原子切换整个不可变快照（杜绝跨线程撕裂读与 PvP/PvE 切模式缓存投毒！）
@@ -484,6 +492,10 @@ class PriceDatabase:
     def armband_short_norms(self) -> frozenset[str]:
         """返回库中全部臂带类物品的归一化简称集合。"""
         return self._snap.armband_short_norms
+
+    def mod_candidate_uids(self) -> tuple[str, ...]:
+        """返回库中全部跨尺寸武器配件与单发弹药 UID 元组（供武器检视窗 1×1 配件槽检索，排除整枪/预设/弹药包）。"""
+        return self._snap.mod_uids
 
     @staticmethod
     def _canonical_rank(item: ItemRecord) -> tuple[int, int, int]:

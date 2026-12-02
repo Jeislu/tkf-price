@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -15,11 +15,18 @@ from tkf_price.data.deep_embedder import DeepVisualIndex
 from tkf_price.data.icon_index import IconIndex, VisualCandidate
 from tkf_price.data.price_db import PriceDatabase, normalize_text
 from tkf_price.data.pricing import build_overlay_tag
-from tkf_price.models import GridCellBox, ItemRecord, OverlayTag, RecognitionResult
+from tkf_price.models import (
+    GridCellBox,
+    InspectWindowSummary,
+    ItemRecord,
+    OverlayTag,
+    RecognitionResult,
+)
 from tkf_price.vision.frame_cache import CellFrameCache
 from tkf_price.vision.grid_detector import GridDetectionOutput, GridDetector
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.state_detector import InventoryStateDetector
+from tkf_price.vision.weapon_inspector import WeaponInspector
 from tkf_price.vision.yolo_detector import (
     YOLO_MODEL_FILENAME,
     YoloDetectionResult,
@@ -38,6 +45,7 @@ class FrameOutput:
     tags: list[OverlayTag]
     results: list[RecognitionResult]
     elapsed_ms: float
+    inspect_summaries: list[InspectWindowSummary] = field(default_factory=list)
 
 
 class HybridVisionPipeline:
@@ -72,6 +80,11 @@ class HybridVisionPipeline:
             cand_yolo = YoloGridDetector(yolo_model_path)
             self.yolo_detector = cand_yolo if cand_yolo.available else None
         self._last_yolo_out: YoloDetectionResult | None = None
+        self.weapon_inspector = WeaponInspector(
+            db=self.db,
+            ocr=self.ocr,
+            deep_index=self.deep_index,
+        )
         self.cache = CellFrameCache(
             stable_frames_required=cfg.vision.stable_frames_required,
         )
@@ -554,6 +567,7 @@ class HybridVisionPipeline:
 
         grid_out = self.grid_detector.detect(bgr_frame)
         # Phase 2：纯 ONNX 合成训练 YOLO11n（~38ms）与经典亚像素网格混合融合（拆并框 / 修切框 / 补漏框 / 屏蔽检视窗）
+        yolo_out: YoloDetectionResult | None = None
         if (
             self.yolo_detector is not None
             and self.yolo_detector.available
@@ -564,15 +578,69 @@ class HybridVisionPipeline:
             self._last_yolo_out = yolo_out
             grid_out = self.grid_detector.fuse_with_yolo(bgr_frame, grid_out, yolo_out)
         self._active_cell_px = float(grid_out.cell_px)
+
+        # Phase 3：先执行检视窗混合定位与标题核验（YOLO + 经典红 [X] 双通道，无检视窗时仅 ~1.5ms）；
+        # 仅用通过真实标题核验的检视窗（+ YOLO 高置信检视窗）屏蔽跨骑/内部普通网格格，绝不因随机红斑误删仓库物品！
+        inspect_summaries: list[InspectWindowSummary] = []
+        inspect_results: list[RecognitionResult] = []
+        confirmed_inspect_boxes: list[tuple[int, int, int, int]] = []
+        if fh >= 640 and fw >= 1000 and self.ocr.enabled:
+            det_inspect_wins = self.weapon_inspector.detect_inspect_windows(
+                bgr_frame,
+                grid_out.cell_px,
+                yolo_inspects=yolo_out.inspects if yolo_out is not None else None,
+            )
+            if det_inspect_wins:
+                outside_grid_cnt = sum(
+                    1
+                    for cell in grid_out.items
+                    if not any(
+                        max(0, min(cell.x + cell.w, iw.x + iw.w) - max(cell.x, iw.x))
+                        * max(0, min(cell.y + cell.h, iw.y + iw.h) - max(cell.y, iw.y))
+                        / max(1, cell.w * cell.h)
+                        >= 0.15
+                        for iw in det_inspect_wins
+                    )
+                )
+                inspect_budget_s = (
+                    (budget_ms - 250.0) / 1000.0
+                    if outside_grid_cnt <= 5
+                    else min(1.50, (budget_ms - 650.0) / 1000.0)
+                )
+                inspect_summaries, inspect_results = self.weapon_inspector.inspect_windows(
+                    bgr_frame=bgr_frame,
+                    cell_px=grid_out.cell_px,
+                    windows=det_inspect_wins,
+                    deadline_ts=t0 + max(0.35, inspect_budget_s),
+                    deep_index=self.deep_index,
+                )
+                for s in inspect_summaries:
+                    confirmed_inspect_boxes.append((s.x, s.y, s.w, s.h))
+            if yolo_out is not None:
+                cpx_chk = self.weapon_inspector.resolve_inspect_cpx(grid_out.cell_px, fh)
+                for ib in yolo_out.inspects:
+                    if ib.conf >= 0.55 and ib.w >= int(round(cpx_chk * 5.0)) and ib.h >= int(round(cpx_chk * 4.5)):
+                        confirmed_inspect_boxes.append((ib.x, ib.y, ib.w, ib.h))
+
         valid_cells: list[tuple[GridCellBox, np.ndarray]] = []
         for cell in grid_out.items:
             x0, y0 = max(0, cell.x), max(0, cell.y)
             x1, y1 = min(fw, cell.x + cell.w), min(fh, cell.y + cell.h)
             if x1 - x0 < 12 or y1 - y0 < 12:
                 continue
+            if confirmed_inspect_boxes:
+                c_area = max(1, (x1 - x0) * (y1 - y0))
+                if any(
+                    max(0, min(x1, ix + iw) - max(x0, ix))
+                    * max(0, min(y1, iy + ih) - max(y0, iy))
+                    / c_area
+                    >= 0.15
+                    for ix, iy, iw, ih in confirmed_inspect_boxes
+                ):
+                    continue
             valid_cells.append((cell, bgr_frame[y0:y1, x0:x1]))
 
-        if not valid_cells:
+        if not valid_cells and not inspect_summaries:
             return FrameOutput(
                 inventory_open=False,
                 cell_px=grid_out.cell_px,
@@ -585,11 +653,15 @@ class HybridVisionPipeline:
         deep_index = self.deep_index
         equip_x_limit = int(round(fw * 0.62))
 
-        # 1) 全量平移容错像素匹配（~60~100ms）
-        batch_visual = icon_index.match_batch(
-            [(crop, cell.cols, cell.rows) for cell, crop in valid_cells],
-            top_k=10,
-            check_rotation=True,
+        # 1) 全量平移容错像素匹配（~60~100ms，无普通网格格但有检视窗时直接跳过）
+        batch_visual = (
+            icon_index.match_batch(
+                [(crop, cell.cols, cell.rows) for cell, crop in valid_cells],
+                top_k=10,
+                check_rotation=True,
+            )
+            if valid_cells
+            else []
         )
 
         # 2) Wave 1（像素 + 极速 rec-only 先行）：在 ~0.5s 内直接锁定 80%~88% 清晰物品，
@@ -1100,6 +1172,8 @@ class HybridVisionPipeline:
                     rec.stack_count = stk_val
 
         final_results: list[RecognitionResult] = results
+        if inspect_results:
+            final_results.extend(inspect_results)
 
         # 3) 若玩家把鼠标停在某件特殊改枪/未知物品上按 F2，同步执行一次悬停 Tooltip 全名精查转正
         if cursor_pos is not None and (time.perf_counter() - t0) * 1000.0 < (budget_ms - 20.0):
@@ -1124,6 +1198,7 @@ class HybridVisionPipeline:
             tags=tags,
             results=final_results,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            inspect_summaries=inspect_summaries,
         )
 
     def refine_locked_output_on_hover(
@@ -1548,7 +1623,8 @@ class HybridVisionPipeline:
                         deep_index=deep_index,
                     )
                     if det_fused is not None and (
-                        fused is None
+                        det_fused.matched_via in ("slot_blocked", "ambiguous_twin")
+                        or fused is None
                         or (fused.item is not None and fused.item.best_price == 0 and det_fused.item is not None and det_fused.item.best_price > 0)
                         or (not det_fused.is_low_confidence and fused.is_low_confidence)
                         or det_fused.confidence > fused.confidence
@@ -1562,6 +1638,7 @@ class HybridVisionPipeline:
                 allow_enhanced_ocr
                 and (not skip_det_for_dogtag)
                 and (fused is None or fused.is_low_confidence)
+                and (fused is None or fused.matched_via not in ("slot_blocked", "ambiguous_twin"))
                 and hasattr(self.ocr, "read_short_name_enhanced")
             ):
                 enh_text, enh_conf = self.ocr.read_short_name_enhanced(

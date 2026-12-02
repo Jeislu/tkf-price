@@ -2442,6 +2442,288 @@ def test_phase2_1_inspect_straddle_and_ambiguous_twin_guards(tmp_path: Path) -> 
     assert res_key_low is None or res_key_low.is_low_confidence is True
 
 
+def test_phase3_weapon_inspector_pricing_caliber_mag_and_rendering(tmp_path: Path) -> None:
+    """Phase 3 武器检视窗完整改配估价与单品检视精查回归测试：
+    1) matched_via=='inspect_weapon' 展示精确改配总价（无 '>' 前缀）并按改配总价重新划分 RPG 价值档位；
+    2) 维修弹窗 ('修复: ...') 与超短乱码标题 ('fb') 必须拦截，空槽占位标签 ('基座'/'战术配件'/'???') 必须剔除；
+    3) 口径一致性 (.366TKM vs 7.62x39)、尺寸数字一致性 (5" vs 6")、弹匣容量读取 (/20 vs /25) 与膛内单发弹跳过均须精准生效；
+    4) 渲染器 annotator 渲染双行整枪改配汇总卡片零异常。
+    """
+    from tkf_price.data.pricing import build_overlay_tag
+    from tkf_price.models import GridCellBox, RecognitionResult, ValueTier
+    from tkf_price.overlay.annotator import render_tags_on_bgr
+    from tkf_price.vision.weapon_inspector import WeaponInspector
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "p3_winsp.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="vec45_gun",
+                    name="TDI KRISS Vector Gen.2 .45 ACP 冲锋枪",
+                    short_name="Vector .45",
+                    en_name="TDI KRISS Vector Gen.2 .45 ACP submachine gun",
+                    en_short_name="Vector .45",
+                    tags=["gun", "wearable"],
+                    slots=4,
+                    width=2,
+                    height=2,
+                    flea_price=61_671,
+                    trader_price_rub=14_242,
+                    base_price=31_650,
+                    best_price=61_671,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="vec45_5in",
+                    name="5 英寸 KRISS Vector 枪管 .45 ACP",
+                    short_name='Vector .45 5"',
+                    en_name="KRISS Vector .45 ACP 5 inch barrel",
+                    en_short_name='Vector .45 5"',
+                    tags=["mods"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=11_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="vec45_6in",
+                    name="6 英寸 KRISS Vector 枪管 .45 ACP",
+                    short_name='Vector .45 6"',
+                    en_name="KRISS Vector .45 ACP 6 inch barrel",
+                    en_short_name='Vector .45 6"',
+                    tags=["mods"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=59_871,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="l7awm_20",
+                    name="Lancer L7AWM 7.62x51 AR-10 20发弹匣",
+                    short_name="L7AWM",
+                    en_name="AR-10 7.62x51 Lancer L7AWM 20-round magazine",
+                    en_short_name="L7AWM",
+                    tags=["mods"],
+                    slots=2,
+                    width=1,
+                    height=2,
+                    best_price=7_080,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="l7awm_25",
+                    name="Lancer L7AWM 7.62x51 AR-10 25发弹匣",
+                    short_name="L7AWM",
+                    en_name="AR-10 7.62x51 Lancer L7AWM 25-round magazine",
+                    en_short_name="L7AWM",
+                    tags=["mods"],
+                    slots=2,
+                    width=1,
+                    height=2,
+                    best_price=41_479,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="r43_366",
+                    name="Rotor 43 .366TKM 消音器",
+                    short_name="Rotor43 .366TKM",
+                    en_short_name="R43 .366TKM",
+                    tags=["mods", "suppressor"],
+                    slots=2,
+                    width=2,
+                    height=1,
+                    best_price=17_560,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="r43_762",
+                    name="Rotor 43 7.62x39 消音器",
+                    short_name="Rotor43 7.62x39",
+                    en_short_name="R43 7.62x39",
+                    tags=["mods", "suppressor"],
+                    slots=2,
+                    width=2,
+                    height=1,
+                    best_price=117_639,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="fmj_round",
+                    name="6.8x51mm SIG FMJ",
+                    short_name="FMJ",
+                    en_short_name="FMJ",
+                    tags=["ammo"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    stack_max_size=60,
+                    best_price=1_200,
+                    best_source=PriceSource.TRADER,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-02",
+        ),
+        mode="pve",
+    )
+
+    class _FakeMagOcr(OcrEngine):
+        def __init__(self) -> None:
+            super().__init__(enabled=True)
+
+        def read_mag_capacity(self, bgr_crop: np.ndarray) -> int:
+            return 20
+
+    wi = WeaponInspector(db=db, ocr=_FakeMagOcr(), deep_index=None)
+    # 1) 标题匹配与拦截：中文/英文/前缀/后缀有效；短乱码 'fb' 必须拦截
+    it_vec, sc_vec = wi._match_inspect_title("TDI KRISS Vector Gen.2 .45 ACP submachinegun vt1", prefer_weapon=True)
+    assert it_vec is not None and it_vec.uid == "vec45_gun" and sc_vec >= 80.0
+    it_bad, sc_bad = wi._match_inspect_title("fb", prefer_weapon=False)
+    assert it_bad is None and sc_bad == 0.0
+
+    # 2) 空槽占位标签过滤
+    bright_slot = np.full((64, 64, 3), 90, dtype=np.uint8)
+    for empty_lbl in ("基座", "战术配件", "枪膛", "瞄准镜", "???", "Mount"):
+        assert wi._is_candidate_populated_slot(empty_lbl, bright_slot) is False
+    assert wi._is_candidate_populated_slot("SLX68", bright_slot) is True
+
+    # 3) 尺寸数字一致性 (5" vs 6")、口径一致性 (.366TKM vs 7.62x39)、弹匣容量 (/20 vs /25) 与单发弹跳过
+    mod_uids = db.mod_candidate_uids()
+    mod_items = [it for u in mod_uids if (it := db.get(u)) is not None]
+    m_barrel = wi._match_single_mod_slot(
+        0, 0, 64, 64, bright_slot, 'Vector5"', 0.95, None, mod_uids, mod_items, {".45"}, {"vector"}
+    )
+    assert m_barrel is not None and m_barrel.item.uid == "vec45_5in" and m_barrel.price == 11_000
+
+    m_sup = wi._match_single_mod_slot(
+        0, 0, 64, 64, bright_slot, "Rotor43.3", 0.95, None, mod_uids, mod_items, {".366"}, {"vpo"}
+    )
+    assert m_sup is not None and m_sup.item.uid == "r43_366" and m_sup.price == 17_560
+
+    m_mag = wi._match_single_mod_slot(
+        0, 0, 64, 64, bright_slot, "LFAWM", 0.96, None, mod_uids, mod_items, {"6.8x51"}, {"spear"}
+    )
+    assert m_mag is not None and m_mag.item.uid == "l7awm_20" and m_mag.price == 7_080
+
+    m_ammo = wi._match_single_mod_slot(
+        0, 0, 64, 64, bright_slot, "FMJ", 0.97, None, mod_uids, mod_items, {"6.8x51"}, {"spear"}
+    )
+    assert m_ammo is None
+
+    # 4) inspect_weapon 精确总价（无 '>'）与双行汇总卡片渲染验证
+    gun_item = db.get("vec45_gun")
+    assert gun_item is not None
+    rec_grid = RecognitionResult(
+        cell=GridCellBox(100, 100, 126, 126, 2, 2),
+        item=gun_item,
+        confidence=0.95,
+        is_low_confidence=False,
+        matched_via="icon+ocr",
+    )
+    tag_grid = build_overlay_tag(rec_grid, cfg.display)
+    assert tag_grid is not None and tag_grid.is_weapon_base_estimate is True and tag_grid.price_text.startswith(">")
+
+    rec_winsp = RecognitionResult(
+        cell=GridCellBox(200, 120, 560, 200, 6, 3),
+        item=gun_item,
+        confidence=0.97,
+        is_low_confidence=False,
+        matched_via="inspect_weapon",
+        override_price=259_017,
+        detail_text="含13配件: Shift 4.2万 · Omega 45k 3.2万",
+    )
+    tag_winsp = build_overlay_tag(rec_winsp, cfg.display)
+    assert tag_winsp is not None
+    assert tag_winsp.is_weapon_base_estimate is False
+    assert tag_winsp.price_text == "25.9万"
+    assert tag_winsp.tier == ValueTier.PURPLE
+    assert tag_winsp.detail_text.startswith("含13配件")
+
+    canvas = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    rendered = render_tags_on_bgr(canvas, [tag_grid, tag_winsp], cfg.display, cell_px=63.0, debug_boxes=True)
+    assert rendered.shape == canvas.shape
+
+    # 5) 检视窗 UI 特征门控：无重量/无分类面包屑/无检视前缀的容器弹窗 ('医疗箱') 必须被拒绝，防误吞仓库格
+    from tkf_price.vision.weapon_inspector import DetectedInspectWindow
+
+    class _ContainerOcr(OcrEngine):
+        def __init__(self) -> None:
+            super().__init__(enabled=True)
+            self._calls = 0
+
+        def read_inspect_title(self, bgr_crop: np.ndarray) -> tuple[str, float]:
+            self._calls += 1
+            return ("医疗箱", 0.98) if self._calls == 1 else ("", 0.0)
+
+    wi_cont = WeaponInspector(db=db, ocr=_ContainerOcr(), deep_index=None)
+    s_none, r_none = wi_cont._inspect_single_window(
+        canvas, DetectedInspectWindow(100, 100, 640, 500, 24, "classical", 0.8), cpx=63.0
+    )
+    assert s_none is None and r_none == []
+
+    # 6) Phase 3.1 护栏：
+    # (a) 相对画面高度格距约束（防 720p 下漂移格距 71.0 漏槽，同时 1080p/2K 实测格距原样保留）
+    assert WeaponInspector.resolve_inspect_cpx(71.0, 720) == 42.0
+    assert WeaponInspector.resolve_inspect_cpx(63.5, 1080) == 63.5
+    assert WeaponInspector.resolve_inspect_cpx(85.5, 1440) == 85.5
+
+    # (b) len(mods) < 2 必须走 inspect_weapon_base 保留 '>' 前缀与空副标题，绝不展示矛盾 '整枪改配'
+    rec_base_only = RecognitionResult(
+        cell=GridCellBox(200, 120, 560, 200, 6, 3),
+        item=gun_item,
+        confidence=0.95,
+        is_low_confidence=False,
+        matched_via="inspect_weapon_base",
+        override_price=61_671,
+        detail_text="",
+    )
+    tag_base_only = build_overlay_tag(rec_base_only, cfg.display)
+    assert tag_base_only is not None
+    assert tag_base_only.is_weapon_base_estimate is True
+    assert tag_base_only.price_text == ">6.2万"
+    assert tag_base_only.detail_text == ""
+
+    # (c) token_set_ratio 短候选长度折算：'MCX/MPX' 绝不可高分误配短简称 'MCX' 握把！
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="mcx_grip",
+                    name="MCX 手枪式握把",
+                    short_name="MCX",
+                    en_short_name="MCX",
+                    tags=["mods", "pistolGrip"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=3_500,
+                    best_source=PriceSource.TRADER,
+                )
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-02",
+        ),
+        mode="pve",
+    )
+    mcx_uids = db.mod_candidate_uids()
+    mcx_items = [it for u in mcx_uids if (it := db.get(u)) is not None]
+    m_mcx = wi._match_single_mod_slot(
+        0, 0, 64, 64, bright_slot, "MCX/MPX", 0.96, None, mcx_uids, mcx_items, {"6.8x51"}, {"spear"}
+    )
+    assert m_mcx is None
+
+
+
+
+
 
 
 
