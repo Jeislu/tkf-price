@@ -49,27 +49,46 @@ _SHORTNAME_OCR_FIXES: dict[str, str] = {
     "NRG饮": "NRG饮料",
     "NRC饮料": "NRG饮料",
     "上机屋": "上机匣",
+    "拾南针": "指南针",
+    "癌疫面罩": "瘟疫面罩",
+    "弹药药箱": "弹药箱",
+    "细带": "绷带",
+    "微章": "徽章",
     "ComTacV1": "ComTac VI",
     "ComTacVl": "ComTac VI",
     "IFAI": "IFAK",
     "Aityn": "Altyn",
     "Salga": "Saiga",
     "laska": "Maska",
+    "RGO-5": "RGD-5",
+    "SV=98": "SV-98",
 }
 
 
 class OcrEngine:
-    """延迟初始化且支持后台预热的 RapidOCR 封装（纯 CPU ONNX，线程安全）。"""
+    """延迟初始化且支持后台预热的 RapidOCR 封装（PP-OCRv5 识别 + PP-OCRv4 暗底检测，线程安全 + DirectML 自动 CPU 降级）。"""
 
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True, rec_model_type: str = "mobile") -> None:
         self.enabled = enabled
+        self.rec_model_type = rec_model_type
         self._engine: Any = None
+        self._is_v3_api: bool = False
         self._init_failed = False
         self._init_lock = threading.Lock()
+        self._infer_lock = threading.Lock()
 
     def warm_up(self) -> None:
-        """在启动后台线程调用，预先加载 ONNX 模型避免首帧卡顿。"""
+        """在启动后台线程调用，预先加载并探活 ONNX 模型（含 DirectML->CPU 自动降级），避免首帧卡顿。"""
         self._ensure_loaded()
+
+    @staticmethod
+    def _probe_v3_engine(engine: Any) -> None:
+        """主动触发 RapidOCR 3.x 的懒加载 text_rec 与 text_det 并验证 ONNX 会话真正可用。"""
+        dummy = np.full((32, 96, 3), 24, dtype=np.uint8)
+        engine(dummy, use_det=False, use_cls=False, use_rec=True)
+        engine(dummy, use_det=True, use_cls=False, use_rec=True)
+        if getattr(engine, "text_rec", None) is None or getattr(engine, "text_det", None) is None:
+            raise RuntimeError("RapidOCR 3.x text_det/text_rec 懒加载失败")
 
     def _ensure_loaded(self) -> Any:
         if not self.enabled or self._init_failed:
@@ -79,17 +98,59 @@ class OcrEngine:
         with self._init_lock:
             if self._engine is not None or self._init_failed:
                 return self._engine
+            n_threads = min(6, max(2, (os.cpu_count() or 4) // 2))
             try:
-                from rapidocr_onnxruntime import RapidOCR
+                from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR
 
-                n_threads = min(6, max(2, (os.cpu_count() or 4) // 2))
-                self._engine = RapidOCR(
-                    det_use_cuda=False,
-                    cls_use_cuda=False,
-                    rec_use_cuda=False,
-                    intra_op_num_threads=n_threads,
+                rec_mt = (
+                    ModelType.SERVER
+                    if self.rec_model_type.strip().lower() == "server"
+                    else ModelType.MOBILE
                 )
-                logger.info("RapidOCR (PP-OCRv4 ONNX) 初始化完成")
+                base_params: dict[str, Any] = {
+                    "Global.use_cls": False,
+                    "Global.log_level": "error",
+                    "EngineConfig.onnxruntime.intra_op_num_threads": n_threads,
+                    "Det.engine_type": EngineType.ONNXRUNTIME,
+                    "Det.model_type": ModelType.MOBILE,
+                    "Det.ocr_version": OCRVersion.PPOCRV4,
+                    "Rec.engine_type": EngineType.ONNXRUNTIME,
+                    "Rec.model_type": rec_mt,
+                    "Rec.ocr_version": OCRVersion.PPOCRV5,
+                }
+                # RapidOCR 3.10.0 将 dml_ep_cfg 包装为 OmegaConf DictConfig（非原生 dict），导致 ORT 1.2x+ 100% 拒收并刷屏
+                # EP Error 回退 CPU 且默认未关 enable_mem_pattern；此处统一对 RapidOCR 走零告警稳定 CPUExecutionProvider，
+                # DirectML GPU 算力留给原生 ORT 管理的 DINOv2 与 Phase 2 YOLO11n 检测器。
+                cpu_params = dict(base_params)
+                cpu_params["EngineConfig.onnxruntime.use_dml"] = False
+                eng = RapidOCR(params=cpu_params)
+                self._probe_v3_engine(eng)
+                active_ep = "CPUExecutionProvider"
+
+                # 严格在发布 self._engine 前写入 _is_v3_api，消除并发 DCL 竞态
+                self._is_v3_api = True
+                self._engine = eng
+                logger.info(
+                    "RapidOCR 3.x (PP-OCRv4 Det + PP-OCRv5 %s Rec ONNX, provider=%s) 初始化完成",
+                    rec_mt.value,
+                    active_ep,
+                )
+            except ImportError:
+                try:
+                    from rapidocr_onnxruntime import RapidOCR as LegacyRapidOCR
+
+                    self._engine = LegacyRapidOCR(
+                        det_use_cuda=False,
+                        cls_use_cuda=False,
+                        rec_use_cuda=False,
+                        intra_op_num_threads=n_threads,
+                    )
+                    self._is_v3_api = False
+                    logger.info("RapidOCR legacy (PP-OCRv4 ONNX) 初始化完成")
+                except Exception as exc:
+                    self._init_failed = True
+                    logger.warning("RapidOCR 初始化失败，将降级为纯图标匹配模式: %s", exc)
+                    return None
             except Exception as exc:
                 self._init_failed = True
                 logger.warning("RapidOCR 初始化失败，将降级为纯图标匹配模式: %s", exc)
@@ -97,18 +158,27 @@ class OcrEngine:
         return self._engine
 
     def _run_rec_only(self, line_img: np.ndarray) -> tuple[str, float]:
-        """对已紧裁好的单行简称图直跑识别网络（跳过 DBNet 检测，耗时仅 ~7ms）。"""
+        """对已紧裁好的单行简称图直跑识别网络（跳过 DBNet 检测，耗时仅 ~7ms，线程安全）。"""
         engine = self._ensure_loaded()
         if engine is None or line_img.size == 0:
             return "", 0.0
         try:
-            result, _ = engine(line_img, use_det=False, use_cls=False, use_rec=True)
+            with self._infer_lock:
+                raw = engine(line_img, use_det=False, use_cls=False, use_rec=True)
         except TypeError:
             return self._run_det_rec_best(line_img)
         except Exception as exc:
             logger.debug("rec-only OCR 推理异常: %s", exc)
             return "", 0.0
 
+        if self._is_v3_api:
+            txts = getattr(raw, "txts", None)
+            scores = getattr(raw, "scores", None)
+            if txts and scores and len(txts) > 0 and len(scores) > 0:
+                return str(txts[0]).strip(), float(scores[0])
+            return "", 0.0
+
+        result = raw[0] if isinstance(raw, tuple) else raw
         if not result:
             return "", 0.0
         # rec-only 返回形如 [['text', 0.96]]
@@ -124,13 +194,30 @@ class OcrEngine:
         if engine is None or img.size == 0:
             return []
         try:
-            result, _ = engine(img, use_det=True, use_cls=False, use_rec=True)
+            with self._infer_lock:
+                raw = engine(img, use_det=True, use_cls=False, use_rec=True)
         except TypeError:
-            result, _ = engine(img)
+            with self._infer_lock:
+                raw = engine(img)
         except Exception as exc:
             logger.debug("OCR 推理异常: %s", exc)
             return []
 
+        if self._is_v3_api:
+            boxes = getattr(raw, "boxes", None)
+            txts = getattr(raw, "txts", None)
+            scores = getattr(raw, "scores", None)
+            if boxes is None or not txts or not scores:
+                return []
+            parsed_v3: list[tuple[list[list[float]], str, float]] = []
+            for box, text, conf in zip(boxes, txts, scores, strict=False):
+                t = str(text).strip()
+                if t:
+                    b_list = box.tolist() if hasattr(box, "tolist") else box
+                    parsed_v3.append((b_list, t, float(conf)))
+            return parsed_v3
+
+        result = raw[0] if isinstance(raw, tuple) else raw
         if not result:
             return []
         parsed: list[tuple[list[list[float]], str, float]] = []
@@ -179,6 +266,7 @@ class OcrEngine:
         cols: int = 1,
         rows: int = 1,
         allow_det_fallback: bool = True,
+        allow_inv_pass: bool = True,
     ) -> tuple[str, float]:
         """极速读取物品格右上角的塔科夫简称文本（支持快速 rec-only 与按需 DBNet det+rec 精读）。"""
         if not self.enabled:
@@ -226,7 +314,7 @@ class OcrEngine:
         if tight.shape[0] < 5 or tight.shape[1] < 6:
             return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
 
-        # 将单行高度标准化至 ~36px（PP-OCRv4 最佳输入行高 32~48px）
+        # 将单行高度标准化至 ~36px（兼顾 PP-OCRv5 3×小字体弹药 7N1/M80 锐度与速度）
         scale = 36.0 / float(tight.shape[0])
         new_w = max(24, int(round(tight.shape[1] * scale)))
         up = cv2.resize(tight, (new_w, 36), interpolation=cv2.INTER_CUBIC)
@@ -243,10 +331,16 @@ class OcrEngine:
             has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in txt)
             return alnum_cjk >= (1 if has_cjk else 2) and (alnum_cjk / max(1, len(txt))) >= 0.70
 
-        # Wave 1（allow_det_fallback=False）若首轮已读出清晰简称 (>=0.72) 直接返回，
-        # 省去约 140ms 冗余反转二次推理（任何真漏读由后续批量 DBNet Wave 2 精准接管）
-        pass1_thr = 0.72 if not allow_det_fallback else 0.85
-        if _is_clean_shortname(best_text, best_conf, min_c=pass1_thr):
+        # Wave 1（allow_det_fallback=False）超短英文简称（<=3 字符如 SPP/PRS）需 >=0.82 才跳过反转二轮，
+        # 其余保持 >=0.72（防止密集满仓在慢机 CPU 上触发冗余二轮推理拖垮 <3s 预算）！
+        has_cjk_p1 = any("\u4e00" <= ch <= "\u9fff" for ch in best_text)
+        if not allow_det_fallback:
+            pass1_thr = 0.82 if (not has_cjk_p1 and len(best_text) <= 3) else 0.72
+        else:
+            pass1_thr = 0.85
+        if _is_clean_shortname(best_text, best_conf, min_c=pass1_thr) or (
+            (not allow_det_fallback) and (not allow_inv_pass)
+        ):
             return best_text, best_conf
 
         # 第二阶段：白底黑字增强图补跑 rec-only（~6ms）
@@ -574,20 +668,36 @@ class OcrEngine:
             return None
         y0 = max(0, int(round(h * 0.005)))
         y1 = max(y0 + 20, int(round(h * 0.048)))
-        x1 = max(120, int(round(w * 0.42)))
-        tab_strip = bgr_frame[y0:y1, :x1]
-        if tab_strip.size == 0:
+
+        def _scan_strip(sx0: int, sx1: int) -> tuple[str, float]:
+            strip = bgr_frame[y0:y1, sx0:sx1]
+            if strip.size == 0:
+                return "", 0.0
+            scale_h = 40.0 / float(max(1, strip.shape[0]))
+            new_w = max(64, min(720, int(round(strip.shape[1] * scale_h))))
+            resized = cv2.resize(strip, (new_w, 40), interpolation=cv2.INTER_CUBIC)
+            return self._run_rec_only(resized)
+
+        # 同时扫描左顶栏 (0..42%，含角色/背包主标签与商人买卖) 与居中顶栏 (28%..72%，含“商人|跳蚤市场|拍卖”与“武器构建”)
+        left_text, left_conf = _scan_strip(0, max(120, int(round(w * 0.42))))
+        if left_text and left_conf >= 0.45:
+            # 若已明确包含背包主栏关键字（总览/装备/健康/技能/地图），绝不因主播顶栏滚动文字误杀真实背包！
+            if any(k in left_text for k in ("总览", "装备", "装各", "健康", "技能", "character", "gear", "health")):
+                return None
+        mid_x0 = int(round(w * 0.28))
+        mid_x1 = max(mid_x0 + 120, int(round(w * 0.72)))
+        mid_text, mid_conf = _scan_strip(mid_x0, mid_x1)
+
+        parts: list[str] = []
+        if left_text and left_conf >= 0.45:
+            parts.append(left_text)
+        if mid_text and mid_conf >= 0.45:
+            parts.append(mid_text)
+        if not parts:
             return None
-        scale_h = 40.0 / float(max(1, tab_strip.shape[0]))
-        new_w = max(64, min(720, int(round(tab_strip.shape[1] * scale_h))))
-        resized = cv2.resize(tab_strip, (new_w, 40), interpolation=cv2.INTER_CUBIC)
-        text, conf = self._run_rec_only(resized)
-        if not text or conf < 0.45:
-            return None
-        # 若已明确包含背包主栏关键字（总览/装备/健康/技能/地图），绝不因主播顶栏滚动文字误杀真实背包！
-        if any(k in text for k in ("总览", "装备", "装各", "健康", "技能", "character", "gear", "health")):
-            return None
+        text = " ".join(parts)
         low = text.lower()
+        compact_low = low.replace(" ", "")
         # 1) 商人交易顶栏（BUY+SELL / TASKS+SERVICES / 购买+出售）
         if (
             ("buy" in low and "sell" in low)
@@ -595,17 +705,48 @@ class OcrEngine:
             or ("购买" in text and "出售" in text)
         ):
             return "trader_screen"
-        # 2) 跳蚤市场顶栏
-        if any(k in text for k in ("跳蚤市场", "新报价单", "我的报价", "去除交换品")) or (
-            "fleamarket" in low.replace(" ", "") or "addoffer" in low.replace(" ", "")
+        # 2) 跳蚤市场顶栏（含居中“商人|跳蚤市场|拍卖”/“DEALERS|FLEA MARKET|AUCTIONS”）
+        if (
+            any(k in text for k in ("跳蚤市场", "新报价单", "我的报价", "去除交换品"))
+            or ("市场" in text and "拍卖" in text)
+            or "fleamarket" in compact_low
+            or "addoffer" in compact_low
+            or ("dealers" in compact_low and "auctions" in compact_low)
         ):
             return "flea_market"
         # 3) 武器构建 / 改装顶栏
-        if any(k in text for k in ("武器构建", "预设名称", "页设名称", "基础部件")) or (
-            "editpreset" in low.replace(" ", "") or "weaponbuild" in low.replace(" ", "")
+        if any(k in text for k in ("武器构建", "武器改装", "预设名称", "页设名称", "基础部件")) or (
+            "editpreset" in compact_low or "weaponbuild" in compact_low or "weaponmodding" in compact_low
         ):
             return "weapon_modding"
         return None
+
+    def read_slot_header(
+        self,
+        bgr_frame: np.ndarray,
+        x: int,
+        y: int,
+        w: int,
+        cell_px: float,
+    ) -> str:
+        """极速读取装备栏单格正上方的标题栏文字（如『臂带>』『眼部装备>』，~5ms rec-only），用于装备槽物理品类约束。"""
+        if not self.enabled or bgr_frame is None or bgr_frame.size == 0 or cell_px < 36.0:
+            return ""
+        fh, fw = bgr_frame.shape[:2]
+        hy0 = max(0, y - int(round(cell_px * 0.48)))
+        hy1 = min(fh, max(hy0 + 8, y + 3))
+        # 当 1×1 臂带框居中于 2×1 外槽时，外槽左对齐标题『臂带』位于框左侧约 0.5~0.75 格处
+        pad_left = int(round(cell_px * 0.75)) if w < int(round(cell_px * 1.45)) else 6
+        hx0 = max(0, x - pad_left)
+        hx1 = min(fw, x + max(w, int(round(cell_px * 1.6))))
+        if hy1 - hy0 < 8 or hx1 - hx0 < 24:
+            return ""
+        strip = bgr_frame[hy0:hy1, hx0:hx1]
+        scale_h = 36.0 / float(max(1, strip.shape[0]))
+        new_w = max(32, min(320, int(round(strip.shape[1] * scale_h))))
+        resized = cv2.resize(strip, (new_w, 36), interpolation=cv2.INTER_CUBIC)
+        text, conf = self._run_rec_only(resized)
+        return text if (text and conf >= 0.45) else ""
 
     def read_stack_count(self, bgr_crop: np.ndarray, max_stack: int = 1000) -> int:
         """精准读取可堆叠物品（子弹/现金/硬币）右下角的堆叠数量，用于计算总价档位与弹药口径消歧。
@@ -685,6 +826,25 @@ class OcrEngine:
                 for rt, q_v, c_v in raw_trials
                 if q_v is not None and c_v >= 0.45
             ]
+            # 补查 3：若 rec-only 通道均未达高置信 (>=0.70，如 PP-OCRv5 对带暗边现金框返回空或 scale_03/06 美元 75/76、cn_07 欧元 68），
+            # 切至底 35% 右 70% (x=0.30, y=0.65) 3.5× 走 DBNet det+rec 精定位数字框（仅对极少数现金格生效，单格 <6ms，置信 98%~99.5%！）
+            if (not cands) or max(c_v for _, _, c_v, _ in cands) < 0.70:
+                roi_r70 = bgr_crop[max(0, int(round(h * 0.65))) : h - 1, max(0, int(round(w * 0.30))) : w - 1]
+                if roi_r70.size > 0 and roi_r70.shape[0] >= 5 and roi_r70.shape[1] >= 8:
+                    up_r70 = cv2.resize(roi_r70, None, fx=3.5, fy=3.5, interpolation=cv2.INTER_CUBIC)
+                    pad_r70 = cv2.copyMakeBorder(up_r70, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=(18, 18, 18))
+                    det_lines = self._run_ocr(pad_r70)
+                    # 按文本框右缘降序取最靠右有效现金数字，彻底避开左下角 ✓ 对勾干扰
+                    det_parsed: list[tuple[float, str, int, float]] = []
+                    for box_d, txt_d, conf_d in det_lines:
+                        q_d = self._parse_stack_qty(txt_d, max_stack)
+                        if q_d is not None and conf_d >= 0.65:
+                            max_xd = max(float(p[0]) for p in box_d)
+                            det_parsed.append((max_xd, txt_d, q_d, float(conf_d)))
+                    if det_parsed:
+                        det_parsed.sort(key=lambda item_d: (-item_d[0], -item_d[3]))
+                        _, td_best, qd_best, cd_best = det_parsed[0]
+                        cands.append((td_best, qd_best, cd_best, _has_leading_zero(td_best)))
             if cands:
                 # 若存在无前导零的完整长数字精确包尾前导零截断数字（如 '1037' 包尾 '037'），直接采用完整数！
                 lz_tails = {
@@ -813,9 +973,21 @@ class OcrEngine:
         )
         text2, conf2 = self._run_rec_only(inv_pad)
         qty2 = self._parse_stack_qty(text2, max_stack)
-        if qty2 is not None and (qty is None or conf2 > conf):
-            return qty2
-        return qty if qty is not None else 1
+        best_qty, best_conf = (qty2, conf2) if (qty2 is not None and (qty is None or conf2 > conf)) else (qty, conf)
+        # 若连通域紧裁双通道均低置信 (<0.55，如左下角 ✓ 勾被截成低置信 '7' 0.364)，
+        # 启用右下角 55% 彩色 3.5× 补读（救回 extra_05 7N1 30发 0.998），且绝不放行 <0.50 低置信单数字幻觉！
+        if best_qty is None or best_conf < 0.55:
+            roi_fb = bgr_crop[max(0, int(round(h * 0.70))) : h - 1, max(0, int(round(w * 0.45))) : w - 1]
+            if roi_fb.size > 0 and roi_fb.shape[0] >= 5 and roi_fb.shape[1] >= 8:
+                up_fb = cv2.resize(roi_fb, None, fx=3.5, fy=3.5, interpolation=cv2.INTER_CUBIC)
+                pad_fb = cv2.copyMakeBorder(up_fb, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=(18, 18, 18))
+                tfb, cfb = self._run_rec_only(pad_fb)
+                qfb = self._parse_stack_qty(tfb, max_stack)
+                if qfb is not None and cfb >= 0.55 and (best_qty is None or cfb > best_conf):
+                    return qfb
+        if best_qty is not None and (best_conf >= 0.50 or best_qty >= 10):
+            return best_qty
+        return 1
 
     @staticmethod
     def _parse_stack_qty(text: str, max_stack: int) -> int | None:

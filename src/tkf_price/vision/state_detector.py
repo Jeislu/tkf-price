@@ -89,16 +89,14 @@ class InventoryStateDetector:
             h_peak_r = float(h_acs[best_idx] / h_med)
             v_peak_r = float(v_acs[best_idx] / v_med)
 
-        # 强方形网格周期（如 2K 白天舔包 scale_03、3.5K 满仓、窗口模式）可放宽背景暗度与绝对密度门槛
-        has_strong_square_grid = best_joint >= 6.0 and h_peak_r >= 1.75 and v_peak_r >= 3.2
+        # 强方形网格周期（如 2K 白天舔包、高密度箱子仓库、右半模糊的战局内 Tab 开包）可放宽背景暗度与绝对密度门槛
+        has_strong_square_grid = best_joint >= 6.0 and h_peak_r >= 1.45 and v_peak_r >= 3.2
         if dark_best < 0.42 and not has_strong_square_grid:
             return False
 
-        # 跳蚤市场与横幅室外场景具有显著横/竖密度失衡（hd/vd > 2.2，或 hd/vd >= 1.65 且无横向方形格周期 hr < 1.15），真实方形格子面板必均衡
+        # 跳蚤市场与横幅室外场景具有极端横/竖密度失衡（hd/vd > 2.15），真实方形格子面板必均衡
         hd_vd_ratio = h_density / max(1e-6, v_density)
         if v_density <= 0.0 or hd_vd_ratio > 2.15:
-            return False
-        if hd_vd_ratio >= 1.65 and h_peak_r < 1.15:
             return False
 
         if has_strong_square_grid and h_density >= 0.0060 and v_density >= 0.0068:

@@ -95,3 +95,4 @@ class OverlayTag:
     stack_count: int = 1
     unit_price: int = 0
     anchor: str = "bottom_left"  # "bottom_left" | "top"（堆叠物品在格子头顶展示）
+    is_weapon_base_estimate: bool = False  # 整枪未展开配件检视时标记为 ">基础价格" 下界估算

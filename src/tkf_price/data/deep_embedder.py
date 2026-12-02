@@ -175,14 +175,46 @@ class DeepVisualEmbedder:
                 opts.intra_op_num_threads = self.num_threads
                 opts.inter_op_num_threads = 1
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                sess = ort.InferenceSession(
-                    str(self.model_path),
-                    sess_options=opts,
-                    providers=["CPUExecutionProvider"],
-                )
+                avail = ort.get_available_providers()
+                sess = None
+                if "DmlExecutionProvider" in avail:
+                    # Microsoft ORT-DirectML 动态 batch (1..32) 必须禁用内存复用模式并使用顺序执行，失败时无缝降级 CPU
+                    dml_opts = ort.SessionOptions()
+                    dml_opts.intra_op_num_threads = self.num_threads
+                    dml_opts.inter_op_num_threads = 1
+                    dml_opts.enable_mem_pattern = False
+                    dml_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                    dml_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    try:
+                        cand_sess = ort.InferenceSession(
+                            str(self.model_path),
+                            sess_options=dml_opts,
+                            providers=[("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"],
+                        )
+                        # 1 张哑输入端到端探活，提前捕获部分 DX12 驱动对 INT8 算子在首次 run() 抛错的风险
+                        probe_in = cand_sess.get_inputs()[0].name
+                        cand_sess.run(None, {probe_in: np.zeros((1, 3, DINOV2_INPUT_SIZE, DINOV2_INPUT_SIZE), dtype=np.float32)})
+                        sess = cand_sess
+                    except Exception as dml_exc:
+                        logger.warning(
+                            "DINOv2 DirectML 初始化/探活失败，自动降级至 CPUExecutionProvider: %s",
+                            dml_exc,
+                        )
+                        sess = None
+                if sess is None:
+                    sess = ort.InferenceSession(
+                        str(self.model_path),
+                        sess_options=opts,
+                        providers=["CPUExecutionProvider"],
+                    )
                 self._input_name = sess.get_inputs()[0].name
                 self._session = sess
-                logger.info("DINOv2-Small ONNX 视觉编码器加载完成 (%s)", self.model_path.name)
+                active_ep = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
+                logger.info(
+                    "DINOv2-Small ONNX 视觉编码器加载完成 (%s, provider=%s)",
+                    self.model_path.name,
+                    active_ep,
+                )
             except Exception as exc:
                 self._init_failed = True
                 logger.warning("DINOv2-Small ONNX 加载失败，降级运行: %s", exc)

@@ -16,15 +16,33 @@ from tkf_price.data.tarkov_api import SyncPayload
 from tkf_price.models import ItemRecord, PriceSource
 
 _NORM_RE = re.compile(r"[\s\-_·•/\\()（）【】\[\]\"'‘’“”.,，。:：]+")
+# 俄文西里尔同形字母统一映射为拉丁字母（修复 tarkov.dev 中 '9х19 M9A3' / 'МP-155 Ultima' 导致 2K 简称前缀失配！）
+_CYRILLIC_HOMOGLYPH_TRANS = str.maketrans(
+    {
+        "а": "a",
+        "в": "b",
+        "с": "c",
+        "е": "e",
+        "н": "h",
+        "к": "k",
+        "м": "m",
+        "о": "o",
+        "р": "p",
+        "т": "t",
+        "х": "x",
+        "у": "y",
+    }
+)
 # 塔科夫小字号数字/字母高发形近混淆映射（M4AI->M4A1 / 6845->6B45 / 28-1013->ZB-1013 / LSAWM->L5AWM / NaCi->NaCl）
 _OCR_CONFUSABLE_TRANS = str.maketrans({"0": "o", "1": "l", "i": "l", "5": "s", "8": "b", "2": "z"})
 
 
 def normalize_text(text: str) -> str:
-    """归一化中英文物品名与简称，提升 OCR 容错匹配率。"""
+    """归一化中英文物品名与简称（含西里尔同形字母与 PP-OCRv5 乘号 × 归一），提升 OCR 容错匹配率。"""
     if not text:
         return ""
-    return _NORM_RE.sub("", text).lower()
+    pre = text.replace("×", "x").replace("✕", "x")
+    return _NORM_RE.sub("", pre).lower().translate(_CYRILLIC_HOMOGLYPH_TRANS)
 
 
 SCHEMA_SQL = """
@@ -87,6 +105,8 @@ class _DbSnapshot:
     all_norm_names: list[str]
     all_norm_shorts: list[str]
     match_short_cache: dict[tuple[object, ...], list[tuple[ItemRecord, float]]]
+    armband_uids: tuple[str, ...]
+    armband_short_norms: frozenset[str]
 
 
 class PriceDatabase:
@@ -111,6 +131,8 @@ class PriceDatabase:
             all_norm_names=[],
             all_norm_shorts=[],
             match_short_cache={},
+            armband_uids=(),
+            armband_short_norms=frozenset(),
         )
         # 兼容外部直接读取旧属性名（单向镜像，主路径统一原子读取 self._snap）
         self._by_uid = self._snap.by_uid
@@ -342,6 +364,16 @@ class PriceDatabase:
             dim_uids_by_key[(cols, rows)] = exact_uids
             dim_key_by_id[id(exact_uids)] = (cols, rows)
 
+        armband_uid_list: list[str] = []
+        armband_sn_set: set[str] = set()
+        for it in by_uid.values():
+            if "臂带" in it.name or "armband" in it.en_name.lower():
+                armband_uid_list.append(it.uid)
+                for raw_sn in (it.short_name, it.en_short_name):
+                    ns = normalize_text(raw_sn)
+                    if ns:
+                        armband_sn_set.add(ns)
+
         snap = _DbSnapshot(
             mode=target_mode,
             by_uid=by_uid,
@@ -356,6 +388,8 @@ class PriceDatabase:
             all_norm_names=all_norm_names,
             all_norm_shorts=all_norm_shorts,
             match_short_cache={},
+            armband_uids=tuple(armband_uid_list),
+            armband_short_norms=frozenset(armband_sn_set),
         )
 
         # 单引用原子切换整个不可变快照（杜绝跨线程撕裂读与 PvP/PvE 切模式缓存投毒！）
@@ -442,6 +476,14 @@ class PriceDatabase:
             or it.height <= 0
             or (it.width, it.height) in {(cols, rows), (rows, cols)}
         )
+
+    def armband_uids(self) -> tuple[str, ...]:
+        """返回库中全部臂带类物品的不可变 UID 元组（用于装备栏『臂带』槽位物理互斥约束）。"""
+        return self._snap.armband_uids
+
+    def armband_short_norms(self) -> frozenset[str]:
+        """返回库中全部臂带类物品的归一化简称集合。"""
+        return self._snap.armband_short_norms
 
     @staticmethod
     def _canonical_rank(item: ItemRecord) -> tuple[int, int, int]:
@@ -568,6 +610,10 @@ class PriceDatabase:
                         s_cur = 95.0
                     elif sn_len == 1:
                         s_cur = 0.0
+                    elif q_len == 1:
+                        # 单字中文仅允许匹配 2 字简称的首字前缀（如右缘被裁的 '火'->'火柴'、'欧'->'欧元'），
+                        # 严禁尾字泛称（如白卡 '钥匙卡' 被切剩 '卡'）通过 fuzz.ratio=66.7 劫持高价彩色简称（'绿卡'/'黄卡'/'黑卡'）！
+                        s_cur = 66.7 if (has_cjk_q and sn_len == 2 and sn.startswith(query)) else 0.0
                     elif (
                         (allow_cjk_prefix or allow_en_prefix)
                         and sn.startswith(query)

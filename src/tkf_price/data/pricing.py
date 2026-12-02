@@ -127,6 +127,53 @@ def build_overlay_tag(
     price_text = format_price_zh(display_value)
     anchor = "bottom_left"
 
+    # 整枪/枪械预设（占格 >= 2）在背包全屏扫描阶段无法确认全部改装配件，统一以 ">基础价格" 标示保底价值；
+    # 仅 1×1 裸下机匣、非枪械预设（防弹衣/胸挂/头盔/狗牌默认预设、信号棒 specialSlot）或经“武器检视窗口完整改配估价”
+    # 子功能核实 (matched_via=='inspect_weapon') 时显示精确价。
+    _firearm_kw = (
+        "步枪",
+        "卡宾枪",
+        "冲锋枪",
+        "手枪",
+        "霰弹枪",
+        "狙击",
+        "机枪",
+        "发射器",
+        "左轮",
+        "枪",
+        "rfb",
+        "rifle",
+        "carbine",
+        "smg",
+        "pistol",
+        "shotgun",
+        "sniper",
+        "machine gun",
+        "launcher",
+        "revolver",
+    )
+    _non_firearm_preset_tags = ("helmet", "armor", "rig", "headphones", "eyewear", "facecover", "backpack")
+    name_low = item.name.lower()
+    is_firearm_item = (
+        "specialSlot" not in item.tags
+        and (
+            "gun" in item.tags
+            or (
+                "preset" in item.tags
+                and not any(t in item.tags for t in _non_firearm_preset_tags)
+                and any(kw in name_low for kw in _firearm_kw)
+            )
+        )
+    )
+    is_weapon_base_estimate = (
+        is_firearm_item
+        and (cell.cols * cell.rows >= 2)
+        and result.matched_via != "inspect_weapon"
+        and bool(price_text)
+    )
+    if is_weapon_base_estimate:
+        price_text = f">{price_text}"
+
     if result.is_low_confidence and display_cfg.show_low_confidence_hint:
         price_text = f"?{price_text}"
 
@@ -147,4 +194,5 @@ def build_overlay_tag(
         stack_count=qty,
         unit_price=unit_price,
         anchor=anchor,
+        is_weapon_base_estimate=is_weapon_base_estimate,
     )

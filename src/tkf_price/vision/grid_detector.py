@@ -10,23 +10,22 @@ import numpy as np
 
 from tkf_price.models import GridCellBox
 
-# 1080p 基准下塔科夫单格步长约 63px（专注 1080p ~63px、2K ~84px、4K ~126px，不支持 1080p 以下低分辨率）
+# 专注 1080p（~63px）与 2K（~84px）两个主流分辨率，锁定物理单格范围 [56, 96] 提升格距锁定精度
 BASE_CELL_RATIO = 63.0 / 1080.0
-MIN_CELL_PX = 50
-MAX_CELL_PX = 140
+MIN_CELL_PX = 56
+MAX_CELL_PX = 96
 
-# 常见分辨率预设 -> 标准基准单格像素（塔科夫格子严格随垂直分辨率 H 线性缩放：H * 63 / 1080）
+# 主流 1080p / 2K 分辨率预设 -> 标准基准单格像素（严格随垂直分辨率 H 线性缩放：H * 63 / 1080）
 RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
     "1080p": (1920, 1080),
     "1920x1080": (1920, 1080),
-    "2560x1080": (2560, 1080),
+    "1728x1080": (1728, 1080),
+    "1440x1080": (1440, 1080),
     "1440p": (2560, 1440),
     "2k": (2560, 1440),
     "2560x1440": (2560, 1440),
-    "3440x1440": (3440, 1440),
-    "2160p": (3840, 2160),
-    "4k": (3840, 2160),
-    "3840x2160": (3840, 2160),
+    "2304x1440": (2304, 1440),
+    "1920x1440": (1920, 1440),
 }
 _RES_RE = re.compile(r"^\s*(\d{3,4})\s*[xX×]\s*(\d{3,4})\s*$")
 
@@ -291,8 +290,8 @@ class GridDetector:
         b, g, r = cv2.split(bgr)
         max_c = np.maximum(np.maximum(b, g), r)
         min_c = np.minimum(np.minimum(b, g), r)
-        # 放宽色度上限至 <=42（兼容 720p H.264 4:2:0 压缩暖灰边框如钥匙收纳 median=27）与亮度上限至 205（兼容 2K/4K 垃圾箱亮框）
-        rv_min = 14.0 if cell_px <= 52.0 else (15.0 if cell_px >= 80.0 else 18.0)
+        # 1080p (~63px) 与 2K (~84px) 弹窗外框自适应脊高阈值（2K 粗边框取 15，1080p 细边框取 18）
+        rv_min = 15.0 if cell_px >= 80.0 else 18.0
         bright_frame = (gray >= 75) & (gray <= 205) & ((max_c - min_c) <= 44)
         fh_mask = (bright_frame & (rv_h >= rv_min)).astype(np.uint8) * 255
         fv_mask = (bright_frame & (rv_v >= rv_min)).astype(np.uint8) * 255
@@ -361,6 +360,13 @@ class GridDetector:
             grid_y0 = h_lo + best_sep_rel
             if (y1 - grid_y0) < int(cell_px * 1.8):
                 return None
+            # 2K 分辨率下真实容器弹窗标题栏右上角必带纯白 '×' 关闭按钮（tr_max >= 160），
+            # 彻底杜绝 2K 左侧「主武器(背部)」槽位被误判为弹窗而挖空吞噬（修复 scale_03 AK-74N，零影响 1080p 左侧双主武器！）
+            if cell_px >= 78.0:
+                tr_w = max(20, int(round(cell_px * 0.55)))
+                tr_patch = gray[y0 + 2 : grid_y0, max(x0, x1 - tr_w) : max(x0 + 1, x1 - 2)]
+                if tr_patch.size == 0 or float(tr_patch.max()) < 160.0:
+                    return None
             return (x0, y0, x1 - x0, y1 - y0, grid_y0)
 
         for cnt in contours:
@@ -549,23 +555,13 @@ class GridDetector:
         frame_h: int,
         preset_cell: float | None = None,
     ) -> float:
-        """多谐波梳状自相关 + 亚像素精炼估计基频单格步长 cell_px（兼容窗口化/4:3/裁剪图/2K/4K并抑制 2× 谐波锁频）。"""
-        # 塔科夫全屏（含 1440×1080 4:3 / 1728×1080 / 1920×1080 / 2560×1440 / 3840×2160）统一按 H*63/1080 缩放
+        """多谐波梳状自相关 + 亚像素精炼估计基频单格步长 cell_px（专注 1080p 与 2K 含 4:3/16:10/裁剪图并抑制 2× 谐波锁频）。"""
+        # 塔科夫标准 1080p / 2K 全屏（含 4:3 / 16:10 / 16:9，如 1440×1080 / 1728×1080 / 1920×1080 / 1920×1440 / 2304×1440 / 2560×1440）
+        # 网格物理格距严格随垂直高度 H 线性缩放：H * 63 / 1080，直接按标准高度判定消除遗漏 16:10 2K (2304x1440) 等格距漂移！
         expected = preset_cell or float(np.clip(frame_h * BASE_CELL_RATIO, MIN_CELL_PX, MAX_CELL_PX))
-        std_resolutions = {
-            (1440, 1080),
-            (1728, 1080),
-            (1920, 1080),
-            (1920, 1200),
-            (1920, 1440),
-            (2560, 1080),
-            (2560, 1440),
-            (3440, 1440),
-            (3456, 2160),
-            (3840, 2160),
-        }
-        is_known_std = any(
-            abs(frame_w - sw) <= 12 and abs(frame_h - sh) <= 12 for sw, sh in std_resolutions
+        aspect = frame_w / max(1.0, float(frame_h))
+        is_known_std = (1.25 <= aspect <= 1.90) and any(
+            abs(frame_h - std_h) <= 12 for std_h in (1080, 1200, 1440, 1600)
         )
 
         h_proj = np.sum(h_mask > 0, axis=1).astype(np.float64)
@@ -585,10 +581,11 @@ class GridDetector:
             min_lag = max(MIN_CELL_PX, int(round(expected - tol_std)))
             max_lag = min(MAX_CELL_PX, int(round(expected + tol_std)))
         else:
-            # 几何下界：任何截图（含裁剪图）的单格尺寸绝不可能小于同尺寸全屏客户端的 min(w/1920, h/1080)*63*0.88
+            # 几何下界：任何截图（含裁剪 1080p 图如 scale_06 1384×865）保留紧致上界，防止 max_lag 膨胀引发 +1px 格距漂移
             phys_min = int(round(min(frame_w / 1920.0, frame_h / 1080.0) * 63.0 * 0.88))
             min_lag = max(MIN_CELL_PX, phys_min)
-            upper_cap = int(round(expected * 1.65))
+            raw_exp = float(np.clip(frame_h * BASE_CELL_RATIO, 50.0, MAX_CELL_PX))
+            upper_cap = int(round(raw_exp * 1.65))
             max_lag = min(MAX_CELL_PX, upper_cap, max(min_lag + 1, min(frame_w, frame_h) // 3))
 
         def ac(lag: int) -> float:
@@ -1357,8 +1354,8 @@ class GridDetector:
                         if float(np.linalg.norm(c_u - c_d)) >= 18.0:
                             has_tint_step = True
             if not has_tint_step and best_med >= -2.5:
-                # 悬停高亮水平阶跃边检测（要求 best_med>=-2.5 防止切碎 cn_04 弹匣箱[med=-5.0]，同时保活 cn_08 悬停医疗箱底边[med=-1.0]，
-                # 并用 hi_iqr<=12 + hi_p20>=72 保护 cn_03 玩偶与所有纹理大箱！）
+                # 悬停高亮水平阶跃边检测（要求 best_med>=-2.5 防止切碎 cn_04 弹匣箱[med=-5.0]，同时保活 cn_08 悬停医疗箱底边[med=-1.0]
+                # 与左侧装备槽/Prokill 边界，并用 hi_iqr<=12 + hi_p20>=72 保护 cn_03 玩偶与所有纹理大箱！）
                 sub_u = gray_f[sy - off1 : sy - off0, a:b]
                 sub_d = gray_f[sy + off0 : sy + off1, a:b]
                 m_u = float(sub_u.mean())
@@ -1576,29 +1573,63 @@ class GridDetector:
         h_border = h_heal
 
         v_heal = v_border.copy()
+        off0_h = max(3, int(round(cell_px * 0.07)))
+        off1_h = max(6, int(round(cell_px * 0.16)))
+        fh_g, fw_g = gray_f.shape[:2]
         for c in range(1, cols):
+            sx_c = reg.xs[c]
             for r in range(rows):
                 if v_border[r, c]:
                     continue
                 med, cov, _, _ = v_scores[r][c]
-                if med < 8.0 or cov < 0.50:
-                    continue
                 up_strong = r > 0 and v_border[r - 1, c] and v_scores[r - 1][c][0] >= 22.0
                 dn_strong = r + 1 < rows and v_border[r + 1, c] and v_scores[r + 1][c][0] >= 22.0
-                up_run = (
-                    r >= 2
-                    and up_strong
-                    and v_border[r - 2, c]
-                    and v_scores[r - 2][c][0] >= 22.0
+                if med >= 8.0 and cov >= 0.50:
+                    up_run = (
+                        r >= 2
+                        and up_strong
+                        and v_border[r - 2, c]
+                        and v_scores[r - 2][c][0] >= 22.0
+                    )
+                    dn_run = (
+                        r + 2 < rows
+                        and dn_strong
+                        and v_border[r + 2, c]
+                        and v_scores[r + 2][c][0] >= 22.0
+                    )
+                    if (up_strong and dn_strong) or up_run or dn_run:
+                        v_heal[r, c] = True
+                        continue
+                # 悬停提示框/Tooltip 遮桥竖缝愈合（布局无关：仅作用于多列仓库/背包容器 cols>=4，不依赖屏幕宽度百分比，完美兼容 16:9 与 21:9 带鱼屏！）
+                # 当同列紧邻上下段已存在超强真边线 (med>=35, cov>=0.90) 且当前格两侧呈现极强亮暗阶跃时补齐该段。
+                adj_ultra = (
+                    cols >= 4
+                    and (
+                        (r > 0 and v_border[r - 1, c] and v_scores[r - 1][c][0] >= 35.0 and v_scores[r - 1][c][1] >= 0.90)
+                        or (r + 1 < rows and v_border[r + 1, c] and v_scores[r + 1][c][0] >= 35.0 and v_scores[r + 1][c][1] >= 0.90)
+                    )
                 )
-                dn_run = (
-                    r + 2 < rows
-                    and dn_strong
-                    and v_border[r + 2, c]
-                    and v_scores[r + 2][c][0] >= 22.0
-                )
-                if (up_strong and dn_strong) or up_run or dn_run:
-                    v_heal[r, c] = True
+                if adj_ultra and med >= 0.0 and cov >= 0.14 and sx_c - off1_h >= 0 and sx_c + off1_h <= fw_g:
+                    ya = max(0, reg.ys[r] + seam_margin)
+                    yb = min(fh_g, reg.ys[r + 1] - seam_margin)
+                    if yb - ya >= 10:
+                        rl = gray_f[ya:yb, sx_c - off1_h : sx_c - off0_h].mean(axis=1)
+                        rr = gray_f[ya:yb, sx_c + off0_h : sx_c + off1_h].mean(axis=1)
+                        ml, mr = float(np.median(rl)), float(np.median(rr))
+                        if abs(mr - ml) >= 40.0 and max(ml, mr) >= 80.0 and min(ml, mr) <= 45.0:
+                            diff_lr = rr - rl
+                            scov = float(np.mean((diff_lr >= 24.0) if mr > ml else (diff_lr <= -24.0)))
+                            if scov >= 0.72:
+                                hs = np.sort(rr if mr > ml else rl)
+                                nh = hs.size
+                                if float(hs[nh // 5]) >= 76.0 and float(hs[(3 * nh) // 4] - hs[nh // 4]) <= 24.0:
+                                    hi_bgr = (
+                                        bgr[ya:yb, sx_c + off0_h : sx_c + off1_h]
+                                        if mr > ml
+                                        else bgr[ya:yb, sx_c - off1_h : sx_c - off0_h]
+                                    ).reshape(-1, 3).mean(axis=0)
+                                    if float(hi_bgr.max() - hi_bgr.min()) <= 22.0:
+                                        v_heal[r, c] = True
         v_border = v_heal
 
         uf = _UnionFind(rows * cols)
@@ -1630,15 +1661,39 @@ class GridDetector:
                 uf.union(idx(r, c), idx(r, c + 1))
 
         for r in range(rows - 1):
+            sy_r = reg.ys[r + 1]
             for c in range(cols):
                 if h_border[r + 1, c]:
                     continue
+                ne_a = bool(cell_non_empty[r, c])
+                ne_b = bool(cell_non_empty[r + 1, c])
                 med, cov, iqr, _ = h_scores[r + 1][c]
-                if _should_block_empty_seam(
-                    bool(cell_non_empty[r, c]), bool(cell_non_empty[r + 1, c]), med, cov, iqr
-                ):
+                if _should_block_empty_seam(ne_a, ne_b, med, cov, iqr):
                     h_border[r + 1, c] = True
                     continue
+                # 多列仓库/背包容器（cols >= 4，不依赖屏幕百分比，完美兼容 21:9 带鱼屏）中有物格与紧邻纯空格之间存在强亮暗阶跃时封口！
+                # 校验纯空格一侧的均匀性 (lo_iqr <= 8.0) 而非有物侧，避免红底悬停单格吞并下方空格。
+                if (
+                    ne_a != ne_b
+                    and cols >= 4
+                    and sy_r - off1_h >= 0
+                    and sy_r + off1_h <= fh_g
+                ):
+                    xa = max(0, reg.xs[c] + seam_margin)
+                    xb = min(fw_g, reg.xs[c + 1] - seam_margin)
+                    if xb - xa >= 10:
+                        ru = gray_f[sy_r - off1_h : sy_r - off0_h, xa:xb].mean(axis=0)
+                        rd = gray_f[sy_r + off0_h : sy_r + off1_h, xa:xb].mean(axis=0)
+                        mu, md = float(np.median(ru)), float(np.median(rd))
+                        if abs(md - mu) >= 35.0 and max(mu, md) >= 72.0 and min(mu, md) <= 35.0:
+                            diff_ud = rd - ru
+                            scov = float(np.mean((diff_ud >= 22.0) if md > mu else (diff_ud <= -22.0)))
+                            if scov >= 0.72:
+                                ls = np.sort(ru if md > mu else rd)
+                                nl = ls.size
+                                if float(ls[(3 * nl) // 4] - ls[nl // 4]) <= 8.0:
+                                    h_border[r + 1, c] = True
+                                    continue
                 uf.union(idx(r, c), idx(r + 1, c))
 
         # 迭代矩形闭包修复：塔科夫任何真实物品必为完整矩形；

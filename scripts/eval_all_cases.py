@@ -132,6 +132,7 @@ def main() -> int:
                     "price": it.best_price if it else 0,
                     "stack": rec.stack_count,
                     "price_text": tag.price_text if tag else "",
+                    "is_weapon_base": bool(tag.is_weapon_base_estimate) if tag else False,
                     "tier": tag.tier.value if tag else "",
                     "is_low": bool(rec.is_low_confidence),
                     "conf": round(float(rec.confidence), 3),

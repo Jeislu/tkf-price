@@ -191,3 +191,124 @@ def test_pricing_spike_guard_and_question_mark_flags() -> None:
         unknown_rec, DisplayConfig(show_low_confidence_tags=True, show_unknown_question_mark=True)
     )
     assert unknown_shown is not None and unknown_shown.price_text == "?"
+
+
+def test_weapon_base_price_greater_than_prefix() -> None:
+    """整枪在背包全屏扫描下无法确认改配时，统一展示 '>基础价格'；1×1 裸机匣或详查后显示精确价。"""
+    cfg = DisplayConfig()
+    gun = ItemRecord(
+        uid="ak74m_default",
+        name="AK-74M 5.45x39 突击步枪 默认",
+        short_name="AK-74M 默认",
+        tags=["gun", "preset"],
+        width=5,
+        height=2,
+        best_price=48_000,
+        best_source=PriceSource.FLEA,
+    )
+    # 1) 全屏扫描 5×2 整枪 -> ">4.8万"
+    tag_grid = build_overlay_tag(
+        RecognitionResult(
+            cell=GridCellBox(x=100, y=600, w=315, h=126, cols=5, rows=2),
+            item=gun,
+            confidence=0.92,
+            is_low_confidence=False,
+            matched_via="icon+ocr",
+        ),
+        cfg,
+    )
+    assert tag_grid is not None
+    assert tag_grid.price_text == ">4.8万"
+    assert tag_grid.is_weapon_base_estimate is True
+    assert tag_grid.badge_text == "市"
+
+    # 2) 1×1 裸下机匣（无改装配件）-> 精确价 "4.3万"（无 ">"）
+    lower = ItemRecord(
+        uid="m4a1_lower",
+        name="柯尔特 M4A1 5.56x45 卡宾枪",
+        short_name="M4A1",
+        tags=["gun"],
+        width=1,
+        height=1,
+        best_price=42_811,
+        best_source=PriceSource.FLEA,
+    )
+    tag_lower = build_overlay_tag(
+        RecognitionResult(
+            cell=GridCellBox(x=1100, y=472, w=64, h=63, cols=1, rows=1),
+            item=lower,
+            confidence=0.88,
+            is_low_confidence=False,
+            matched_via="icon+ocr",
+        ),
+        cfg,
+    )
+    assert tag_lower is not None
+    assert tag_lower.price_text == "4.3万"
+    assert tag_lower.is_weapon_base_estimate is False
+
+    # 3) 经“完整改配检视”子功能识别后 (matched_via="inspect_weapon") -> 精确价（无 ">"）
+    tag_inspected = build_overlay_tag(
+        RecognitionResult(
+            cell=GridCellBox(x=100, y=600, w=315, h=126, cols=5, rows=2),
+            item=gun,
+            confidence=0.98,
+            is_low_confidence=False,
+            matched_via="inspect_weapon",
+        ),
+        cfg,
+    )
+    assert tag_inspected is not None
+    assert tag_inspected.price_text == "4.8万"
+    assert tag_inspected.is_weapon_base_estimate is False
+
+    # 4) 护甲默认预设（tags=['noFlea','preset']）与信号棒（tags=['gun','specialSlot']）不加 ">"
+    armor_preset = ItemRecord(
+        uid="6b13m_default",
+        name="6B13 M 突击甲（Killa 版） 默认",
+        short_name="6B13 Killa 默认",
+        tags=["noFlea", "preset"],
+        width=3,
+        height=4,
+        best_price=108_000,
+        best_source=PriceSource.TRADER,
+    )
+    tag_armor = build_overlay_tag(
+        RecognitionResult(
+            cell=GridCellBox(x=100, y=300, w=189, h=252, cols=3, rows=4),
+            item=armor_preset,
+            confidence=0.90,
+            is_low_confidence=False,
+            matched_via="icon+ocr",
+        ),
+        cfg,
+    )
+    assert tag_armor is not None
+    assert tag_armor.price_text == "10.8万"
+    assert tag_armor.is_weapon_base_estimate is False
+
+    flare = ItemRecord(
+        uid="rsp30_red",
+        name="RSP-30 反应式信号弹（红色）",
+        short_name="红色信号棒",
+        tags=["gun", "noFlea", "specialSlot"],
+        width=1,
+        height=2,
+        best_price=14_000,
+        best_source=PriceSource.TRADER,
+    )
+    tag_flare = build_overlay_tag(
+        RecognitionResult(
+            cell=GridCellBox(x=200, y=300, w=63, h=126, cols=1, rows=2),
+            item=flare,
+            confidence=0.90,
+            is_low_confidence=False,
+            matched_via="icon+ocr",
+        ),
+        cfg,
+    )
+    assert tag_flare is not None
+    assert tag_flare.price_text == "1.4万"
+    assert tag_flare.is_weapon_base_estimate is False
+
+

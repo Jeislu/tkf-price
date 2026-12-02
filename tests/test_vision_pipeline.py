@@ -287,9 +287,10 @@ def test_resolution_presets_and_empty_mesh_rejection() -> None:
     assert parse_resolution_expected_cell("1920x1080") == 63.0
     assert parse_resolution_expected_cell("2560x1440") == 84.0
     assert parse_resolution_expected_cell("3440x1440") == 84.0
-    assert parse_resolution_expected_cell("3840x2160") == 126.0
     assert parse_resolution_expected_cell("2K") == 84.0
-    assert parse_resolution_expected_cell("4K") == 126.0
+    # 专注 1080p 与 2K：超界预设安全钳位至 [56, 96]，不报错崩溃
+    assert parse_resolution_expected_cell("3840x2160") == 96.0
+    assert parse_resolution_expected_cell("4K") is None
 
     # 模拟塔科夫空仓库的细密斜向网纹格（高 raw std，但 5x5 模糊后完全平坦）
     yy, xx = np.indices((52, 52))
@@ -766,9 +767,11 @@ def test_grid_detector_popup_zorder_blocks_background_swallowing() -> None:
     inner_h = 4 * pitch + 1
     pw = inner_w + 6
     ph = hdr_h + inner_h + 6
-    # 弹窗外黑阴影 + 亮灰外框 (135, 132, 128) + 暗色标题栏 + 黑分隔线
+    # 弹窗外黑阴影 + 亮灰外框 (135, 132, 128) + 暗色标题栏 + 右上角纯白 '×' 关闭按钮 + 黑分隔线
     draw.rectangle([px - 4, py - 4, px + pw + 3, py + ph + 3], fill=(4, 4, 5))
     draw.rectangle([px, py, px + pw - 1, py + ph - 1], fill=(32, 34, 36), outline=(135, 132, 128), width=2)
+    draw.line([(px + pw - 16, py + 7), (px + pw - 7, py + 16)], fill=(230, 230, 230), width=2)
+    draw.line([(px + pw - 7, py + 7), (px + pw - 16, py + 16)], fill=(230, 230, 230), width=2)
     draw.line([(px + 2, py + hdr_h), (px + pw - 3, py + hdr_h)], fill=(6, 6, 6), width=2)
 
     gx, gy = px + 3, py + hdr_h + 2
@@ -1714,12 +1717,21 @@ def test_wave5_1080p_ga_fixes(tmp_path: Path) -> None:
     """
     from tkf_price.data.icon_index import IconIndex, VisualCandidate
     from tkf_price.models import GridCellBox
-    from tkf_price.vision.grid_detector import MIN_CELL_PX, RESOLUTION_PRESETS, GridDetector
+    from tkf_price.vision.grid_detector import (
+        MAX_CELL_PX,
+        MIN_CELL_PX,
+        RESOLUTION_PRESETS,
+        GridDetector,
+    )
 
-    assert MIN_CELL_PX == 50
-    assert "720p" not in RESOLUTION_PRESETS and "1280x720" not in RESOLUTION_PRESETS
-    assert "1080p" in RESOLUTION_PRESETS and "2k" in RESOLUTION_PRESETS and "4k" in RESOLUTION_PRESETS
+    assert MIN_CELL_PX == 56 and MAX_CELL_PX == 96
+    assert "720p" not in RESOLUTION_PRESETS and "1280x720" not in RESOLUTION_PRESETS and "4k" not in RESOLUTION_PRESETS
+    assert "1080p" in RESOLUTION_PRESETS and "2k" in RESOLUTION_PRESETS and "1440p" in RESOLUTION_PRESETS
     assert OcrEngine._fix_shortname_typos("NRC饮料") == "NRG饮料"
+    # 西里尔同形字母归一（9х19 M9A3 -> 9x19m9a3）
+    from tkf_price.data.price_db import normalize_text
+    assert normalize_text("9х19 M9A3") == "9x19m9a3"
+    assert normalize_text("МP-155 Ultima") == "mp155ultima"
 
     cfg = load_config()
     db = PriceDatabase(tmp_path / "w5_ga.db", mode="pve")
@@ -1894,4 +1906,266 @@ def test_wave5_1080p_ga_fixes(tmp_path: Path) -> None:
     assert OcrEngine._parse_stack_qty("7 75", 50_000) == 75
     assert OcrEngine._parse_stack_qty("1 149", 50_000) == 1149
     assert OcrEngine._parse_stack_qty("10 000", 500_000) == 10_000
+
+
+def test_phase1_directml_fallback_and_half_area_guard(tmp_path: Path, monkeypatch) -> None:
+    """Phase 1.1 系统级回归测试：
+    1. Windows DirectML 失败注入时，OcrEngine 与 DeepVisualEmbedder 必须自动安全降级至 CPUExecutionProvider（零静默瘫痪）；
+    2. PP-OCRv5 乘号 '×' 正确归一为 'x'（SVD 7.62×5 -> svd762x5）；
+    3. 通用半面积跨桶保护：3×2 格子读出低视觉支持模糊词 '1Tac2' 时，绝不被面积仅一半的 3×1 Glock 17 Tac 2 劫持。
+    """
+    import onnxruntime as ort
+
+    from tkf_price.data.deep_embedder import DeepVisualEmbedder
+    from tkf_price.data.icon_index import IconIndex
+    from tkf_price.data.price_db import normalize_text
+    from tkf_price.data.pricing import build_overlay_tag
+    from tkf_price.models import GridCellBox, RecognitionResult
+
+    assert normalize_text("SVD 7.62×5") == "svd762x5"
+
+    # 1a) OcrEngine 避开 RapidOCR 3.10.0 DictConfig DML 缺陷，始终安全走 CPUExecutionProvider 并主动探活 text_det/text_rec
+    import rapidocr
+
+    calls: list[dict] = []
+
+    class _FakeRapidOCR:
+        def __init__(self, params=None):
+            p = dict(params or {})
+            calls.append(p)
+            self.use_dml = bool(p.get("EngineConfig.onnxruntime.use_dml", False))
+            self.text_rec = None
+            self.text_det = None
+            assert p.get("Global.log_level") == "error"
+
+        def __call__(self, img, use_det=True, use_cls=False, use_rec=True):
+            self.text_rec = object()
+            self.text_det = object()
+            return type("Res", (), {"txts": (), "scores": (), "boxes": None})()
+
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(rapidocr, "RapidOCR", _FakeRapidOCR)
+    ocr_dml = OcrEngine(enabled=True)
+    ocr_dml.warm_up()
+    assert ocr_dml._init_failed is False
+    assert ocr_dml._is_v3_api is True
+    assert ocr_dml._engine is not None and ocr_dml._engine.use_dml is False
+    assert len(calls) == 1 and calls[0]["EngineConfig.onnxruntime.use_dml"] is False
+
+    # 1b) DeepVisualEmbedder DirectML 探活 run() 失败注入 -> 必须设 enable_mem_pattern=False + ORT_SEQUENTIAL，失败后无缝回落 CPU
+    fake_model = tmp_path / "dinov2_small.onnx"
+    fake_model.write_bytes(b"fake")
+    monkeypatch.setattr(DeepVisualEmbedder, "available", property(lambda self: True))
+    ort_calls: list[tuple[object, object]] = []
+
+    class _FakeSession:
+        def __init__(self, fail_run: bool = False):
+            self._fail_run = fail_run
+
+        def get_inputs(self):
+            return [type("Inp", (), {"name": "x"})()]
+
+        def get_providers(self):
+            return ["DmlExecutionProvider"] if self._fail_run else ["CPUExecutionProvider"]
+
+        def run(self, out_names, feed):
+            if self._fail_run:
+                raise RuntimeError("Simulated DX12 INT8 op failure on first run()")
+            return [np.zeros((1, 384), dtype=np.float32)]
+
+    def _fake_infer_session(path, sess_options=None, providers=None):
+        ort_calls.append((sess_options, providers))
+        if providers and any("DmlExecutionProvider" in str(p) for p in providers):
+            assert sess_options.enable_mem_pattern is False
+            assert sess_options.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
+            return _FakeSession(fail_run=True)
+        return _FakeSession(fail_run=False)
+
+    monkeypatch.setattr(ort, "InferenceSession", _fake_infer_session)
+    emb = DeepVisualEmbedder(model_path=fake_model)
+    assert emb.warm_up() is True
+    assert emb._init_failed is False and emb._session is not None
+    assert len(ort_calls) == 2 and ort_calls[1][1] == ["CPUExecutionProvider"]
+
+    # 1c) "Gunsight" 头盔预设绝不因 'gun' 子串被误判为枪械保底估价 (>价格)
+    helmet_preset = ItemRecord(
+        uid="gunsight_helmet",
+        name="Fast MT Gunsight Preset",
+        short_name="Gunsight",
+        tags=["preset", "helmet"],
+        slots=4,
+        width=2,
+        height=2,
+        best_price=180_000,
+        best_source=PriceSource.FLEA,
+    )
+    tag_h = build_overlay_tag(
+        RecognitionResult(
+            cell=GridCellBox(x=0, y=0, w=126, h=126, cols=2, rows=2),
+            item=helmet_preset,
+            confidence=0.95,
+            is_low_confidence=False,
+            matched_via="icon+ocr",
+        ),
+        load_config().display,
+    )
+    assert tag_h is not None and tag_h.is_weapon_base_estimate is False and not tag_h.price_text.startswith(">")
+
+    # 2) 通用半面积跨桶保护：3×2 格子 + ocr='1Tac2'（无视觉支持）严禁命中 3×1 Glock 17 Tac 2
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "half_area.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="glock_tac2",
+                    name="Glock 17 9x19 手枪 Tac 2",
+                    short_name="GLOCK17 Tac 2",
+                    en_name="Glock 17 9x19 pistol Tac 2",
+                    en_short_name="GLOCK17 Tac 2",
+                    tags=["preset"],
+                    slots=3,
+                    width=3,
+                    height=1,
+                    best_price=55_555,
+                    best_source=PriceSource.FLEA,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=120.0,
+            eur_to_rub=130.0,
+            synced_at=1_700_000_000.0,
+        )
+    )
+    pipe = HybridVisionPipeline(
+        cfg=cfg,
+        db=db,
+        icon_index=IconIndex({}),
+        ocr=OcrEngine(enabled=False),
+        skip_state_gate=True,
+    )
+    res_block = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(96, 138, 189, 125, 3, 2),
+        bgr_crop=np.zeros((125, 189, 3), dtype=np.uint8),
+        visual_cands=[],
+        ocr_text="1Tac2",
+        ocr_conf=0.91,
+    )
+    assert res_block is None, f"3×2 格不应被半面积 3×1 手枪劫持: {res_block}"
+
+
+def test_phase1_single_cjk_keycard_and_armband_slot_guards(tmp_path: Path, monkeypatch) -> None:
+    """Phase 1.3 通用系统级回归测试：
+    1. 单字截断 OCR（如白卡 '钥匙卡' 被切剩 '卡'）严禁通过 fuzz.ratio 模糊匹配 2 字高价彩色黑/红/绿/黄卡；
+    2. 装备栏 2×1『臂带』槽位读出 'Rivals' / 'UNTAR' 时，通过格顶标题栏物理互斥约束锁定对应 1×1 臂带，绝不退化成眼镜/半面巾/圆帽/头盔。
+    """
+    from tkf_price.data.icon_index import IconIndex
+    from tkf_price.models import GridCellBox
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "p0_guards.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="green_card",
+                    name="实验室钥匙卡·绿",
+                    short_name="绿卡",
+                    en_name="TerraGroup Labs keycard (Green)",
+                    en_short_name="Green",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=930_049,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="yellow_card",
+                    name="实验室钥匙卡·黄",
+                    short_name="黄卡",
+                    en_name="TerraGroup Labs keycard (Yellow)",
+                    en_short_name="Yellow",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=297_542,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="rivals_armband",
+                    name="Rivals 2020 臂带",
+                    short_name="Rivals",
+                    en_name="Armband (Rivals 2020)",
+                    en_short_name="Rivals",
+                    tags=["wearable"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=351_403,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="rivals_glasses",
+                    name="Twitch Rivals 2020 眼镜",
+                    short_name="Rivals",
+                    en_name="Twitch Rivals 2020 glasses",
+                    en_short_name="Rivals",
+                    tags=["glasses", "wearable"],
+                    slots=2,
+                    width=2,
+                    height=1,
+                    best_price=12_800,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="rivals_beanie",
+                    name="Rivals 2020 圆帽",
+                    short_name="Rivals",
+                    en_name="Rivals 2020 beanie",
+                    en_short_name="Rivals",
+                    tags=["wearable"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=628,
+                    best_source=PriceSource.FLEA,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=120.0,
+            eur_to_rub=130.0,
+            synced_at=1_700_000_000.0,
+        )
+    )
+
+    # 1) 单字 '卡' 绝不能模糊命中 '绿卡'/'黄卡'
+    assert db.match_short_name("卡", candidate_uids=["green_card", "yellow_card"], min_score=60.0) == []
+
+    # 2) 装备栏 2×1『臂带』槽位读出 'Rivals' -> 锁定 Rivals 2020 臂带 (35.1万)，绝不命中 2×1 眼镜 (1.3万) 或 1×1 圆帽 (628)
+    ocr_mock = OcrEngine(enabled=False)
+    monkeypatch.setattr(ocr_mock, "read_slot_header", lambda frame, x, y, w, cpx: "臂带>")
+    pipe = HybridVisionPipeline(
+        cfg=cfg,
+        db=db,
+        icon_index=IconIndex({}),
+        ocr=ocr_mock,
+        skip_state_gate=True,
+    )
+    pipe._active_frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    pipe._active_cell_px = 63.0
+    pipe._active_slot_hdr_cache = {}
+    res_arm = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(80, 334, 128, 66, 2, 1),
+        bgr_crop=np.zeros((66, 128, 3), dtype=np.uint8),
+        visual_cands=[],
+        ocr_text="Rivals",
+        ocr_conf=0.92,
+    )
+    assert res_arm is not None and res_arm.item is not None
+    assert res_arm.item.uid == "rivals_armband"
+    assert not res_arm.is_low_confidence
+
+
 
