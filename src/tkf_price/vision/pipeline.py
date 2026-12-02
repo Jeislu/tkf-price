@@ -1064,7 +1064,20 @@ class HybridVisionPipeline:
                 ocr_text=ocr_text,
             )
 
-        is_dogtag_hit = self._is_dogtag_item(item) and top1.score >= 0.78
+        is_clipped_1x1 = (
+            cell.cols == 1
+            and cell.rows == 1
+            and min(cell.w, cell.h) / float(max(1, max(cell.w, cell.h))) < 0.90
+        )
+        top2_item = self.db.get(visual_cands[1].uid) if len(visual_cands) >= 2 else None
+        is_dogtag_hit = self._is_dogtag_item(item) and (
+            top1.score >= 0.78
+            or (
+                is_clipped_1x1
+                and top1.score >= 0.58
+                and (margin >= 0.08 or (top2_item is not None and self._is_dogtag_item(top2_item)))
+            )
+        )
         ultra_strong_visual = (not top1.has_visual_twin) and top1.score >= 0.85 and margin >= 0.10
         meaningful_ocr = "".join(
             ch for ch in ocr_text if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff")
@@ -1766,12 +1779,20 @@ class HybridVisionPipeline:
         # 滚动底边/局部裁切/轻微单排错并兜底（仅限单排/单列 1×N / N×1 且 <=3 格！
         # 绝不触碰 >=2×2 穿戴槽，彻底杜绝 2×2 穿戴 SV-98/AKS-74U 误落入 2×1 脚架/枪托，同时保留 3×1 黄卡与 1×3 炼乳！）
         _major_gear_tags = ("rig", "backpack", "helmet", "armor", "gun", "preset", "container")
+        is_bot_clipped_1x1 = cell.cols == 1 and cell.rows == 1 and cell.h < int(round(cell.w * 0.82))
         if (
             (cell.cols == 1 or cell.rows == 1)
             and area_cells <= 3
             and top_dim_text < 90.0
-            and ocr_conf >= 0.85
-            and ((has_cjk and len(norm_ocr_raw) >= 2) or (not has_cjk and len(norm_ocr_raw) >= 4))
+            and (
+                ocr_conf >= 0.85
+                or (is_bot_clipped_1x1 and has_cjk and len(norm_ocr_raw) >= 3 and ocr_conf >= 0.80)
+            )
+            and (
+                (has_cjk and len(norm_ocr_raw) >= 2)
+                or (not has_cjk and len(norm_ocr_raw) >= 4)
+                or (not has_cjk and is_bot_clipped_1x1 and len(norm_ocr_raw) == 3 and ocr_conf >= 0.90)
+            )
             and not (cell.cols == 2 and cell.rows == 1 and raw_lower in ("usec", "bear"))
         ):
             edge_hits = self.db.match_short_name(
@@ -1844,15 +1865,18 @@ class HybridVisionPipeline:
         )
         if (
             area_cells >= 4
-            and (top_dim_text < 90.0 or top_dim_is_zero_secure_box)
+            and (top_dim_text < 98.0 or top_dim_is_zero_secure_box)
             and ocr_conf >= 0.76
             and (
                 (has_cjk and len(eq_query) >= 2)
                 or len(eq_query) >= 3
             )
         ):
+            # 若同尺寸桶已有模糊高分（90<=top_dim_text<98，如 2×2 Maska/6B47），仅当跨尺寸全局存在精确 99+ 命中
+            # （如折叠 2×2 AKS-74U 精确压过同桶模糊 AKS-74）才走装备栏兜底，避免覆盖同尺寸变体视觉精排！
+            eq_min_score = 99.0 if (top_dim_text >= 90.0 and not top_dim_is_zero_secure_box) else 94.0
             global_hits = self.db.match_short_name(
-                eq_query, candidate_uids=None, limit=12, min_score=94.0
+                eq_query, candidate_uids=None, limit=12, min_score=eq_min_score
             )
             equip_hits = [
                 (it, sc)
@@ -1861,6 +1885,8 @@ class HybridVisionPipeline:
                     any(t in _equip_tags for t in it.tags)
                     and "barter" not in it.tags
                     and not ("安全箱" in it.name and it.best_price == 0)
+                    # 严禁被弹窗遮挡出的竖向 1 列细条（如 1×5 缝隙）误命中 >=2×2 大背包/胸挂（保留底边水平半行 5×1 武器箱！）
+                    and not (cell.cols == 1 and cell.rows >= 4 and min(it.width, it.height) >= 2)
                 )
             ]
             if equip_hits:
@@ -1964,6 +1990,7 @@ class HybridVisionPipeline:
                 if (
                     any(t in _equip_tags for t in it.tags)
                     and it.best_price > 0
+                    and not (cell.cols == 1 and cell.rows >= 4 and min(it.width, it.height) >= 2)
                     and (
                         area_cells >= 4
                         or (it.width, it.height) in {(cell.cols, cell.rows), (cell.rows, cell.cols)}
@@ -2099,7 +2126,7 @@ class HybridVisionPipeline:
         # 提取 OCR 中的显式型号/口径/房间数字（如 .50 / 218 / 222 / M80），用于拦截 6.5 vs .50 或 218 vs 108 错数字！
         ocr_nums = set(_NUM_TOKEN_RE.findall(raw_stripped))
         ocr_low_full = raw_stripped.lower()
-        scored_cands: list[tuple[float, float, float, ItemRecord]] = []
+        scored_cands: list[tuple[float, float, float, float, float, ItemRecord]] = []
 
         # 识别同名可交易主体，用于淘汰 450₽/0₽ 禁售死克隆体（彻底修复 BT 120发装 13万 & 文件包 13.1万！）
         tradable_names = {
@@ -2276,48 +2303,58 @@ class HybridVisionPipeline:
             if exact_short:
                 if exact_tie_count > 1:
                     # 精确简称并列保底 >= 0.76（严格高于 strong_prefix 的 0.74 保底，杜绝真 Fast MT 输给 Tac-Kek 仿制品！）
-                    fused = min(0.99, max(0.76, 0.52 + 0.44 * max(0.0, tie_vis) + 0.04 * t_norm))
+                    raw_fused = 0.52 + 0.44 * max(0.0, tie_vis) + 0.04 * t_norm
+                    fused = min(0.99, max(0.76, raw_fused))
                 else:
-                    fused = min(0.99, 0.78 + 0.18 * max(0.0, v_score) + 0.04 * t_norm)
+                    raw_fused = 0.78 + 0.18 * max(0.0, v_score) + 0.04 * t_norm
+                    fused = min(0.99, raw_fused)
             elif exact_single_cjk:
-                fused = min(0.92, max(0.75, 0.40 * v_score + 0.60 * t_norm))
+                raw_fused = 0.40 * v_score + 0.60 * t_norm
+                fused = min(0.92, max(0.75, raw_fused))
             elif strong_prefix:
-                fused = min(0.95, max(0.72, 0.36 * max(0.0, tie_vis) + 0.64 * t_norm))
+                raw_fused = 0.36 * max(0.0, tie_vis) + 0.64 * t_norm
+                fused = min(0.95, max(0.72, raw_fused))
             elif cjk_typo_verified:
-                fused = min(0.90, max(0.72, 0.50 * v_score + 0.50 * t_norm))
+                raw_fused = 0.50 * v_score + 0.50 * t_norm
+                fused = min(0.90, max(0.72, raw_fused))
             elif eff_text_score >= 92.0 and v_score >= 0.45:
-                fused = max(0.86, 0.35 * v_score + 0.65 * t_norm)
+                raw_fused = 0.35 * v_score + 0.65 * t_norm
+                fused = max(0.86, raw_fused)
             else:
-                fused = 0.48 * v_score + 0.52 * t_norm
+                raw_fused = 0.48 * v_score + 0.52 * t_norm
+                fused = raw_fused
 
             fused = fused + var_bonus - num_penalty
+            raw_fused = raw_fused + var_bonus - num_penalty
             # 重罚 0₽ noFlea 任务/活动克隆体（如「文件」0₽ vs 「文件包」13.1万），不影响 0₽ 安全箱
             if item.best_price == 0 and "noFlea" in item.tags and "安全箱" not in item.name:
                 fused -= 0.35
+                raw_fused -= 0.35
 
-            scored_cands.append((fused, tie_vis, v_score, item))
+            scored_cands.append((fused, raw_fused, tie_vis, v_score, eff_text_score, item))
 
         if not scored_cands:
             return None
 
         # 彻底删除旧版“同分偏向高价物品”的价格偏置决胜器！
-        # 严格按 (融合分, 色度+轮廓+绝对明暗视觉分, 非0₽克隆优先) 排序
+        # 严格按 (融合分, 未截断原始融合分[防止保底0.72抹平前缀领先如检查->检查站], 视觉分, 非0₽克隆优先) 排序
         scored_cands.sort(
             key=lambda x: (
                 round(x[0], 3),
                 round(x[1], 4),
-                1 if x[3].best_price > 0 else 0,
-                0 if "noFlea" in x[3].tags else 1,
+                round(x[2], 4),
+                1 if x[5].best_price > 0 else 0,
+                0 if "noFlea" in x[5].tags else 1,
             ),
             reverse=True,
         )
-        best_fused, best_tie_vis, best_v_score, best_item = scored_cands[0]
+        best_fused, _best_raw, best_tie_vis, best_v_score, best_text_sc, best_item = scored_cands[0]
 
-        # 高价差同名碰撞防呆：若前两名价格相差 >= 2.2 倍且视觉+色度及 DINOv2 区分均极微弱 (< 0.028)，
-        # 绝不允许盲猜更贵的那一个（跳过同名 noFlea 克隆，且尊重 DINOv2 真实领先如 beg_01 169万 M-2 战术剑！）
+        # 高价差同名碰撞防呆：若前两名文本近分 (<4分) 且价格相差 >= 2.2 倍且视觉+色度及 DINOv2 区分均极微弱 (< 0.028)，
+        # 绝不允许盲猜更贵的那一个（跳过同名 noFlea 克隆，尊重前缀明显领先如 检查->检查站 与 DINOv2 真实领先如 M-2 战术剑！）
         force_low_conf = False
         if len(scored_cands) >= 2:
-            sec_fused, sec_tie_vis, sec_v_score, sec_item = scored_cands[1]
+            sec_fused, _sec_raw, sec_tie_vis, sec_v_score, sec_text_sc, sec_item = scored_cands[1]
             sec_base_sn = sec_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
             best_base_sn = best_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
             is_same_item_variant = (
@@ -2326,6 +2363,7 @@ class HybridVisionPipeline:
             )
             if (
                 not is_same_item_variant
+                and abs(best_text_sc - sec_text_sc) < 4.0
                 and best_item.best_price > 0
                 and sec_item.best_price > 0
                 and best_item.best_price >= sec_item.best_price * 2.2

@@ -742,11 +742,11 @@ def test_grid_detector_popup_zorder_blocks_background_swallowing() -> None:
     """回归测试 Pass-4 P1-1：浮动容器弹窗（如钥匙收纳）叠加在底层背包上时，顶层弹窗物品不得被底层伪大框吞并。"""
     from tkf_price.vision.grid_detector import GridDetector
 
-    canvas = Image.new("RGB", (1280, 720), (14, 15, 17))
+    canvas = Image.new("RGB", (1920, 1080), (14, 15, 17))
     draw = ImageDraw.Draw(canvas)
-    pitch = 42
+    pitch = 63
 
-    # 1) 底层 7×7 背包（(420, 140)）和右侧常规 6×6 仓库确保 cell_px 稳定在 42px
+    # 1) 底层 7×7 背包（(630, 210)）和右侧常规 6×6 仓库确保 cell_px 稳定在 63px (1080p)
     def draw_grid(gx: int, gy: int, cols: int, rows: int, border=(82, 88, 94)) -> None:
         w = cols * pitch + 1
         h = rows * pitch + 1
@@ -756,12 +756,12 @@ def test_grid_detector_popup_zorder_blocks_background_swallowing() -> None:
         for r in range(1, rows):
             draw.line([(gx, gy + r * pitch), (gx + w - 1, gy + r * pitch)], fill=border, width=1)
 
-    draw_grid(420, 140, 7, 7)
-    draw_grid(860, 140, 6, 6)
+    draw_grid(630, 210, 7, 7)
+    draw_grid(1260, 210, 6, 6)
 
-    # 2) 在底层背包正上方绘制一个带 20px 暗色标题栏 + 亮灰外框的 4×4 浮动弹窗（模拟钥匙收纳）
-    px, py = 490, 200
-    hdr_h = 20
+    # 2) 在底层背包正上方绘制一个带 26px 暗色标题栏 + 亮灰外框的 4×4 浮动弹窗（模拟钥匙收纳）
+    px, py = 735, 300
+    hdr_h = 26
     inner_w = 4 * pitch + 1
     inner_h = 4 * pitch + 1
     pw = inner_w + 6
@@ -774,7 +774,7 @@ def test_grid_detector_popup_zorder_blocks_background_swallowing() -> None:
     gx, gy = px + 3, py + hdr_h + 2
     draw_grid(gx, gy, 4, 4, border=(86, 92, 98))
 
-    # 在弹窗内放入 3 个 1×1 合成图标（缩放至 42px 格子尺寸）
+    # 在弹窗内放入 3 个 1×1 合成图标（63px 格子尺寸）
     sp_med = _make_sprite(1, 1, "medkit").resize((pitch + 1, pitch + 1))
     sp_bolt = _make_sprite(1, 1, "bolt").resize((pitch + 1, pitch + 1))
     expected_centers: list[tuple[int, int]] = []
@@ -1704,12 +1704,194 @@ def test_wave4_micro_patch_regressions(tmp_path: Path) -> None:
     assert not out_trader.inventory_open, "auto 模式 Stash -> Trader 未触发全屏切换负面 UI 拦截！"
 
 
+def test_wave5_1080p_ga_fixes(tmp_path: Path) -> None:
+    """回归测试（1080p+ GA 优化波次）：
+    1. 明确仅支持 1080p+（MIN_CELL_PX==50，移除 720p 预设）；
+    2. 'NRC饮料' -> 'NRG饮料' 纠偏生效；
+    3. 弹窗遮挡露出的 1×5 细条（ocr='xpack'/'Scav背包'）绝不误命中 4×5 大背包；
+    4. 滚动底边裁切 1×1 半格 (63×41px) 精确匹配 3 字母唯一简称 MRE，裁切 1×1 狗牌 (109×127px) 正常放行；
+    5. 中性灰悬停高亮阶跃边 (35 -> 92) 触发 _measure_vertical_seam 的 has_tint_step=True。
+    """
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+    from tkf_price.vision.grid_detector import MIN_CELL_PX, RESOLUTION_PRESETS, GridDetector
 
+    assert MIN_CELL_PX == 50
+    assert "720p" not in RESOLUTION_PRESETS and "1280x720" not in RESOLUTION_PRESETS
+    assert "1080p" in RESOLUTION_PRESETS and "2k" in RESOLUTION_PRESETS and "4k" in RESOLUTION_PRESETS
+    assert OcrEngine._fix_shortname_typos("NRC饮料") == "NRG饮料"
 
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "w5_ga.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="scav_bp",
+                    name="Scav背包",
+                    short_name="Scav背包",
+                    en_name="Scav Backpack",
+                    en_short_name="ScavBP",
+                    tags=["backpack"],
+                    slots=20,
+                    width=4,
+                    height=5,
+                    best_price=28_592,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="mre_ration",
+                    name="MRE野战口粮",
+                    short_name="MRE",
+                    en_name="MRE ration pack",
+                    en_short_name="MRE",
+                    tags=["provisions"],
+                    slots=2,
+                    width=1,
+                    height=2,
+                    best_price=35_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="usec_dogtag",
+                    name="USEC 狗牌",
+                    short_name="USEC",
+                    en_short_name="USEC",
+                    tags=["dogtag"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=459,
+                    best_source=PriceSource.TRADER,
+                ),
+                ItemRecord(
+                    uid="weapon_case",
+                    name="武器箱",
+                    short_name="武器箱",
+                    en_short_name="Weapon case",
+                    tags=["container"],
+                    slots=10,
+                    width=5,
+                    height=2,
+                    best_price=2_992_615,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="checkpoint_key",
+                    name="军事基地检查站钥匙",
+                    short_name="检查站",
+                    en_short_name="Checkpoint",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=481_432,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="xray_key",
+                    name="X光检查室钥匙",
+                    short_name="X光",
+                    en_short_name="X-ray",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=86_223,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="m4a1_upper",
+                    name="柯尔特M4A1 5.56x45突击步枪上机匣",
+                    short_name="M4A1",
+                    en_short_name="M4A1",
+                    tags=["mods"],
+                    slots=2,
+                    width=2,
+                    height=1,
+                    best_price=19_199,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="mk18_upper",
+                    name="Sword Int. Mk-18 mod 1上机匣",
+                    short_name="Mk-18上机匣",
+                    en_short_name="Mk-18 upper",
+                    tags=["mods"],
+                    slots=2,
+                    width=2,
+                    height=1,
+                    best_price=15_000,
+                    best_source=PriceSource.FLEA,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-02",
+        ),
+        mode="pve",
+    )
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
 
+    # 3) 1×5 遮挡细条绝不命中 4×5 Scav背包（无论是中文简称还是英文残串 'xpack'）
+    for txt in ("Scav背包", "xpack"):
+        res_sliver = pipe._fuse_visual_and_shortname(
+            cell=GridCellBox(1168, 330, 64, 315, 1, 5),
+            bgr_crop=np.zeros((315, 64, 3), dtype=np.uint8),
+            visual_cands=[],
+            ocr_text=txt,
+            ocr_conf=0.95,
+        )
+        assert res_sliver is None or res_sliver.item is None or res_sliver.item.uid != "scav_bp"
 
+    # 4a) 底部滚动裁切 63×41px 半格唯一 3 字母简称 MRE 正常命中
+    res_mre = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(1391, 898, 63, 41, 1, 1),
+        bgr_crop=np.zeros((41, 63, 3), dtype=np.uint8),
+        visual_cands=[],
+        ocr_text="MRE",
+        ocr_conf=0.96,
+    )
+    assert res_mre is not None and res_mre.item is not None and res_mre.item.uid == "mre_ration"
 
+    # 4b) 右侧裁切 109×127px 狗牌（视觉 0.62）正常放行
+    res_dt = pipe._fallback_visual_decision(
+        cell=GridCellBox(3346, 156, 109, 127, 1, 1),
+        visual_cands=[VisualCandidate("usec_dogtag", 0.62, 0.65, 0.55, False, False, ())],
+        ocr_text="AslanPow",
+        ocr_conf=0.90,
+    )
+    assert not res_dt.is_low_confidence and res_dt.item is not None and res_dt.item.uid == "usec_dogtag"
 
+    # 5) 中性灰悬停阶跃边 (35 -> 92) 必须触发 has_tint_step=True
+    syn = np.full((80, 120, 3), 34, dtype=np.uint8)
+    syn[:, 60:] = 92
+    syn[:, 59] = 72
+    g = cv2.cvtColor(syn, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    rv_v = np.zeros_like(g)
+    rv_v[:, 59] = 4.0
+    _, _, _, has_step = GridDetector._measure_vertical_seam(rv_v, g, syn, 60, 10, 70, cell_px=63.0)
+    assert has_step is True
 
+    # 6) 底边水平裁切 5×1 武器箱必须正常保留（不因 1×5 竖条屏蔽规则被误杀！）
+    res_wc = pipe._fuse_visual_and_shortname(
+        cell=GridCellBox(818, 843, 315, 63, 5, 1),
+        bgr_crop=np.zeros((63, 315, 3), dtype=np.uint8),
+        visual_cands=[],
+        ocr_text="武器箱",
+        ocr_conf=0.99,
+    )
+    assert res_wc is not None and res_wc.item is not None and res_wc.item.uid == "weapon_case"
 
+    # 7) 右侧截断 1 汉字简称前缀 '检查' -> '检查站' (91.5) 严格优先于全名子串 'X光检查室钥匙'
+    chk_hits = db.match_short_name("检查", candidate_uids=db.dim_candidate_uids(1, 1), limit=5, min_score=60.0)
+    assert chk_hits and chk_hits[0][0].uid == "checkpoint_key"
+    assert OcrEngine._fix_shortname_typos("M4A1上机屋") == "M4A1上机匣"
+    # 8) 复合简称 'M4A1上机匣' 严格优先命中柯尔特 M4A1 上机匣而非 Mk-18 上机匣；现金 '7 75' 绝不误连成 775
+    rec_hits = db.match_short_name("M4A1上机匣", candidate_uids=db.dim_candidate_uids(2, 1), limit=5, min_score=60.0)
+    assert rec_hits and rec_hits[0][0].uid == "m4a1_upper" and rec_hits[0][1] >= 92.0
+    assert OcrEngine._parse_stack_qty("7 75", 50_000) == 75
+    assert OcrEngine._parse_stack_qty("1 149", 50_000) == 1149
+    assert OcrEngine._parse_stack_qty("10 000", 500_000) == 10_000
 

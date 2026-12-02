@@ -574,6 +574,9 @@ class PriceDatabase:
                         and (q_len / max(1, sn_len)) >= min_prefix_ratio
                     ):
                         s_cur = 89.5 + 4.0 * (q_len / max(1, sn_len))
+                    elif has_cjk_q and q_len >= 2 and sn_len == q_len + 1 and sn.startswith(query):
+                        # 右侧视口裁掉最后 1 个汉字的短简称前缀（如 '检查' -> '检查站' 48.1万）优先于仅含子串的无关全名（如 X光检查室钥匙）
+                        s_cur = 91.5
                     elif sn_len <= 4 or q_len <= 4:
                         s_cur = float(fuzz.ratio(query, sn))
                     elif q_len >= 3 and query in sn:
@@ -595,6 +598,24 @@ class PriceDatabase:
                             name_score = 84.0 + 6.0 * (q_len / max(1, len(fn)))
                         elif q_len >= 4:
                             name_score = float(fuzz.ratio(query, fn)) * 0.88
+                        if (
+                            has_cjk_q
+                            and q_len >= 4
+                            and name_score < 92.5
+                            and short_pairs
+                        ):
+                            # 简中客户端复合简称（如 'M4A1上机匣'）：DB shortName='M4A1' 为前缀，且余下汉字后缀 '上机匣' 同时存在于全名
+                            for sn, _ in short_pairs:
+                                if len(sn) >= 3 and query.startswith(sn):
+                                    rem = query[len(sn) :]
+                                    if (
+                                        len(rem) >= 2
+                                        and any("\u4e00" <= ch <= "\u9fff" for ch in rem)
+                                        and sn in fn
+                                        and rem in fn
+                                    ):
+                                        name_score = max(name_score, 92.5)
+                                        break
                         if name_score > score:
                             score = name_score
                 if score >= min_score:

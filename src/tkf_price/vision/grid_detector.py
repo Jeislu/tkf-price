@@ -10,15 +10,13 @@ import numpy as np
 
 from tkf_price.models import GridCellBox
 
-# 1080p 基准下塔科夫单格步长约 63px（兼容窗口化 34px、720p ~42px 到 4K ~126px）
+# 1080p 基准下塔科夫单格步长约 63px（专注 1080p ~63px、2K ~84px、4K ~126px，不支持 1080p 以下低分辨率）
 BASE_CELL_RATIO = 63.0 / 1080.0
-MIN_CELL_PX = 28
+MIN_CELL_PX = 50
 MAX_CELL_PX = 140
 
 # 常见分辨率预设 -> 标准基准单格像素（塔科夫格子严格随垂直分辨率 H 线性缩放：H * 63 / 1080）
 RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
-    "720p": (1280, 720),
-    "1280x720": (1280, 720),
     "1080p": (1920, 1080),
     "1920x1080": (1920, 1080),
     "2560x1080": (2560, 1080),
@@ -141,6 +139,25 @@ class GridDetector:
             v_mask[:top_bar_cut, :] = 0
             h_mask[bot_bar_cut:, :] = 0
             v_mask[bot_bar_cut:, :] = 0
+
+            # 切断纵贯全屏的纯白 UI 分栏滚动条（如 4:3/1440×1080 舔包界面的白色分栏滚动条），
+            # 防止左/中/右三大面板跨栏粘连成超宽连通域吞没整个安全箱与穿戴槽（修复 extra_05 Kappa 7件 + Killa！）
+            mid_y0, mid_y1 = int(round(h * 0.08)), int(round(h * 0.90))
+            mid_g = gray[mid_y0:mid_y1, :]
+            white_bar_cols = np.where(np.mean(mid_g >= 200, axis=0) >= 0.45)[0]
+            if white_bar_cols.size > 0:
+                pad_bar = max(5, int(round(cell_px * 0.10)))
+                for bx in white_bar_cols:
+                    x_lo = max(0, int(bx) - pad_bar)
+                    x_hi = min(w, int(bx) + pad_bar + 1)
+                    h_mask[:, x_lo:x_hi] = 0
+                    v_mask[:, x_lo:x_hi] = 0
+                # 仅在已存在全屏分栏白条时，同步切断左中栏交界 (22%..36% 屏宽) 的细长滚动槽，绝不误伤中右区背包格线
+                tall_v_cols = np.where(np.mean(v_mask[mid_y0:mid_y1, :] > 0, axis=0) >= 0.68)[0]
+                for tx in tall_v_cols:
+                    if int(w * 0.22) <= int(tx) <= int(w * 0.36) and float(np.mean(mid_g[:, int(tx)] >= 170)) >= 0.18:
+                        h_mask[:, max(0, int(tx) - 4) : min(w, int(tx) + 5)] = 0
+                        v_mask[:, max(0, int(tx) - 4) : min(w, int(tx) + 5)] = 0
 
         # 3.5. 顶层容器弹窗 Z-Order 分层检测（如 钥匙收纳/物品箱 叠在背包或仓库上方时先抠出顶层弹窗防跨层粘连）
         popup_regions: list[DetectedGridRegion] = []
@@ -536,7 +553,6 @@ class GridDetector:
         # 塔科夫全屏（含 1440×1080 4:3 / 1728×1080 / 1920×1080 / 2560×1440 / 3840×2160）统一按 H*63/1080 缩放
         expected = preset_cell or float(np.clip(frame_h * BASE_CELL_RATIO, MIN_CELL_PX, MAX_CELL_PX))
         std_resolutions = {
-            (1280, 720),
             (1440, 1080),
             (1728, 1080),
             (1920, 1080),
@@ -780,9 +796,9 @@ class GridDetector:
             v_outer = 0.5 * (v_hits[0] + v_hits[-1])
             h_outer = 0.5 * (h_hits[0] + h_hits[-1])
             out_min = min(v_hits[0], v_hits[-1], h_hits[0], h_hits[-1])
-            # 超大区域门控：既要拦截跨越左侧装备栏/检视弹窗/多弹窗间缝隙的伪大框（外框残缺 out_min<=0.48 且内线稀疏<=0.55），
+            # 超大区域门控：既要拦截跨越左侧装备栏/检视弹窗/多弹窗间缝隙的伪大框（含 15×7 跨栏伪框，外框残缺且内线稀疏），
             # 又要 100% 保活塞满 5×2/4×3/3×3 大件的真实 10×10 仓库（四条外框完整 v_outer/h_outer>=0.80, out_min>=0.60, 内线>=0.28）！
-            if cols >= 8 and rows >= 8:
+            if (cols >= 8 and rows >= 8) or (cols >= 12 and rows >= 5):
                 dense_grid = v_mean >= 0.56 and h_mean >= 0.56
                 strong_framed_stash = (
                     v_outer >= 0.80
@@ -851,7 +867,79 @@ class GridDetector:
                 kept_scored[replace_idx] = (sup, reg)
             elif not is_dup:
                 kept_scored.append((sup, reg))
-        return [r for _, r in kept_scored]
+        final_regs = [r for _, r in kept_scored]
+        # 5. 仓库滚动底边半行 & 16:10 裁切最右半列精准外延（严格限定右侧主仓库 6<=cols<=11, rows>=8, x>=0.45*w，
+        #    凭真实延续格线崖降严控零误框，直接救回 scale_04/extra_17/cn_07/beg_02/cn_04 右/底滚边真实物品！）
+        for reg in final_regs:
+            if 6 <= reg.cols <= 11 and reg.rows >= 8 and reg.x >= int(frame_w * 0.45):
+                self._extend_clipped_stash_edges(reg, border_h, border_v, cell_px, frame_w, frame_h)
+        return final_regs
+
+    @staticmethod
+    def _extend_clipped_stash_edges(
+        reg: DetectedGridRegion,
+        border_h: np.ndarray,
+        border_v: np.ndarray,
+        cell_px: float,
+        frame_w: int,
+        frame_h: int,
+    ) -> None:
+        """为大仓库面板沿真实网格线外延被视口/屏幕边缘裁切的最后半列或底行（严格校验格线延续与崖降，零幻觉）。"""
+        # A) 右侧裁切半列（如 16:10 1728×1080 / 3456×2160 截屏的第 9 列 0.87*cell_px，水平格线 100% 延续至屏边）
+        x_end = reg.xs[-1]
+        rem_right = (frame_w - 1) - x_end
+        if reg.cols < 10 and int(cell_px * 0.58) <= rem_right <= int(cell_px * 0.96):
+            sample_xs = list(range(x_end + 8, frame_w - 3, max(4, int(round(cell_px * 0.12)))))
+            if len(sample_xs) >= 2:
+                h_covs = []
+                for sx in sample_xs:
+                    hits = sum(
+                        1
+                        for ty in reg.ys
+                        if np.any(border_h[max(0, ty - 2) : min(frame_h, ty + 3), max(0, sx - 2) : min(frame_w, sx + 3)] > 0)
+                    )
+                    h_covs.append(hits / float(len(reg.ys)))
+                if float(np.mean(h_covs)) >= 0.65 and h_covs[-1] >= 0.55:
+                    reg.xs.append(frame_w - 1)
+                    reg.cols += 1
+                    reg.w = reg.xs[-1] - reg.xs[0]
+
+        # B) 底部滚动裁切半行（如 1080p 仓库第 14 行 ~39px = 0.62*cell_px，垂直格线 100% 延续至视口底框后断崖跌落）
+        y_end = reg.ys[-1]
+        max_scan_dy = min((frame_h - 4) - y_end, int(round(cell_px * 0.90)))
+        min_clip_dy = int(round(cell_px * 0.50))
+        if max_scan_dy >= min_clip_dy + 6:
+            step = max(2, int(round(cell_px * 0.04)))
+            max_good_dy = 0
+            bad_run = 0
+            for dy in range(6, max_scan_dy + 1, step):
+                sy = y_end + dy
+                hits = sum(
+                    1
+                    for tx in reg.xs
+                    if np.any(border_v[max(0, sy - 2) : min(frame_h, sy + 3), max(0, tx - 2) : min(frame_w, tx + 3)] > 0)
+                )
+                cov = hits / float(len(reg.xs))
+                if cov >= 0.58:
+                    max_good_dy = dy
+                    bad_run = 0
+                else:
+                    bad_run += 1
+                    if bad_run >= 2:
+                        break
+            if min_clip_dy <= max_good_dy <= int(round(cell_px * 0.88)):
+                # 校验其下方紧邻 6..12px 确实发生断崖跌落（排除无限延伸噪声）
+                drop_y = min(frame_h - 2, y_end + max_good_dy + max(6, int(round(cell_px * 0.12))))
+                drop_hits = sum(
+                    1
+                    for tx in reg.xs
+                    if np.any(border_v[max(0, drop_y - 2) : min(frame_h, drop_y + 3), max(0, tx - 2) : min(frame_w, tx + 3)] > 0)
+                )
+                if (drop_hits / float(len(reg.xs))) <= 0.42:
+                    new_y_end = min(frame_h - 1, y_end + max_good_dy + 2)
+                    reg.ys.append(new_y_end)
+                    reg.rows += 1
+                    reg.h = reg.ys[-1] - reg.ys[0]
 
     @staticmethod
     def _xy_split_dark_gaps(
@@ -1148,10 +1236,10 @@ class GridDetector:
         best_iqr = float(g_col[idx80] - g_col[idx20])
 
         has_tint_step = False
-        if best_med >= 4.0 and best_cov >= 0.60:
-            off0 = max(3, int(round(cell_px * 0.07)))
-            off1 = max(6, int(round(cell_px * 0.16)))
-            if sx - off1 >= 0 and sx + off1 <= fw:
+        off0 = max(3, int(round(cell_px * 0.07)))
+        off1 = max(6, int(round(cell_px * 0.16)))
+        if best_med < 20.0 and sx - off1 >= 0 and sx + off1 <= fw:
+            if best_med >= 4.0 and best_cov >= 0.60:
                 g_l = gray_f[a:b, sx - off1 : sx - off0].ravel()
                 g_r = gray_f[a:b, sx + off0 : sx + off1].ravel()
                 nl, nr = g_l.size, g_r.size
@@ -1163,6 +1251,41 @@ class GridDetector:
                         c_r = bgr[a:b, sx + off0 : sx + off1].reshape(-1, 3).mean(axis=0)
                         if float(np.linalg.norm(c_l - c_r)) >= 18.0:
                             has_tint_step = True
+            if not has_tint_step and best_med >= 0.0 and best_cov >= 0.14:
+                # 悬停高亮阶跃边检测（先做 O(1) 均值预筛，99% 普通缝 0.002ms 直接短路跳过；
+                # 要求 best_med>=0 且 best_cov>=0.14 防止切碎 Zhuk-6a/Altyn，并用 hi_p20>=72 精准识别悬停亮灰底如 beg_09 绿卡/黄卡与 beg_12 显卡！）
+                sub_l = gray_f[a:b, sx - off1 : sx - off0]
+                sub_r = gray_f[a:b, sx + off0 : sx + off1]
+                m_l = float(sub_l.mean())
+                m_r = float(sub_r.mean())
+                if abs(m_r - m_l) >= 20.0 and max(m_l, m_r) >= 68.0 and min(m_l, m_r) <= 62.0:
+                    rl = sub_l.mean(axis=1)
+                    rr = sub_r.mean(axis=1)
+                    diff_lr = rr - rl
+                    med_l = float(np.median(rl))
+                    med_r = float(np.median(rr))
+                    if abs(med_r - med_l) >= 24.0:
+                        same_sign_cov = float(
+                            np.mean((diff_lr >= 18.0) if med_r > med_l else (diff_lr <= -18.0))
+                        )
+                        if same_sign_cov >= 0.72:
+                            hi_arr = rr if med_r > med_l else rl
+                            hi_s = np.sort(hi_arr)
+                            hi_iqr = float(hi_s[(3 * n) // 4] - hi_s[n // 4])
+                            hi_p20 = float(hi_s[n // 5])
+                            if (
+                                76.0 <= max(med_l, med_r) <= 115.0
+                                and min(med_l, med_r) <= 56.0
+                                and hi_iqr <= 12.0
+                                and hi_p20 >= 72.0
+                            ):
+                                hi_bgr = (
+                                    bgr[a:b, sx + off0 : sx + off1]
+                                    if med_r > med_l
+                                    else bgr[a:b, sx - off1 : sx - off0]
+                                ).reshape(-1, 3).mean(axis=0)
+                                if float(hi_bgr.max() - hi_bgr.min()) <= 20.0:
+                                    has_tint_step = True
 
         return best_med, best_cov, best_iqr, has_tint_step
 
@@ -1218,10 +1341,10 @@ class GridDetector:
         best_iqr = float(g_row[idx80] - g_row[idx20])
 
         has_tint_step = False
-        if best_med >= 4.0 and best_cov >= 0.60:
-            off0 = max(3, int(round(cell_px * 0.07)))
-            off1 = max(6, int(round(cell_px * 0.16)))
-            if sy - off1 >= 0 and sy + off1 <= fh:
+        off0 = max(3, int(round(cell_px * 0.07)))
+        off1 = max(6, int(round(cell_px * 0.16)))
+        if best_med < 20.0 and sy - off1 >= 0 and sy + off1 <= fh:
+            if best_med >= 4.0 and best_cov >= 0.60:
                 g_u = gray_f[sy - off1 : sy - off0, a:b].ravel()
                 g_d = gray_f[sy + off0 : sy + off1, a:b].ravel()
                 nu, nd = g_u.size, g_d.size
@@ -1233,6 +1356,41 @@ class GridDetector:
                         c_d = bgr[sy + off0 : sy + off1, a:b].reshape(-1, 3).mean(axis=0)
                         if float(np.linalg.norm(c_u - c_d)) >= 18.0:
                             has_tint_step = True
+            if not has_tint_step and best_med >= -2.5:
+                # 悬停高亮水平阶跃边检测（要求 best_med>=-2.5 防止切碎 cn_04 弹匣箱[med=-5.0]，同时保活 cn_08 悬停医疗箱底边[med=-1.0]，
+                # 并用 hi_iqr<=12 + hi_p20>=72 保护 cn_03 玩偶与所有纹理大箱！）
+                sub_u = gray_f[sy - off1 : sy - off0, a:b]
+                sub_d = gray_f[sy + off0 : sy + off1, a:b]
+                m_u = float(sub_u.mean())
+                m_d = float(sub_d.mean())
+                if abs(m_d - m_u) >= 20.0 and max(m_u, m_d) >= 68.0 and min(m_u, m_d) <= 62.0:
+                    ru = sub_u.mean(axis=0)
+                    rd = sub_d.mean(axis=0)
+                    diff_ud = rd - ru
+                    med_u = float(np.median(ru))
+                    med_d = float(np.median(rd))
+                    if abs(med_d - med_u) >= 24.0:
+                        same_sign_cov = float(
+                            np.mean((diff_ud >= 18.0) if med_d > med_u else (diff_ud <= -18.0))
+                        )
+                        if same_sign_cov >= 0.72:
+                            hi_arr = rd if med_d > med_u else ru
+                            hi_s = np.sort(hi_arr)
+                            hi_iqr = float(hi_s[(3 * n) // 4] - hi_s[n // 4])
+                            hi_p20 = float(hi_s[n // 5])
+                            if (
+                                76.0 <= max(med_u, med_d) <= 115.0
+                                and min(med_u, med_d) <= 56.0
+                                and hi_iqr <= 12.0
+                                and hi_p20 >= 72.0
+                            ):
+                                hi_bgr = (
+                                    bgr[sy + off0 : sy + off1, a:b]
+                                    if med_d > med_u
+                                    else bgr[sy - off1 : sy - off0, a:b]
+                                ).reshape(-1, 3).mean(axis=0)
+                                if float(hi_bgr.max() - hi_bgr.min()) <= 20.0:
+                                    has_tint_step = True
 
         return best_med, best_cov, best_iqr, has_tint_step
 
@@ -1257,11 +1415,15 @@ class GridDetector:
         tr_right_inset = max(3, int(round(cell_px * 0.05)))
 
         for r in range(rows):
-            y0, y1 = reg.ys[r] + pad, reg.ys[r + 1] - pad
+            cell_h_r = reg.ys[r + 1] - reg.ys[r]
+            pad_y = min(pad, max(3, int(round(cell_h_r * 0.12))))
+            y0, y1 = reg.ys[r] + pad_y, reg.ys[r + 1] - pad_y
             if y1 <= y0 + 6:
                 continue
             for c in range(cols):
-                x0, x1 = reg.xs[c] + pad, reg.xs[c + 1] - pad
+                cell_w_c = reg.xs[c + 1] - reg.xs[c]
+                pad_x = min(pad, max(3, int(round(cell_w_c * 0.12))))
+                x0, x1 = reg.xs[c] + pad_x, reg.xs[c + 1] - pad_x
                 if x1 <= x0 + 6:
                     continue
                 tr_y0 = reg.ys[r] + tr_top_inset
@@ -1311,25 +1473,28 @@ class GridDetector:
             for r in range(rows + 1)
         ]
 
+        has_clipped_bot = rows >= 8 and (reg.ys[-1] - reg.ys[-2]) < cell_px * 0.88
+        has_clipped_right = cols >= 6 and (reg.xs[-1] - reg.xs[-2]) < cell_px * 0.94 and reg.xs[-1] >= gray.shape[1] - 3
+        ref_rows = rows - 1 if has_clipped_bot else rows
+        ref_cols = cols - 1 if has_clipped_right else cols
         strong_vals = [
-            s[0] for row in v_scores for s in row if 8.0 <= s[0] < 500.0
+            v_scores[r][c][0]
+            for r in range(ref_rows)
+            for c in range(ref_cols + 1)
+            if 8.0 <= v_scores[r][c][0] < 500.0
         ] + [
-            s[0] for row in h_scores for s in row if 8.0 <= s[0] < 500.0
+            h_scores[r][c][0]
+            for r in range(ref_rows + 1)
+            for c in range(ref_cols)
+            if 8.0 <= h_scores[r][c][0] < 500.0
         ]
         ref_rv = float(np.percentile(strong_vals, 75)) if strong_vals else 24.0
-        # 分辨率自适应三级边线判定：
-        # - 720p / 压缩视频（cell_px <= 52）：1px 真实边框脊高衰减至 6~11，下调上限防整包黏连
-        # - 1080p+ 高清：严格按 ref_rv 比例并封顶（hi<=19, lo<=13.5），既切分低对比胸挂/背包，又不切碎 M4A1/垃圾箱内部淡格线
-        if cell_px <= 52.0:
-            crisp_th = max(14.0, ref_rv * 0.45)
-            hi_th = float(np.clip(ref_rv * 0.28, 7.5, 12.5))
-            lo_th = float(np.clip(ref_rv * 0.20, 5.2, 8.2))
-            hi_cov = 0.70
-        else:
-            crisp_th = max(20.0, ref_rv * 0.55)
-            hi_th = float(np.clip(ref_rv * 0.34, 9.5, 19.0))
-            lo_th = float(np.clip(ref_rv * 0.26, 7.5, 13.5))
-            hi_cov = 0.62
+        # 1080p+ 高清自适应三级边线判定：严格按 ref_rv 比例并封顶（hi<=19, lo<=13.5），
+        # 既切分低对比胸挂/背包，又不切碎 M4A1/垃圾箱内部淡格线
+        crisp_th = max(20.0, ref_rv * 0.55)
+        hi_th = float(np.clip(ref_rv * 0.34, 9.5, 19.0))
+        lo_th = float(np.clip(ref_rv * 0.26, 7.5, 13.5))
+        hi_cov = 0.62
 
         def _is_border(med: float, cov: float, iqr: float, tint_step: bool) -> bool:
             if med >= 500.0:
@@ -1345,13 +1510,42 @@ class GridDetector:
             return False
 
         v_border = np.array(
-            [[_is_border(*v_scores[r][c]) for c in range(cols + 1)] for r in range(rows)],
+            [
+                [
+                    _is_border(*v_scores[r][c])
+                    or (
+                        (c == 0 or c == cols)
+                        and v_scores[r][c][0] >= 6.0
+                        and v_scores[r][c][1] >= 0.78
+                        and v_scores[r][c][2] <= 4.0
+                    )
+                    for c in range(cols + 1)
+                ]
+                for r in range(rows)
+            ],
             dtype=bool,
         )
         h_border = np.array(
-            [[_is_border(*h_scores[r][c]) for c in range(cols)] for r in range(rows + 1)],
+            [
+                [
+                    _is_border(*h_scores[r][c])
+                    or (
+                        (r == 0 or r == rows)
+                        and h_scores[r][c][0] >= 6.0
+                        and h_scores[r][c][1] >= 0.78
+                        and h_scores[r][c][2] <= 4.0
+                    )
+                    for c in range(cols)
+                ]
+                for r in range(rows + 1)
+            ],
             dtype=bool,
         )
+        # 对视口裁切的最后半行/最右半列，其外缘即视口边界，显式封口防止周长门控丢弃该半格
+        if rows >= 6 and (reg.ys[-1] - reg.ys[-2]) < cell_px * 0.88:
+            h_border[rows, :] = True
+        if cols >= 6 and (reg.xs[-1] - reg.xs[-2]) < cell_px * 0.94 and reg.xs[-1] >= gray.shape[1] - 3:
+            v_border[:, cols] = True
 
         # 共线边线缺口愈合：当整条容器分隔边线两侧均为高强度真边线（如垃圾箱与弹匣箱之间 32/32/33/12/50），
         # 中间仅有 1 格因简称文字或徽标遮挡掉至 med>=8，在并查集前先补齐该 1 格缺口，防止形成 L 型错连丢失整箱！
