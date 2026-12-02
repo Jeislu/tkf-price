@@ -2168,4 +2168,280 @@ def test_phase1_single_cjk_keycard_and_armband_slot_guards(tmp_path: Path, monke
     assert not res_arm.is_low_confidence
 
 
+def test_phase2_yolo_directml_fallback_and_hybrid_fusion(tmp_path: Path, monkeypatch) -> None:
+    """Phase 2 回归测试：
+    1. YoloGridDetector 在 Windows DirectML 首次 run() 抛错时必须设 enable_mem_pattern=False + ORT_SEQUENTIAL 并无缝降级 CPU；
+    2. GridDetector.fuse_with_yolo 正确完成：经典合并框反拆 (MERGE)、切片修复 (SLICE)、漏检补框 (NO_BOX)、空格与检视窗内部屏蔽。
+    """
+    import onnxruntime as ort
+
+    from tkf_price.models import GridCellBox
+    from tkf_price.vision.grid_detector import GridDetectionOutput, GridDetector
+    from tkf_price.vision.yolo_detector import (
+        CLS_INSPECT_WINDOW,
+        CLS_ITEM_BOX,
+        YoloBox,
+        YoloDetectionResult,
+        YoloGridDetector,
+    )
+
+    # 1) YoloGridDetector DirectML 探活 run() 失败注入 -> 无缝降级 CPUExecutionProvider
+    fake_onnx = tmp_path / "yolo11n_tarkov_grid.onnx"
+    fake_onnx.write_bytes(b"x" * 1_100_000)
+    ort_calls: list[tuple[object, object]] = []
+
+    class _FakeYoloSess:
+        def __init__(self, fail_run: bool = False):
+            self._fail_run = fail_run
+
+        def get_inputs(self):
+            return [type("Inp", (), {"name": "images"})()]
+
+        def get_providers(self):
+            return ["DmlExecutionProvider"] if self._fail_run else ["CPUExecutionProvider"]
+
+        def run(self, out_names, feed):
+            if self._fail_run:
+                raise RuntimeError("Simulated DirectML DX12 YOLO11n probe error")
+            return [np.zeros((1, 7, 10), dtype=np.float32)]
+
+    def _fake_sess(path, sess_options=None, providers=None):
+        ort_calls.append((sess_options, providers))
+        if providers and any("DmlExecutionProvider" in str(p) for p in providers):
+            assert sess_options.enable_mem_pattern is False
+            assert sess_options.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
+            return _FakeYoloSess(fail_run=True)
+        return _FakeYoloSess(fail_run=False)
+
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(ort, "InferenceSession", _fake_sess)
+    yd = YoloGridDetector(fake_onnx)
+    assert yd.warm_up() is True
+    assert yd.init_failed is False
+    assert len(ort_calls) == 2 and ort_calls[1][1] == ["CPUExecutionProvider"]
+
+    # 2) Hybrid Fusion 几何与空槽/检视窗门控测试
+    frame = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    rng = np.random.default_rng(7)
+
+    def _paint_item(x: int, y: int, w: int, h: int) -> None:
+        frame[y + 4 : y + h - 4, x + 4 : x + w - 4] = rng.integers(60, 220, size=(h - 8, w - 8, 3), dtype=np.uint8)
+        frame[y + 3 : y + 12, x + w - 26 : x + w - 3] = (230, 230, 230)
+
+    # MERGE: 经典误并 2×1 (100,200,126,63)，YOLO 精确拆为两个 1×1
+    _paint_item(100, 200, 63, 63)
+    _paint_item(163, 200, 63, 63)
+    # SLICE: 经典误切两个 1×1 (400,200) & (463,200)，YOLO 完整识别为 2×1
+    _paint_item(400, 200, 126, 63)
+    # NO_BOX: 经典完全漏检 (700,200,126,126 2×2)，YOLO 补回
+    _paint_item(700, 200, 126, 126)
+    # EMPTY: (1000,200,63,63) 保持暗底空格，YOLO 误报必须被空槽门控剔除
+    # INSPECT: (1100,150,420,420) 检视窗内部的 (1150,460,63,63) 必须被屏蔽
+    _paint_item(1150, 460, 63, 63)
+
+    classical = GridDetectionOutput(
+        cell_px=63.0,
+        regions=[],
+        items=[
+            GridCellBox(100, 200, 126, 63, 2, 1),  # MERGE
+            GridCellBox(400, 200, 63, 63, 1, 1),   # SLICE A
+            GridCellBox(463, 200, 63, 63, 1, 1),   # SLICE B
+        ],
+    )
+    yolo_out = YoloDetectionResult(
+        items=[
+            YoloBox(100, 200, 63, 63, 0.88, CLS_ITEM_BOX),
+            YoloBox(163, 200, 63, 63, 0.87, CLS_ITEM_BOX),
+            YoloBox(400, 200, 126, 63, 0.86, CLS_ITEM_BOX),
+            YoloBox(700, 200, 126, 126, 0.85, CLS_ITEM_BOX),
+            YoloBox(1000, 200, 63, 63, 0.90, CLS_ITEM_BOX),   # empty -> rejected
+            YoloBox(1150, 460, 63, 63, 0.90, CLS_ITEM_BOX),   # inside inspect -> rejected
+        ],
+        inspects=[YoloBox(1100, 150, 420, 420, 0.82, CLS_INSPECT_WINDOW)],
+    )
+    gd = GridDetector()
+    fused = gd.fuse_with_yolo(frame, classical, yolo_out)
+    coords = sorted((b.x, b.y, b.cols, b.rows) for b in fused.items)
+    assert coords == [
+        (100, 200, 1, 1),
+        (163, 200, 1, 1),
+        (400, 200, 2, 1),
+        (700, 200, 2, 2),
+    ], f"Hybrid fusion mismatch: {coords}"
+
+
+def test_phase2_1_inspect_straddle_and_ambiguous_twin_guards(tmp_path: Path) -> None:
+    """Phase 2.1 精修护栏回归测试：
+    1) 检视窗边界跨骑 >= 15% 面积重叠的格子（即使中心点在窗外或 yolo_out.items 为空）必须剔除；
+    2) 同规范简称 + 视觉/色度完全不可区分 + >=3.0× 高价差 (>=2.5万) 双胞胎无论高低价谁排第一均须抑制为 ambiguous_twin；
+    3) 含数字房间号钥匙低置信 OCR (<0.68) 严禁直接放行。
+    """
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+    from tkf_price.vision.grid_detector import GridDetectionOutput, GridDetector
+    from tkf_price.vision.yolo_detector import (
+        CLS_INSPECT_WINDOW,
+        CLS_ITEM_BOX,
+        YoloBox,
+        YoloDetectionResult,
+    )
+
+    frame = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    rng = np.random.default_rng(11)
+    # 检视窗 (500, 200, 600×500) 右边界 x2=1100；
+    # 跨骑框 (1075, 300, 60×60) 左侧 25px (41.7%) 落入检视窗，中心点 cx=1105 在窗外 -> 必须被剔除！
+    # 紧邻不重叠框 (1105, 300, 63×63) 重叠 0% -> 必须保留！
+    for x, y, w, h in ((1075, 300, 60, 60), (1105, 300, 63, 63)):
+        frame[y + 4 : y + h - 4, x + 4 : x + w - 4] = rng.integers(
+            70, 220, size=(h - 8, w - 8, 3), dtype=np.uint8
+        )
+    gd = GridDetector()
+    inspect_box = YoloBox(500, 200, 600, 500, 0.90, CLS_INSPECT_WINDOW)
+
+    # A) YOLO 提议跨骑框 + 正常框
+    fused_a = gd.fuse_with_yolo(
+        frame,
+        GridDetectionOutput(cell_px=63.0, regions=[], items=[]),
+        YoloDetectionResult(
+            items=[
+                YoloBox(1075, 300, 60, 60, 0.85, CLS_ITEM_BOX),
+                YoloBox(1105, 300, 63, 63, 0.85, CLS_ITEM_BOX),
+            ],
+            inspects=[inspect_box],
+        ),
+    )
+    assert [(b.x, b.y) for b in fused_a.items] == [(1105, 300)]
+
+    # B) 即使 yolo_out.items 为空，仍须剔除跨骑检视窗的经典框
+    fused_b = gd.fuse_with_yolo(
+        frame,
+        GridDetectionOutput(
+            cell_px=63.0,
+            regions=[],
+            items=[
+                GridCellBox(1075, 300, 60, 60, 1, 1),
+                GridCellBox(1105, 300, 63, 63, 1, 1),
+            ],
+        ),
+        YoloDetectionResult(items=[], inspects=[inspect_box]),
+    )
+    assert [(b.x, b.y) for b in fused_b.items] == [(1105, 300)]
+
+    # C) 同简称 + 视觉不可区分双胞胎（如 6 把 '保险箱' 钥匙 7,000 vs 51,111）对称硬拦截
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "p21_twin.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="safe_shop",
+                    name="商店保险箱钥匙",
+                    short_name="保险箱",
+                    en_short_name="Safe",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=7_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="safe_cottage",
+                    name="别墅保险箱钥匙",
+                    short_name="保险箱",
+                    en_short_name="Safe",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=51_111,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="san_308",
+                    name="疗养院东楼 308 房间钥匙",
+                    short_name="东308",
+                    en_short_name="E308",
+                    tags=["keys"],
+                    slots=1,
+                    width=1,
+                    height=1,
+                    best_price=94_000,
+                    best_source=PriceSource.FLEA,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-01",
+        ),
+        mode="pve",
+    )
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
+    cell = GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1)
+    crop = np.zeros((63, 63, 3), dtype=np.uint8)
+
+    # 无论低价在前还是高价在前，只要视觉分不可区分均须返回 ambiguous_twin
+    for v_shop, v_cot in ((0.72, 0.72), (0.725, 0.72), (0.72, 0.725)):
+        res = pipe._fuse_visual_and_shortname(
+            cell=cell,
+            bgr_crop=crop,
+            visual_cands=[
+                VisualCandidate("safe_shop", v_shop, v_shop, v_shop, False, True, ("safe_cottage",)),
+                VisualCandidate("safe_cottage", v_cot, v_cot, v_cot, False, True, ("safe_shop",)),
+            ],
+            ocr_text="保险箱",
+            ocr_conf=0.92,
+        )
+        assert res is not None and res.item is None and res.is_low_confidence is True
+        assert res.matched_via == "ambiguous_twin"
+
+    # 即使高价双胞胎因 top_k=10 被截断出 visual_cands，只要 det_vis_map 证实视觉同分且模糊 OCR 命中同简称家族，仍须拦截！
+    class _TwinDetIconIndex(IconIndex):
+        def score_specific_uids_detailed(self, bgr_crop, cols, rows, uids, any_bucket=False):
+            return {u: (0.72, 0.72, 0.72) for u in uids if u in ("safe_shop", "safe_cottage")}
+
+    pipe_trunc = HybridVisionPipeline(
+        cfg=cfg, db=db, icon_index=_TwinDetIconIndex({}), ocr=OcrEngine(enabled=False)
+    )
+    res_trunc = pipe_trunc._fuse_visual_and_shortname(
+        cell=cell,
+        bgr_crop=crop,
+        visual_cands=[
+            VisualCandidate("safe_shop", 0.72, 0.72, 0.72, False, True, ("safe_cottage",)),
+        ],
+        ocr_text="保险航",
+        ocr_conf=0.80,
+    )
+    assert res_trunc is not None and res_trunc.item is None and res_trunc.is_low_confidence is True
+    assert res_trunc.matched_via == "ambiguous_twin"
+
+    # 若视觉显著区分 (>0.05)，则合法放行
+    res_dist = pipe._fuse_visual_and_shortname(
+        cell=cell,
+        bgr_crop=crop,
+        visual_cands=[
+            VisualCandidate("safe_cottage", 0.85, 0.85, 0.85, False, False, ()),
+            VisualCandidate("safe_shop", 0.60, 0.60, 0.60, False, False, ()),
+        ],
+        ocr_text="保险箱",
+        ocr_conf=0.92,
+    )
+    assert res_dist is not None and res_dist.item is not None and res_dist.item.uid == "safe_cottage"
+
+    # D) 数字房间号钥匙低置信 OCR (0.62 < 0.68) 严禁高分直通
+    res_key_low = pipe._fuse_visual_and_shortname(
+        cell=cell,
+        bgr_crop=crop,
+        visual_cands=[
+            VisualCandidate("san_308", 0.55, 0.55, 0.55, False, True, ()),
+        ],
+        ocr_text="东308",
+        ocr_conf=0.62,
+    )
+    assert res_key_low is None or res_key_low.is_low_confidence is True
+
+
+
+
 

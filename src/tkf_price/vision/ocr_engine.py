@@ -66,7 +66,7 @@ _SHORTNAME_OCR_FIXES: dict[str, str] = {
 
 
 class OcrEngine:
-    """延迟初始化且支持后台预热的 RapidOCR 封装（PP-OCRv5 识别 + PP-OCRv4 暗底检测，线程安全 + DirectML 自动 CPU 降级）。"""
+    """延迟初始化且支持后台预热的 RapidOCR 封装（PP-OCRv5 识别 + PP-OCRv4 暗底检测，线程安全 CPUExecutionProvider）。"""
 
     def __init__(self, enabled: bool = True, rec_model_type: str = "mobile") -> None:
         self.enabled = enabled
@@ -78,7 +78,7 @@ class OcrEngine:
         self._infer_lock = threading.Lock()
 
     def warm_up(self) -> None:
-        """在启动后台线程调用，预先加载并探活 ONNX 模型（含 DirectML->CPU 自动降级），避免首帧卡顿。"""
+        """在启动后台线程调用，预先加载并探活 RapidOCR ONNX 会话，避免首帧卡顿。"""
         self._ensure_loaded()
 
     @staticmethod
@@ -747,6 +747,53 @@ class OcrEngine:
         resized = cv2.resize(strip, (new_w, 36), interpolation=cv2.INTER_CUBIC)
         text, conf = self._run_rec_only(resized)
         return text if (text and conf >= 0.45) else ""
+
+    def is_active_gear_screen(self, bgr_frame: np.ndarray) -> bool:
+        """极速校验顶栏是否为激活态的塔科夫『装备』页（~6ms rec-only），兜底拯救暗夜/重弹窗被 Canny 误拒的真实背包。
+
+        严守负样本零放行：
+        1) 左顶栏必须同时包含『装备』与至少 1 个同排角色标签（总览/健康/技能/地图/任务）；
+        2) 顶栏最亮激活标签高亮峰必须位于第 2 栏『装备』区 (x_center ∈ [0.055, 0.165]) 且明显高于其余暗标签，
+           从而彻底排除『总览』(Tab #1, <0.05) 与『任务』(Tab #6, >0.24) 等非背包角色页！
+        """
+        if not self.enabled or bgr_frame is None or bgr_frame.size == 0:
+            return False
+        h, w = bgr_frame.shape[:2]
+        if h < 640 or w < 1000:
+            return False
+        y0 = max(0, int(round(h * 0.004)))
+        y1 = max(y0 + 18, int(round(h * 0.044)))
+        x1 = max(240, int(round(w * 0.42)))
+        strip = bgr_frame[y0:y1, :x1]
+        if strip.size == 0:
+            return False
+
+        # 1) 激活标签亮条水平峰值定位（< 0.3ms）
+        v_col = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)[:, :, 2].mean(axis=0)
+        win = max(20, int(round(w * 0.042)))
+        if v_col.size <= win:
+            return False
+        sm = np.convolve(v_col, np.ones(win, dtype=np.float32) / float(win), mode="valid")
+        peak_i = int(np.argmax(sm))
+        peak_xc = (peak_i + win * 0.5) / float(w)
+        peak_v = float(sm[peak_i])
+        med_v = float(np.median(sm))
+        if not (0.055 <= peak_xc <= 0.165 and peak_v >= med_v + 18.0 and peak_v >= 115.0):
+            return False
+
+        # 2) 单行 rec-only 核验顶栏确实为角色『装备』导航条
+        scale_h = 40.0 / float(max(1, strip.shape[0]))
+        new_w = max(64, min(720, int(round(strip.shape[1] * scale_h))))
+        resized = cv2.resize(strip, (new_w, 40), interpolation=cv2.INTER_CUBIC)
+        text, conf = self._run_rec_only(resized)
+        if not text or conf < 0.55:
+            return False
+        low = text.lower()
+        has_gear = ("装备" in text) or ("装各" in text) or ("gear" in low)
+        has_sibling = any(
+            k in text for k in ("总览", "健康", "技能", "地图", "任务")
+        ) or any(k in low for k in ("overall", "health", "skills", "tasks"))
+        return bool(has_gear and has_sibling)
 
     def read_stack_count(self, bgr_crop: np.ndarray, max_stack: int = 1000) -> int:
         """精准读取可堆叠物品（子弹/现金/硬币）右下角的堆叠数量，用于计算总价档位与弹药口径消歧。

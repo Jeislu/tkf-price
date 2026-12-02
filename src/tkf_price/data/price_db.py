@@ -706,6 +706,9 @@ class PriceDatabase:
         for norm_short, score, _ in matches:
             if len(norm_short) == 1 and norm_short != query:
                 continue
+            if len(query) == 1 and norm_short != query:
+                if not (has_cjk_q and len(norm_short) == 2 and norm_short.startswith(query)):
+                    continue
             if len(norm_short) <= 2 and norm_short != query and scorer is fuzz.WRatio:
                 continue
             cands = [by_uid[uid] for uid in short_to_uids.get(norm_short, []) if uid in by_uid]

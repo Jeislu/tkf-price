@@ -85,6 +85,8 @@ def main() -> int:
         ocr=ocr,
         skip_state_gate=True,
     )
+    if pipeline.yolo_detector is not None:
+        pipeline.yolo_detector.warm_up()
     sd = InventoryStateDetector()
 
     # 预热 ONNX 运行时，避免第一张图承担冷启动开销

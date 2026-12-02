@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
 from tkf_price.models import GridCellBox
+
+if TYPE_CHECKING:
+    from tkf_price.vision.yolo_detector import YoloDetectionResult
 
 # 专注 1080p（~63px）与 2K（~84px）两个主流分辨率，锁定物理单格范围 [56, 96] 提升格距锁定精度
 BASE_CELL_RATIO = 63.0 / 1080.0
@@ -1983,3 +1987,192 @@ class GridDetector:
             if not dup:
                 kept.append(box)
         return kept
+
+    def fuse_with_yolo(
+        self,
+        bgr_frame: np.ndarray,
+        classical_out: GridDetectionOutput,
+        yolo_out: YoloDetectionResult,
+    ) -> GridDetectionOutput:
+        """Phase 2 混合融合：经典亚像素网格 + 零泄露合成训练 YOLO11n（拆并框 / 修切框 / 补漏框 / 屏蔽检视窗内部）。"""
+        if bgr_frame is None or bgr_frame.size == 0 or (not yolo_out.items and not yolo_out.inspects):
+            return classical_out
+
+        fh, fw = bgr_frame.shape[:2]
+        cpx = (
+            float(classical_out.cell_px)
+            if classical_out.cell_px >= MIN_CELL_PX
+            else float(np.clip(fh * BASE_CELL_RATIO, MIN_CELL_PX, MAX_CELL_PX))
+        )
+
+        # 复用与经典检测器一致的塔科夫固定 UI 禁区（顶栏 / 底部快捷栏 / 左下角血量负重条）
+        top_nav_y = int(round(fh * 0.048)) if fh >= 700 else 0
+        quickbar_y = int(round(fh * 0.885)) if fh >= 700 else fh
+        footer_y = int(round(fh * 0.915)) if fh >= 700 else fh
+        qb_x_min = 0.18 * fw if (fw / max(1, fh)) < 1.50 else 0.22 * fw
+        qb_x_max = 0.84 * fw if (fw / max(1, fh)) < 1.50 else 0.72 * fw
+        status_hud_y = int(round(fh * 0.815)) if fh >= 700 else fh
+        status_hud_x = int(round(fw * 0.34)) if fw >= 1000 else 0
+
+        # 有效检视弹窗（物品/武器检视窗）：屏蔽其内部及明显跨骑边界 (>=15% 面积重叠) 的槽位，避免残字误判（留给 Phase 3 专属估价）
+        valid_inspects = [
+            ib
+            for ib in yolo_out.inspects
+            if ib.conf >= 0.55 and ib.w >= int(round(cpx * 5.0)) and ib.h >= int(round(cpx * 4.5))
+        ]
+
+        def _inter_area(ax: int, ay: int, aw: int, ah: int, bx: int, by: int, bw: int, bh: int) -> int:
+            ix0 = max(ax, bx)
+            iy0 = max(ay, by)
+            ix1 = min(ax + aw, bx + bw)
+            iy1 = min(ay + ah, by + bh)
+            return max(0, ix1 - ix0) * max(0, iy1 - iy0)
+
+        def _in_inspect(x: int, y: int, w: int, h: int) -> bool:
+            area = max(1, w * h)
+            return any(
+                _inter_area(x, y, w, h, ib.x, ib.y, ib.w, ib.h) / area >= 0.15
+                for ib in valid_inspects
+            )
+
+        # 1. 严格几何 + 内容非空过滤 YOLO 物品框（100% 剔除空格、暗影空装备槽、快捷栏、主播摄像头与非整数格杂框）
+        valid_yolo: list[tuple[GridCellBox, float]] = []
+        for yb in yolo_out.items:
+            if yb.conf < 0.44:
+                continue
+            xc = yb.x + yb.w * 0.5
+            yc = yb.y + yb.h * 0.5
+            if yc < top_nav_y or yc > footer_y:
+                continue
+            if yc >= quickbar_y and qb_x_min <= xc <= qb_x_max:
+                continue
+            if yc >= status_hud_y and xc <= status_hud_x:
+                continue
+            if _in_inspect(yb.x, yb.y, yb.w, yb.h):
+                continue
+
+            cols_f = yb.w / cpx
+            rows_f = yb.h / cpx
+            cols = int(round(cols_f))
+            rows = int(round(rows_f))
+            if not (1 <= cols <= 8 and 1 <= rows <= 5):
+                continue
+            err_w = abs(yb.w - cols * cpx) / cpx
+            err_h = abs(yb.h - rows * cpx) / cpx
+            max_err = 0.22 if (cols == 1 and rows == 1) else 0.26
+            if err_w > max_err or err_h > max_err:
+                continue
+
+            x0, y0 = max(0, yb.x), max(0, yb.y)
+            x1, y1 = min(fw, yb.x + yb.w), min(fh, yb.y + yb.h)
+            if x1 - x0 < 24 or y1 - y0 < 24:
+                continue
+            crop = bgr_frame[y0:y1, x0:x1]
+            ch, cw = crop.shape[:2]
+            gray_c = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            margin = max(4, int(round(min(cw, ch) * 0.14)))
+            inner_g = gray_c[margin : max(margin + 4, ch - margin), margin : max(margin + 4, cw - margin)]
+            if inner_g.size < 16:
+                continue
+            tr_h = max(8, min(ch // 2, int(round(cpx * 0.26))))
+            tr_g = gray_c[2:tr_h, int(cw * 0.25) : max(int(cw * 0.25) + 4, cw - 2)]
+            if self._is_empty_cell(inner_g, tr_g):
+                continue
+            # 拦截无文字暗影斜纹空装备槽（如空面部装备/空枪套/空背部武器槽，其核心区亮度 95 分位仅 40~56）
+            inner_bgr = crop[margin : max(margin + 4, ch - margin), margin : max(margin + 4, cw - margin)]
+            inner_v = cv2.cvtColor(inner_bgr, cv2.COLOR_BGR2HSV)[:, :, 2]
+            if float(np.percentile(inner_v, 95)) < 65.0:
+                continue
+
+            valid_yolo.append(
+                (GridCellBox(x=x0, y=y0, w=x1 - x0, h=y1 - y0, cols=cols, rows=rows), yb.conf)
+            )
+
+        # 先剔除落入或明显跨骑高置信检视窗的经典误检框（即使 valid_yolo 为空也须执行）
+        classical_boxes = [c for c in classical_out.items if not _in_inspect(c.x, c.y, c.w, c.h)]
+        if not valid_yolo:
+            if len(classical_boxes) == len(classical_out.items):
+                return classical_out
+            return GridDetectionOutput(cell_px=cpx, regions=classical_out.regions, items=classical_boxes)
+
+        # 2. Case A：用高置信非重叠 YOLO 子框反拆经典『合并框』(MERGE)
+        surviving_classical: list[GridCellBox] = []
+        split_replacements: list[GridCellBox] = []
+        used_yolo_idx: set[int] = set()
+        for c in classical_boxes:
+            c_area = max(1, c.w * c.h)
+            if c.cols * c.rows >= 2:
+                inside_y: list[tuple[int, GridCellBox, float]] = []
+                for yi, (yb, yconf) in enumerate(valid_yolo):
+                    if yconf < 0.48 or (yb.cols * yb.rows) >= (c.cols * c.rows):
+                        continue
+                    inter = _inter_area(c.x, c.y, c.w, c.h, yb.x, yb.y, yb.w, yb.h)
+                    if inter / max(1, yb.w * yb.h) >= 0.68:
+                        inside_y.append((yi, yb, yconf))
+                # 选出彼此不重叠的子框集合
+                picked: list[tuple[int, GridCellBox]] = []
+                picked_area = 0
+                for yi, yb, _ in inside_y:
+                    if any(
+                        _inter_area(yb.x, yb.y, yb.w, yb.h, pb.x, pb.y, pb.w, pb.h)
+                        / max(1, min(yb.w * yb.h, pb.w * pb.h))
+                        > 0.25
+                        for _, pb in picked
+                    ):
+                        continue
+                    picked.append((yi, yb))
+                    picked_area += yb.w * yb.h
+                if len(picked) >= 2 and (picked_area / c_area) >= 0.68:
+                    for yi, yb in picked:
+                        split_replacements.append(yb)
+                        used_yolo_idx.add(yi)
+                    continue
+            surviving_classical.append(c)
+
+        # 3. Case B：用高置信完整多格 YOLO 框修复经典『切片框』(SLICE，如 1×2 OFZ / 5×2 步枪被误切)
+        dropped_c_idx: set[int] = set()
+        unsliced_replacements: list[GridCellBox] = []
+        for yi, (yb, yconf) in enumerate(valid_yolo):
+            if yi in used_yolo_idx or yconf < 0.54 or (yb.cols * yb.rows) < 2:
+                continue
+            y_area = max(1, yb.w * yb.h)
+            frag_indices: list[int] = []
+            frag_area = 0
+            for ci, c in enumerate(surviving_classical):
+                if ci in dropped_c_idx or (c.cols * c.rows) >= (yb.cols * yb.rows):
+                    continue
+                inter = _inter_area(c.x, c.y, c.w, c.h, yb.x, yb.y, yb.w, yb.h)
+                if inter / max(1, c.w * c.h) >= 0.72:
+                    frag_indices.append(ci)
+                    frag_area += c.w * c.h
+            if len(frag_indices) >= 2 and (frag_area / y_area) >= 0.60:
+                for ci in frag_indices:
+                    dropped_c_idx.add(ci)
+                unsliced_replacements.append(yb)
+                used_yolo_idx.add(yi)
+
+        final_boxes: list[GridCellBox] = [
+            c for ci, c in enumerate(surviving_classical) if ci not in dropped_c_idx
+        ]
+        final_boxes.extend(split_replacements)
+        final_boxes.extend(unsliced_replacements)
+
+        # 4. Case C & D：经典已覆盖格保留亚像素原框，经典漏检格 (NO_BOX) 由高置信 YOLO 补齐！
+        for yi, (yb, yconf) in enumerate(valid_yolo):
+            if yi in used_yolo_idx or yconf < 0.48:
+                continue
+            overlaps_existing = False
+            for fb in final_boxes:
+                inter = _inter_area(yb.x, yb.y, yb.w, yb.h, fb.x, fb.y, fb.w, fb.h)
+                if inter <= 0:
+                    continue
+                union = yb.w * yb.h + fb.w * fb.h - inter
+                min_a = max(1, min(yb.w * yb.h, fb.w * fb.h))
+                if (inter / max(1, union)) >= 0.30 or (inter / min_a) >= 0.42:
+                    overlaps_existing = True
+                    break
+            if not overlaps_existing:
+                final_boxes.append(yb)
+
+        deduped = self._deduplicate_boxes(final_boxes)
+        return GridDetectionOutput(cell_px=cpx, regions=classical_out.regions, items=deduped)

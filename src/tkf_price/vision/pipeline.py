@@ -20,6 +20,11 @@ from tkf_price.vision.frame_cache import CellFrameCache
 from tkf_price.vision.grid_detector import GridDetectionOutput, GridDetector
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.state_detector import InventoryStateDetector
+from tkf_price.vision.yolo_detector import (
+    YOLO_MODEL_FILENAME,
+    YoloDetectionResult,
+    YoloGridDetector,
+)
 
 logger = logging.getLogger(__name__)
 _NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
@@ -46,6 +51,7 @@ class HybridVisionPipeline:
         ocr: OcrEngine | None = None,
         skip_state_gate: bool = False,
         deep_index: DeepVisualIndex | None = None,
+        yolo_detector: YoloGridDetector | None = None,
     ) -> None:
         self.cfg = cfg
         self.db = db
@@ -59,6 +65,13 @@ class HybridVisionPipeline:
             resolution_preset=cfg.game.resolution,
             cell_px_override=cfg.game.cell_px_override,
         )
+        if yolo_detector is not None:
+            self.yolo_detector: YoloGridDetector | None = yolo_detector
+        else:
+            yolo_model_path = cfg.data.resolved_data_dir() / "models" / YOLO_MODEL_FILENAME
+            cand_yolo = YoloGridDetector(yolo_model_path)
+            self.yolo_detector = cand_yolo if cand_yolo.available else None
+        self._last_yolo_out: YoloDetectionResult | None = None
         self.cache = CellFrameCache(
             stable_frames_required=cfg.vision.stable_frames_required,
         )
@@ -89,6 +102,8 @@ class HybridVisionPipeline:
         self._last_frame_thumb = None
         self._last_grid_out = None
         self._last_output = None
+        self._last_yolo_out = None
+        self._active_frame = None
         self._has_pending_work = False
 
     def process_frame(
@@ -99,6 +114,23 @@ class HybridVisionPipeline:
         now_ts: float | None = None,
     ) -> FrameOutput:
         """处理单帧游戏画面，返回所有应渲染的极简价签。"""
+        try:
+            return self._process_frame_impl(
+                bgr_frame=bgr_frame,
+                cursor_pos=cursor_pos,
+                force_hover_scan=force_hover_scan,
+                now_ts=now_ts,
+            )
+        finally:
+            self._active_frame = None
+
+    def _process_frame_impl(
+        self,
+        bgr_frame: np.ndarray,
+        cursor_pos: tuple[int, int] | None = None,
+        force_hover_scan: bool = False,
+        now_ts: float | None = None,
+    ) -> FrameOutput:
         t0 = time.perf_counter()
         now = now_ts if now_ts is not None else time.monotonic()
 
@@ -446,6 +478,7 @@ class HybridVisionPipeline:
         self._last_frame_thumb = thumb
         self._last_output = out
         self._has_pending_work = has_pending_work
+        self._active_frame = None
         return out
 
     def scan_snapshot_high_precision(
@@ -454,7 +487,22 @@ class HybridVisionPipeline:
         cursor_pos: tuple[int, int] | None = None,
         max_budget_sec: float | None = None,
     ) -> FrameOutput:
-        """快捷键单次全屏高精度扫描（<3s 预算）：100% 全量 DINOv2 + 三阶段增强 OCR + 强制悬停精查，零闪烁锁屏。"""
+        """快捷键单次全屏高精度扫描（<3s 预算）：YOLO11n+经典网格融合 + 全量 DINOv2 + 三阶段增强 OCR + 悬停精查。"""
+        try:
+            return self._scan_snapshot_high_precision_impl(
+                bgr_frame=bgr_frame,
+                cursor_pos=cursor_pos,
+                max_budget_sec=max_budget_sec,
+            )
+        finally:
+            self._active_frame = None
+
+    def _scan_snapshot_high_precision_impl(
+        self,
+        bgr_frame: np.ndarray,
+        cursor_pos: tuple[int, int] | None = None,
+        max_budget_sec: float | None = None,
+    ) -> FrameOutput:
         t0 = time.perf_counter()
         budget_ms = max(
             800.0,
@@ -473,13 +521,18 @@ class HybridVisionPipeline:
         self._active_slot_hdr_cache = {}
         self._active_stack_cache = {}
         self._active_crop_fg_cache = {}
+        self._last_yolo_out = None
 
         # 非背包界面极速守卫：
-        # 1) ~1.5ms 纯几何状态检测直接秒拒 3D 跑图/跳蚤列表/改枪界面（neg_01~06, 08，零 DBNet 开销！）；
-        # 2) ~10ms 单行 rec-only 顶栏标签检查拦截商人交易界面（neg_07，无 DBNet，比旧版提速 20 倍！）；
+        # 1) ~1.5ms 纯几何状态检测直接秒拒 3D 跑图/跳蚤列表/改枪界面；
+        #    若 Canny 因暗夜/双检视弹窗覆盖率过高返回 False，仅再花 ~0.3~6ms 校验顶栏是否正处于激活态『装备』页；
+        # 2) ~10ms 单行 rec-only 顶栏标签检查拦截商人交易/跳蚤市场/武器构建界面；
         #    仅对低分辨率合成单测帧（fh < 640）跳过实机全屏门控。
         if fh >= 640 and fw >= 1000:
-            if not self.state_detector.detect_raw(bgr_frame, already_active=False):
+            sd_ok = self.state_detector.detect_raw(bgr_frame, already_active=False)
+            if not sd_ok:
+                sd_ok = bool(self.ocr.enabled and self.ocr.is_active_gear_screen(bgr_frame))
+            if not sd_ok:
                 return FrameOutput(
                     inventory_open=False,
                     cell_px=0.0,
@@ -500,6 +553,16 @@ class HybridVisionPipeline:
                     )
 
         grid_out = self.grid_detector.detect(bgr_frame)
+        # Phase 2：纯 ONNX 合成训练 YOLO11n（~38ms）与经典亚像素网格混合融合（拆并框 / 修切框 / 补漏框 / 屏蔽检视窗）
+        if (
+            self.yolo_detector is not None
+            and self.yolo_detector.available
+            and fh >= 640
+            and fw >= 1000
+        ):
+            yolo_out = self.yolo_detector.detect(bgr_frame)
+            self._last_yolo_out = yolo_out
+            grid_out = self.grid_detector.fuse_with_yolo(bgr_frame, grid_out, yolo_out)
         self._active_cell_px = float(grid_out.cell_px)
         valid_cells: list[tuple[GridCellBox, np.ndarray]] = []
         for cell in grid_out.items:
@@ -780,7 +843,8 @@ class HybridVisionPipeline:
                             and det_conf >= 0.85
                         )
                         if det_fused is not None and (
-                            not cur_is_valid
+                            det_fused.matched_via in ("slot_blocked", "ambiguous_twin")
+                            or not cur_is_valid
                             or (
                                 cur.item is not None
                                 and cur.item.best_price == 0
@@ -791,7 +855,7 @@ class HybridVisionPipeline:
                             or (not det_fused.is_low_confidence and det_fused.confidence > cur.confidence)
                         ):
                             best_rec = det_fused
-                        elif not cur_is_valid:
+                        elif not cur_is_valid and cur.matched_via not in ("slot_blocked", "ambiguous_twin"):
                             # 仅在原本未确认时才回落纯视觉，绝不允许 Wave 2 覆盖已确认的有效 Wave 1 命中（修复 7 颗 F-1 被抹杀！）
                             best_rec = self._fallback_visual_decision(
                                 cell=cell,
@@ -799,7 +863,7 @@ class HybridVisionPipeline:
                                 ocr_text=det_text or wave1_ocr_cache[idx_i][0],
                                 ocr_conf=det_conf,
                             )
-                    elif not cur_is_valid:
+                    elif not cur_is_valid and cur.matched_via not in ("slot_blocked", "ambiguous_twin"):
                         # Wave 2 DBNet 返回空文本时，绝不放任低置信 Wave 1 噪字误杀清晰视觉命中
                         w1_t, w1_c = wave1_ocr_cache[idx_i]
                         best_rec = self._fallback_visual_decision(
@@ -809,7 +873,10 @@ class HybridVisionPipeline:
                             ocr_conf=w1_c if w1_c >= 0.72 else 0.0,
                         )
                     results[idx_i] = best_rec
-                    if best_rec.item is None or best_rec.is_low_confidence:
+                    if (
+                        (best_rec.item is None or best_rec.is_low_confidence)
+                        and best_rec.matched_via not in ("slot_blocked", "ambiguous_twin")
+                    ):
                         need_wave3.append(idx_i)
 
         # 显式预留 ~240ms 给堆叠数量读取（优先于 Wave 3 执行，彻底消除 beg_11 24 格弹药被预算截断成 stk=1！）
@@ -894,7 +961,10 @@ class HybridVisionPipeline:
         for idx_i in need_wave2:
             if idx_i not in wave2_processed:
                 cur = results[idx_i]
-                if (cur.item is None or cur.is_low_confidence) and cur.matched_via != "slot_blocked":
+                if (cur.item is None or cur.is_low_confidence) and cur.matched_via not in (
+                    "slot_blocked",
+                    "ambiguous_twin",
+                ):
                     fb = self._fallback_visual_decision(
                         cell=valid_cells[idx_i][0],
                         visual_cands=merged_cands[idx_i],
@@ -1439,10 +1509,16 @@ class HybridVisionPipeline:
             )
             if (not skip_det_for_dogtag) and hasattr(self.ocr, "read_short_name_precise"):
                 if not allow_det_ocr:
-                    # 已有低风险快速命中先展示，未锁死的延迟到下一帧再跑 DBNet 精读
+                    # 已有低风险快速命中或明确拦截先保留，未锁死的延迟到下一帧再跑 DBNet 精读
                     provisional = (
                         fused
-                        if (fused is not None and fused.item is not None and fused.item.best_price < 100_000)
+                        if (
+                            fused is not None
+                            and (
+                                fused.matched_via in ("slot_blocked", "ambiguous_twin")
+                                or (fused.item is not None and fused.item.best_price < 100_000)
+                            )
+                        )
                         else RecognitionResult(
                             cell=cell,
                             item=None,
@@ -2521,8 +2597,13 @@ class HybridVisionPipeline:
             ):
                 continue
 
+            is_numbered_key = (
+                "keys" in item.tags
+                and bool(ocr_nums)
+                and any(ch.isdigit() for ch in item.short_name)
+            )
             exact_short = distinctive_text and (
-                (eff_text_score >= 99.0 and ocr_conf >= 0.60)
+                (eff_text_score >= 99.0 and ocr_conf >= (0.68 if is_numbered_key else 0.60))
                 or (eff_text_score >= 96.0 and ocr_conf >= 0.70)
             )
             if exact_short and v_score < 0.38 and "barter" in item.tags and item.width * item.height >= 2:
@@ -2642,7 +2723,7 @@ class HybridVisionPipeline:
             elif cjk_typo_verified:
                 raw_fused = 0.50 * v_score + 0.50 * t_norm
                 fused = min(0.90, max(0.72, raw_fused))
-            elif eff_text_score >= 92.0 and v_score >= 0.45:
+            elif eff_text_score >= 92.0 and v_score >= 0.45 and not (is_numbered_key and ocr_conf < 0.68):
                 raw_fused = 0.35 * v_score + 0.65 * t_norm
                 fused = max(0.86, raw_fused)
             else:
@@ -2675,9 +2756,76 @@ class HybridVisionPipeline:
         )
         best_fused, _best_raw, best_tie_vis, best_v_score, best_text_sc, best_item = scored_cands[0]
 
+        # 同简称 + 视觉不可区分双胞胎高价差硬拦截（如海岸线 6 把同图标同简称 '保险箱' 钥匙 7,000~51,111 差 7.3 倍）：
+        # 直接遍历完整 matches 并以 det_vis_map（对全量 top_disambig_uids 实算，彻底杜绝 visual_cands top_k=10 截断漏判！）
+        # 与 abs_col_map 核验：只要同规范简称、非同物克隆、视觉与绝对色度完全不可分且价差 >= 3.0x (高价 >= 25,000)，无论高低价谁排第一均严禁盲猜！
+        best_norm_sn = normalize_text(best_item.short_name)
+        best_abs_c = abs_col_map.get(best_item.uid)
+        best_det_v = det_vis_map.get(best_item.uid)
+        for c_item, c_text_sc in matches:
+            if c_item.uid == best_item.uid or c_item.best_price <= 0 or best_item.best_price <= 0:
+                continue
+            if not c_item.tags and c_item.name in tagged_canonical_names:
+                continue
+            if (
+                "noFlea" in c_item.tags
+                and "安全箱" not in c_item.name
+                and (
+                    (c_item.best_price <= 1000 and c_item.name in tradable_names)
+                    or (c_item.best_price == 0 and normalize_text(c_item.en_short_name) in tradable_en_shorts)
+                )
+            ):
+                continue
+            if normalize_text(c_item.short_name) != best_norm_sn:
+                continue
+            eff_c_text = 99.5 if c_item.uid in promoted_prefix_uids else c_text_sc
+            if abs(best_text_sc - eff_c_text) >= 1.5:
+                continue
+            c_base_sn = c_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
+            b_base_sn = best_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
+            if (c_item.name == best_item.name) or (
+                c_base_sn == b_base_sn and ("默认" in c_item.short_name or "默认" in best_item.short_name)
+            ):
+                continue
+            p_hi = max(best_item.best_price, c_item.best_price)
+            p_lo = min(best_item.best_price, c_item.best_price)
+            if p_hi < 25_000 or (p_hi / max(1, p_lo)) < 3.0:
+                continue
+            c_det_v = det_vis_map.get(c_item.uid)
+            if best_det_v is not None and c_det_v is not None:
+                vis_indist = (
+                    abs(best_det_v[0] - c_det_v[0]) <= 0.015
+                    and abs(best_det_v[1] - c_det_v[1]) <= 0.015
+                    and abs(best_det_v[2] - c_det_v[2]) <= 0.015
+                )
+            else:
+                c_v_score = visual_score_map.get(c_item.uid, 0.0)
+                vis_indist = abs(best_v_score - c_v_score) <= 0.015
+            c_abs_c = abs_col_map.get(c_item.uid)
+            abs_c_indist = (
+                best_abs_c is None
+                or c_abs_c is None
+                or abs(best_abs_c - c_abs_c) <= 0.02
+            )
+            if vis_indist and abs_c_indist:
+                return RecognitionResult(
+                    cell=cell,
+                    item=None,
+                    confidence=0.0,
+                    is_low_confidence=True,
+                    matched_via="ambiguous_twin",
+                    ocr_text=ocr_text,
+                    ocr_conf=ocr_conf,
+                )
+
         # 高价差同名碰撞防呆：若前两名文本近分 (<4分) 且价格相差 >= 2.2 倍且视觉+色度及 DINOv2 区分均极微弱 (< 0.028)，
         # 绝不允许盲猜更贵的那一个（跳过同名 noFlea 克隆，尊重前缀明显领先如 检查->检查站 与 DINOv2 真实领先如 M-2 战术剑！）
-        force_low_conf = False
+        force_low_conf = (
+            "keys" in best_item.tags
+            and bool(ocr_nums)
+            and any(ch.isdigit() for ch in best_item.short_name)
+            and ocr_conf < 0.68
+        )
         if len(scored_cands) >= 2:
             sec_fused, _sec_raw, sec_tie_vis, sec_v_score, sec_text_sc, sec_item = scored_cands[1]
             sec_base_sn = sec_item.short_name.replace(" 默认", "").replace(" Default", "").strip()

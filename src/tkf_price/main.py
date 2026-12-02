@@ -453,11 +453,13 @@ class TarkovPriceApp(QObject):
         self._schedule_next_refresh()
 
     def start(self) -> None:
-        # 后台静默预热 OCR 与 DINOv2 ONNX 模型（带互斥锁防重复初始化）
+        # 后台静默预热 OCR、DINOv2 与 YOLO11n ONNX 模型（带互斥锁防重复初始化）
         def _warm_models() -> None:
             self.pipeline.ocr.warm_up()
             if self.deep_index is not None:
                 self.deep_index.warm_up()
+            if self.pipeline.yolo_detector is not None:
+                self.pipeline.yolo_detector.warm_up()
 
         threading.Thread(target=_warm_models, daemon=True).start()
         self.worker_thread.start()
