@@ -36,7 +36,7 @@ jobs:
           .venv\Scripts\pyinstaller.exe --noconfirm --clean --onedir --windowed `
             --name tkf-price `
             --add-data "config.default.yaml;." `
-            --collect-all rapidocr_onnxruntime `
+            --collect-all rapidocr `
             --collect-all onnxruntime `
             --collect-all comtypes `
             --collect-all dxcam `

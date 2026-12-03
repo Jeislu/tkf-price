@@ -5,9 +5,22 @@ build-backend = "hatchling.build"
 [project]
 name = "tkf-price"
 version = "0.1.0"
-description = "逃离塔科夫纯视觉物品价值悬浮窗（自动全盘贴标 + 悬停精查）"
+description = "逃离塔科夫纯视觉物品价值悬浮窗（100% 纯截图、零读内存、支持 1080p/2K、PvE/PvP 物价与武器检视改配估价）"
 readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Jeislu" }]
 requires-python = ">=3.11"
+keywords = ["escape-from-tarkov", "tarkov", "eft", "overlay", "computer-vision", "ocr", "onnx", "pyside6"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Games/Entertainment",
+]
 dependencies = [
     "httpx>=0.27.0",
     "pyyaml>=6.0.1",
@@ -34,6 +47,11 @@ dev = [
 tkf-price = "tkf_price.main:main"
 tkf-sync = "tkf_price.cli.sync:main"
 tkf-preview = "tkf_price.cli.preview:main"
+
+[project.urls]
+Homepage = "https://github.com/Jeislu/tkf-price"
+Repository = "https://github.com/Jeislu/tkf-price"
+Issues = "https://github.com/Jeislu/tkf-price/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tkf_price"]
