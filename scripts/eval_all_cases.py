@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""全量国内中文测试集自动化评测与防作弊门禁脚本。
+"""全量测试集自动化评测与价格导向防退化门禁脚本（Step 4B-0 升级版）。
 
 特性：
 1. 强制像素 MD5 去重校验，严禁重复图污染汇总指标；
 2. 统一走生产默认路径 `scan_snapshot_high_precision`（< 3s 精度优先模式），绝不抽样、绝不换路径；
-3. 按 Tier 1 (1080p核心) / Tier 2 (新手+角标/弹窗/舔包) / Tier 3 (2K/3.5K/窗口/720p) / Tier 4 (负样本) 分层输出；
-4. 自动执行密集满仓 3 次重复稳定性测试（`cn_01` / `extra_17`），暴露任何墙钟预算悬崖；
-5. 全量导出带调试框渲染 PNG 与结构化 JSON，供 3-AI 独立对抗性视觉评审直接核验。
+3. 支持 `--state-gate-mode {both,e2e,skip}`：同时端到端评测 `skip_state_gate=False`（真实状态门控）与 `True`；
+4. 若 `manifest.json` 含 `gt_path` 或传入 `--gt-dir`，自动调用 `auto_gt_scorer.py` 输出显示价格错误率、
+   Wilson 95% CI、P0 灾难错价、价值加权误差、红/紫/蓝/白分桶、风险-覆盖曲线与 CI 零退化门禁；
+5. 自动执行密集满仓 3 次重复确定性校验，并可选全量导出带调试框渲染 PNG。
 """
 
 from __future__ import annotations
@@ -17,31 +18,98 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import cv2
 
-from tkf_price.config import load_config
-from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
-from tkf_price.data.icon_index import IconIndex
-from tkf_price.data.price_db import PriceDatabase
-from tkf_price.overlay.annotator import render_tags_on_bgr
-from tkf_price.vision.ocr_engine import OcrEngine
-from tkf_price.vision.pipeline import HybridVisionPipeline
-from tkf_price.vision.state_detector import InventoryStateDetector
+# 确保从仓库根目录执行 `python scripts/eval_all_cases.py` 时可直接导入同目录评分模块
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from auto_gt_scorer import compare_reports, format_scorecard, load_gt_map, score_report  # noqa: E402
+
+from tkf_price.config import load_config  # noqa: E402
+from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex  # noqa: E402
+from tkf_price.data.icon_index import IconIndex  # noqa: E402
+from tkf_price.data.price_db import PriceDatabase  # noqa: E402
+from tkf_price.overlay.annotator import render_tags_on_bgr  # noqa: E402
+from tkf_price.vision.ocr_engine import OcrEngine  # noqa: E402
+from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline  # noqa: E402
+from tkf_price.vision.state_detector import InventoryStateDetector  # noqa: E402
+
+
+def _dump_items(out: FrameOutput) -> list[dict[str, Any]]:
+    """将单帧 `FrameOutput` 序列化为评分器可直接消费的完整结构体（含 uid / unit_price / total_price）。"""
+    tag_by_xy = {(t.x, t.y, t.w, t.h): t for t in out.tags}
+    items_dump: list[dict[str, Any]] = []
+    for rec in out.results:
+        c = rec.cell
+        tag = tag_by_xy.get((c.x, c.y, c.w, c.h))
+        it = rec.item
+        qty = max(1, int(rec.stack_count))
+        if tag is not None:
+            unit_p = int(tag.unit_price)
+            total_p = int(tag.price)
+        elif it is not None:
+            unit_p = int(rec.override_price) if rec.override_price > 0 else int(it.best_price)
+            total_p = unit_p if rec.override_price > 0 else unit_p * qty
+        else:
+            unit_p = 0
+            total_p = 0
+
+        items_dump.append(
+            {
+                "x": c.x,
+                "y": c.y,
+                "w": c.w,
+                "h": c.h,
+                "cols": c.cols,
+                "rows": c.rows,
+                "uid": it.uid if it else "",
+                "name": it.name if it else "",
+                "short_name": it.short_name if it else "",
+                "price": unit_p,
+                "unit_price": unit_p,
+                "total_price": total_p,
+                "stack": qty,
+                "price_text": tag.price_text if tag else "",
+                "is_weapon_base": bool(tag.is_weapon_base_estimate) if tag else False,
+                "tier": tag.tier.value if tag else "",
+                "is_low": bool(rec.is_low_confidence),
+                "conf": round(float(rec.confidence), 4),
+                "via": rec.matched_via,
+                "ocr": rec.ocr_text,
+                "ocr_conf": round(float(rec.ocr_conf), 3),
+                "tagged": tag is not None,
+            }
+        )
+    return items_dump
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="全量运行国内中文测试集并导出 3-AI 对抗评审数据包")
+    parser = argparse.ArgumentParser(description="全量运行测试集并执行自动化价格精度评分与回归门禁")
     parser.add_argument("--manifest", required=True, help="测试集 manifest.json 路径")
-    parser.add_argument("--out-dir", required=True, help="输出报告 JSON 与全量渲染图目录")
+    parser.add_argument("--out-dir", required=True, help="输出报告 JSON、评分卡与渲染图目录")
     parser.add_argument("--budget-sec", type=float, default=2.75, help="单帧扫描预算上限（秒，默认 2.75s < 3s）")
     parser.add_argument("--mode", choices=["pve", "pvp"], default="pve", help="物价模式")
+    parser.add_argument(
+        "--state-gate-mode",
+        choices=["both", "e2e", "skip"],
+        default="both",
+        help="状态门控模式：both=同时评测端到端 skip_state_gate=False 与 True（默认）；e2e=仅端到端；skip=仅跳过门控",
+    )
+    parser.add_argument("--gt-dir", type=Path, default=None, help="可选：外部 gt/*.json 目录（若 manifest 未含 gt_path）")
+    parser.add_argument("--baseline", type=Path, default=None, help="可选：基线评分 JSON，启用 CI 零退化门禁")
+    parser.add_argument("--no-renders", action="store_true", help="不写出调试框渲染图（加速纯回归评测）")
     args = parser.parse_args()
 
     manifest_path = Path(args.manifest)
     out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     renders_dir = out_dir / "renders"
-    renders_dir.mkdir(parents=True, exist_ok=True)
+    if not args.no_renders:
+        renders_dir.mkdir(parents=True, exist_ok=True)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not manifest:
@@ -77,7 +145,16 @@ def main() -> int:
     )
     ocr = OcrEngine(enabled=True)
     ocr.warm_up()
-    pipeline = HybridVisionPipeline(
+
+    pipeline_e2e = HybridVisionPipeline(
+        cfg=cfg,
+        db=db,
+        icon_index=icon_idx,
+        deep_index=deep_idx,
+        ocr=ocr,
+        skip_state_gate=False,
+    )
+    pipeline_skip = HybridVisionPipeline(
         cfg=cfg,
         db=db,
         icon_index=icon_idx,
@@ -85,16 +162,19 @@ def main() -> int:
         ocr=ocr,
         skip_state_gate=True,
     )
-    if pipeline.yolo_detector is not None:
-        pipeline.yolo_detector.warm_up()
+    # 共享已加载的 YOLO 检测器避免重复占内存与重复预热
+    if pipeline_e2e.yolo_detector is not None:
+        pipeline_e2e.yolo_detector.warm_up()
+        pipeline_skip.yolo_detector = pipeline_e2e.yolo_detector
     sd = InventoryStateDetector()
 
     # 预热 ONNX 运行时，避免第一张图承担冷启动开销
-    first_im = cv2.imread(manifest[0]["path"])
+    warmup_entry = next((e for e in manifest if not e.get("is_negative")), manifest[0])
+    first_im = cv2.imread(warmup_entry["path"])
     if first_im is not None:
-        pipeline.scan_snapshot_high_precision(first_im, max_budget_sec=args.budget_sec)
+        pipeline_skip.scan_snapshot_high_precision(first_im, max_budget_sec=args.budget_sec)
 
-    report: dict[str, dict] = {}
+    report: dict[str, dict[str, Any]] = {}
     tier_stats: dict[str, dict[str, float]] = {}
 
     for idx, entry in enumerate(manifest, 1):
@@ -106,84 +186,101 @@ def main() -> int:
         sd_new = bool(sd.detect_raw(im, already_active=False))
         sd_act = bool(sd.detect_raw(im, already_active=True))
 
-        t0 = time.perf_counter()
-        out = pipeline.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        out_e2e: FrameOutput | None = None
+        out_skip: FrameOutput | None = None
+        elapsed_ms = 0.0
+        e2e_elapsed_ms = 0.0
 
-        render_name = f"{idx:02d}_{name}"
-        render_path = renders_dir / render_name
-        ann = render_tags_on_bgr(im, out.tags, cfg.display, cell_px=out.cell_px, debug_boxes=True)
-        cv2.imwrite(str(render_path), ann)
+        if args.state_gate_mode in ("both", "e2e"):
+            pipeline_e2e.state_detector.reset()
+            t0 = time.perf_counter()
+            out_e2e = pipeline_e2e.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
+            e2e_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-        tag_by_xy = {(t.x, t.y, t.w, t.h): t for t in out.tags}
-        items_dump = []
-        for rec in out.results:
-            c = rec.cell
-            tag = tag_by_xy.get((c.x, c.y, c.w, c.h))
-            it = rec.item
-            items_dump.append(
-                {
-                    "x": c.x,
-                    "y": c.y,
-                    "w": c.w,
-                    "h": c.h,
-                    "cols": c.cols,
-                    "rows": c.rows,
-                    "name": it.name if it else "",
-                    "short_name": it.short_name if it else "",
-                    "price": it.best_price if it else 0,
-                    "stack": rec.stack_count,
-                    "price_text": tag.price_text if tag else "",
-                    "is_weapon_base": bool(tag.is_weapon_base_estimate) if tag else False,
-                    "tier": tag.tier.value if tag else "",
-                    "is_low": bool(rec.is_low_confidence),
-                    "conf": round(float(rec.confidence), 3),
-                    "via": rec.matched_via,
-                    "ocr": rec.ocr_text,
-                    "ocr_conf": round(float(rec.ocr_conf), 3),
-                    "tagged": tag is not None,
-                }
-            )
+        if args.state_gate_mode == "skip":
+            t0 = time.perf_counter()
+            out_skip = pipeline_skip.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        elif args.state_gate_mode == "e2e":
+            assert out_e2e is not None
+            out_skip = out_e2e
+            elapsed_ms = e2e_elapsed_ms
+        else:
+            # both 模式：若真实 E2E 状态门控已放行，后续扫描链路与 skip_state_gate=True 完全一致，直接复用避免重复耗时；
+            # 若真实 E2E 门控拦截（如负样本或漏唤醒正样本），再补跑一次 skip_state_gate=True 暴露裸管线抗误报能力！
+            assert out_e2e is not None
+            if out_e2e.inventory_open:
+                out_skip = out_e2e
+                elapsed_ms = e2e_elapsed_ms
+            else:
+                t0 = time.perf_counter()
+                out_skip = pipeline_skip.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-        det_n = len(out.results)
-        tag_n = len(out.tags)
+        assert out_skip is not None
+        render_out = out_e2e if (args.state_gate_mode == "e2e" and out_e2e is not None) else out_skip
+        render_path_str = ""
+        if not args.no_renders:
+            render_name = f"{idx:02d}_{name}"
+            render_path = renders_dir / render_name
+            ann = render_tags_on_bgr(im, render_out.tags, cfg.display, cell_px=render_out.cell_px, debug_boxes=True)
+            cv2.imwrite(str(render_path), ann)
+            render_path_str = str(render_path)
+
+        items_skip_dump = _dump_items(out_skip)
+        items_e2e_dump = _dump_items(out_e2e) if out_e2e is not None else items_skip_dump
+
+        det_n = len(out_skip.results)
+        tag_n = len(out_skip.tags)
+        e2e_tag_n = len(out_e2e.tags) if out_e2e is not None else tag_n
+        e2e_open = bool(out_e2e.inventory_open) if out_e2e is not None else True
         unt_n = max(0, det_n - tag_n)
-        low_n = sum(1 for r in out.results if r.is_low_confidence)
+        low_n = sum(1 for r in out_skip.results if r.is_low_confidence)
 
         report[name] = {
             "index": idx,
             "tier": tier,
             "tags_meta": entry.get("tags", []),
-            "render_path": str(render_path),
+            "render_path": render_path_str,
             "raw_path": entry["path"],
             "shape": [w, h],
-            "cell_px": round(float(out.cell_px), 2),
+            "cell_px": round(float(out_skip.cell_px), 2),
             "state_det": [sd_new, sd_act],
+            "e2e_inventory_open": e2e_open,
+            "e2e_elapsed_ms": e2e_elapsed_ms,
+            "e2e_tagged_count": e2e_tag_n,
             "elapsed_ms": elapsed_ms,
-            "stage_ms": dict(out.stage_ms),
-            "circuit_breakers": dict(out.circuit_breakers),
+            "stage_ms": dict(out_skip.stage_ms),
+            "circuit_breakers": dict(out_skip.circuit_breakers),
             "detected_cells": det_n,
             "tagged_count": tag_n,
             "untagged_detected_cells": unt_n,
             "low_conf_tags": low_n,
-            "items": items_dump,
+            "items": items_skip_dump,
+            "items_e2e": items_e2e_dump,
         }
 
-        st = tier_stats.setdefault(tier, {"cases": 0, "det": 0, "tag": 0, "max_ms": 0.0, "sd_act_true": 0})
+        st = tier_stats.setdefault(
+            tier,
+            {"cases": 0, "det": 0, "tag": 0, "e2e_tag": 0, "max_ms": 0.0, "sd_act_true": 0, "e2e_open": 0},
+        )
         st["cases"] += 1
         st["det"] += det_n
         st["tag"] += tag_n
+        st["e2e_tag"] += e2e_tag_n
         st["max_ms"] = max(st["max_ms"], elapsed_ms)
         st["sd_act_true"] += int(sd_act)
+        st["e2e_open"] += int(e2e_open)
 
         print(
-            f"{idx:>2} [{tier[:5]}] {name:<44} {w}x{h:<4} cpx={out.cell_px:<5.2f} "
-            f"sd=({int(sd_new)},{int(sd_act)}) det={det_n:<3} tag={tag_n:<3} unt={unt_n:<3} ms={elapsed_ms:>6.1f}",
+            f"{idx:>2} [{tier[:8]:<8}] {name:<44} {w}x{h:<4} cpx={out_skip.cell_px:<5.2f} "
+            f"sd=({int(sd_new)},{int(sd_act)}) e2e={int(e2e_open)} det={det_n:<3} "
+            f"tag={tag_n:<3} e2e_tag={e2e_tag_n:<3} ms={elapsed_ms:>6.1f}",
             flush=True,
         )
 
-    # 2. 密集满仓与多弹窗弹药箱 3 次重复确定性压力测试（含堆叠数量确定性校验！）
-    repeat_report: dict[str, dict] = {}
+    # 2. 密集满仓与多弹窗弹药箱 3 次重复确定性压力测试
+    repeat_report: dict[str, dict[str, Any]] = {}
     for target_name in (
         "cn_01_1920x1080.png",
         "extra_17_1920x1080.png",
@@ -195,7 +292,7 @@ def main() -> int:
         runs = []
         for _ in range(3):
             t0 = time.perf_counter()
-            out = pipeline.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
+            out = pipeline_e2e.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
             stk_gt1 = sum(
                 1
@@ -220,6 +317,7 @@ def main() -> int:
 
     summary = {
         "budget_sec": args.budget_sec,
+        "state_gate_mode": args.state_gate_mode,
         "total_cases": len(manifest),
         "tier_stats": tier_stats,
         "repeatability": repeat_report,
@@ -230,8 +328,38 @@ def main() -> int:
     )
     print("\n=== TIER SUMMARY ===")
     for t, st in tier_stats.items():
-        print(f"  {t:<24} cases={int(st['cases']):<2} det={int(st['det']):<4} tag={int(st['tag']):<4} max_ms={st['max_ms']:.1f} sd_act={int(st['sd_act_true'])}/{int(st['cases'])}")
-    return 0
+        print(
+            f"  {t:<24} cases={int(st['cases']):<2} det={int(st['det']):<4} "
+            f"tag={int(st['tag']):<4} e2e_tag={int(st['e2e_tag']):<4} "
+            f"max_ms={st['max_ms']:.1f} e2e_open={int(st['e2e_open'])}/{int(st['cases'])}"
+        )
+
+    # 3. 自动价格导向真值评分（当 manifest 含 gt_path 或提供 --gt-dir）
+    gt_by_case = load_gt_map(manifest_path=manifest_path, gt_dir=args.gt_dir)
+    exit_code = 0
+    if gt_by_case:
+        score_e2e = score_report(summary, gt_by_case, use_e2e_predictions=True)
+        score_skip = score_report(summary, gt_by_case, use_e2e_predictions=False)
+        (out_dir / "price_score_e2e.json").write_text(
+            json.dumps(score_e2e, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        (out_dir / "price_score_skip.json").write_text(
+            json.dumps(score_skip, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        primary_score = score_skip if args.state_gate_mode == "skip" else score_e2e
+        print("\n" + format_scorecard(primary_score))
+
+        if args.baseline is not None and args.baseline.exists():
+            base_score = json.loads(args.baseline.read_text(encoding="utf-8"))
+            gate = compare_reports(base_score, primary_score)
+            (out_dir / "regression_gate.json").write_text(
+                json.dumps(gate, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            print("\n=== CI REGRESSION GATE ===")
+            print(json.dumps(gate, ensure_ascii=False, indent=2))
+            if not gate["passed"]:
+                exit_code = 2
+    return exit_code
 
 
 if __name__ == "__main__":

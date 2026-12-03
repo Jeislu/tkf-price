@@ -571,7 +571,7 @@ class HybridVisionPipeline:
         # 2) ~10ms 单行 rec-only 顶栏标签检查拦截商人交易/跳蚤市场/武器构建界面；
         #    仅对低分辨率合成单测帧（fh < 640）跳过实机全屏门控。
         t_stage = time.perf_counter()
-        if fh >= 640 and fw >= 1000:
+        if (not self.skip_state_gate) and fh >= 640 and fw >= 1000:
             sd_ok = self.state_detector.detect_raw(bgr_frame, already_active=False)
             if not sd_ok:
                 sd_ok = bool(self.ocr.enabled and self.ocr.is_active_gear_screen(bgr_frame))
