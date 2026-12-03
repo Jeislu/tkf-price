@@ -22,7 +22,9 @@ config.local.yaml
 *.sqlite
 *.sqlite3
 *.npz
+*.npz.tmp
 *.log
+*.log.*
 
 # Secrets & credentials
 .env
@@ -32,11 +34,14 @@ config.local.yaml
 
 # Models, screenshots & build artifacts
 *.onnx
+*.onnx.tmp
 *.pt
 *.pth
 *.png
 *.jpg
 *.jpeg
+*.webp
+*.bmp
 *.zip
 *.exe
 *.spec

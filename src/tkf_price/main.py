@@ -20,6 +20,7 @@ from tkf_price.capture.base import CaptureBackend
 from tkf_price.config import AppConfig, _runtime_app_dir, load_config
 from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
 from tkf_price.data.icon_index import IconIndex
+from tkf_price.data.model_registry import ensure_yolo_grid_model
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import TarkovApiClient
 from tkf_price.overlay.renderer import PriceOverlayWindow
@@ -27,6 +28,7 @@ from tkf_price.overlay.tray import TrayController
 from tkf_price.updater import apply_hot_update, check_for_updates, relaunch_current_process
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline
+from tkf_price.vision.yolo_detector import YOLO_MODEL_FILENAME, YoloGridDetector
 
 logger = logging.getLogger(__name__)
 _SINGLE_INSTANCE_MUTEX_NAME = "Local\\tkf-price-overlay-single-instance"
@@ -374,6 +376,8 @@ class TarkovPriceApp(QObject):
         deep_model_path = data_dir / "models" / DINOV2_MODEL_FILENAME
         self.deep_index = DeepVisualIndex.load(deep_idx_path, deep_model_path)
         self._deep_index_mtime = deep_idx_path.stat().st_mtime if deep_idx_path.exists() else 0.0
+        yolo_model_path = data_dir / "models" / YOLO_MODEL_FILENAME
+        self._yolo_model_mtime = yolo_model_path.stat().st_mtime if yolo_model_path.exists() else 0.0
 
         self.pipeline = HybridVisionPipeline(
             cfg=cfg,
@@ -453,12 +457,23 @@ class TarkovPriceApp(QObject):
         self._schedule_next_refresh()
 
     def start(self) -> None:
-        # 后台静默预热 OCR、DINOv2 与 YOLO11n ONNX 模型（带互斥锁防重复初始化）
+        # 后台静默预热 OCR、DINOv2 与 YOLO11n ONNX 模型（若缺失 YOLO11n 则自动补拉校验并热加载）
         def _warm_models() -> None:
             self.pipeline.ocr.warm_up()
             if self.deep_index is not None:
                 self.deep_index.warm_up()
-            if self.pipeline.yolo_detector is not None:
+            if self.pipeline.yolo_detector is None:
+                try:
+                    downloaded = ensure_yolo_grid_model(self._data_dir / "models", timeout_sec=60.0)
+                    if downloaded is not None:
+                        cand = YoloGridDetector(downloaded)
+                        if cand.warm_up():
+                            self.pipeline.yolo_detector = cand
+                            self._yolo_model_mtime = cand.model_mtime
+                            self.worker.request_reset()
+                except Exception as exc:
+                    logger.warning("后台补拉 YOLO11n 模型失败（继续沿用经典网格）: %s", exc)
+            elif self.pipeline.yolo_detector is not None:
                 self.pipeline.yolo_detector.warm_up()
 
         threading.Thread(target=_warm_models, daemon=True).start()
@@ -544,6 +559,7 @@ class TarkovPriceApp(QObject):
                                 if reloaded_deep.enabled:
                                     self.deep_index = reloaded_deep
                                     self.pipeline.deep_index = reloaded_deep
+                                    self.pipeline.weapon_inspector.deep_index = reloaded_deep
                                     self._deep_index_mtime = cur_dmtime
                                     self.worker.request_reset()
                                     logger.info(
@@ -555,6 +571,29 @@ class TarkovPriceApp(QObject):
                                     self.deep_index = reloaded_deep
                     except Exception as exc:
                         logger.warning("热加载 DINOv2 深度视觉索引失败: %s", exc)
+
+                yolo_path = self._data_dir / "models" / YOLO_MODEL_FILENAME
+                if yolo_path.exists():
+                    try:
+                        cur_ymtime = yolo_path.stat().st_mtime
+                        old_yolo = self.pipeline.yolo_detector
+                        if (
+                            old_yolo is not None
+                            and old_yolo.init_failed
+                            and abs(cur_ymtime - old_yolo.model_mtime) < 1e-6
+                        ):
+                            return
+                        if old_yolo is None or cur_ymtime > self._yolo_model_mtime + 1e-6:
+                            cand_yolo = YoloGridDetector(yolo_path)
+                            if cand_yolo.warm_up():
+                                self.pipeline.yolo_detector = cand_yolo
+                                self._yolo_model_mtime = cur_ymtime
+                                self.worker.request_reset()
+                                logger.info("检测到新增/更新的 YOLO11n 物品格检测模型并已热加载")
+                            elif old_yolo is None:
+                                self.pipeline.yolo_detector = cand_yolo
+                    except Exception as exc:
+                        logger.warning("热加载 YOLO11n 模型失败: %s", exc)
             finally:
                 self._reload_lock.release()
 
@@ -654,8 +693,9 @@ class TarkovPriceApp(QObject):
             self._last_sync_attempt_ts = time.monotonic()
             try:
                 mode = self.cfg.game.mode
-                # 若旧库升级后尚无英文双语简称，忽略 ETag 触发一次完整同步自动补全双语词库
-                etag = self.db.last_etag(mode) if self.db.has_bilingual_names() else None
+                # 若旧库升级后尚无英文双语简称或武器配件兼容图谱，忽略 ETag 触发一次完整同步自动补全
+                has_full_meta = self.db.has_bilingual_names() and self.db.has_weapon_mod_graph()
+                etag = self.db.last_etag(mode) if has_full_meta else None
                 payload = self.api.fetch_items(
                     mode=mode,
                     lang=self.cfg.game.lang,

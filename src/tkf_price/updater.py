@@ -335,14 +335,41 @@ def _sync_source_tree(src_root: Path, dst_root: Path) -> None:
                     pass
 
 
+def _redact_url_query(text: str) -> str:
+    """脱敏错误日志中的查询参数（避免短时预签名 token 落盘）。"""
+    return re.sub(r"(https?://[^\s?]+)\?[^\s'\"]+", r"\1?<redacted>", text)
+
+
+def _validate_repo_slug(repo: str) -> str:
+    slug = (repo or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
+        raise ValueError(f"非法 GitHub 仓库名: {repo!r}")
+    return slug
+
+
+def _safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> None:
+    """安全解压 ZIP：拒绝路径穿越 (Zip-Slip) 与符号链接成员。"""
+    dest_root = dest_dir.resolve()
+    for info in zf.infolist():
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000:
+            raise RuntimeError(f"拒绝解压包含符号链接的热更新包成员: {info.filename}")
+        target = (dest_root / info.filename).resolve()
+        if target != dest_root and dest_root not in target.parents:
+            raise RuntimeError(f"拒绝路径穿越热更新包成员: {info.filename}")
+    zf.extractall(dest_root)
+
+
 def _download_archive_zip(
     repo: str = GITHUB_REPO,
     branch: str = GITHUB_BRANCH,
     github_token: str = "",
     timeout_sec: float = 30.0,
 ) -> bytes:
+    """仅从 GitHub 官方域名下载代码压缩包（严禁经无完整性校验的第三方反代拉取可执行代码）。"""
+    repo = _validate_repo_slug(repo)
     token = _resolve_token(github_token)
-    headers = {"User-Agent": "tkf-price-updater/0.3"}
+    headers = {"User-Agent": "tkf-price-updater/0.4"}
     urls: list[tuple[str, dict[str, str]]] = []
     if token:
         auth_headers = {
@@ -351,19 +378,13 @@ def _download_archive_zip(
             "Accept": "application/vnd.github+json",
         }
         urls.append((f"https://api.github.com/repos/{repo}/zipball/{branch}", auth_headers))
-    urls.extend(
-        [
-            (f"https://github.com/{repo}/archive/refs/heads/{branch}.zip", headers),
-            (f"https://ghfast.top/https://github.com/{repo}/archive/refs/heads/{branch}.zip", headers),
-            (f"https://gh-proxy.com/https://github.com/{repo}/archive/refs/heads/{branch}.zip", headers),
-        ]
-    )
+    urls.append((f"https://github.com/{repo}/archive/refs/heads/{branch}.zip", headers))
 
     last_err: Exception | None = None
     with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
         for url, req_headers in urls:
             try:
-                logger.info("正在下载最新热更新代码包: %s", url)
+                logger.info("正在从 GitHub 官方源下载最新热更新代码包: %s", url)
                 resp = client.get(url, headers=req_headers)
                 resp.raise_for_status()
                 content = resp.content
@@ -375,8 +396,8 @@ def _download_archive_zip(
                 return content
             except Exception as exc:
                 last_err = exc
-                logger.warning("热更新源不可用 (%s): %s", url, exc)
-    raise RuntimeError(f"所有热更新下载源均失败: {last_err}")
+                logger.warning("热更新源不可用 (%s): %s", url, _redact_url_query(str(exc)))
+    raise RuntimeError(f"GitHub 官方热更新下载失败: {_redact_url_query(str(last_err))}")
 
 
 def _try_git_fast_forward(app_dir: Path, branch: str = GITHUB_BRANCH) -> tuple[bool, str]:
@@ -459,7 +480,7 @@ def apply_hot_update(
     with tempfile.TemporaryDirectory(prefix="tkf_hotupdate_") as td:
         tmp_dir = Path(td)
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-            zf.extractall(tmp_dir)
+            _safe_extract_zip(zf, tmp_dir)
         extracted_roots = [p for p in tmp_dir.iterdir() if p.is_dir()]
         if not extracted_roots:
             raise RuntimeError("解压后的热更新包缺少根目录")

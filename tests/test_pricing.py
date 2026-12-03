@@ -312,3 +312,52 @@ def test_weapon_base_price_greater_than_prefix() -> None:
     assert tag_flare.is_weapon_base_estimate is False
 
 
+def test_compute_best_price_low_liquidity_mod_guard() -> None:
+    """Tier S-3 回归：1-2 单 PvE 孤单天价垃圾配件自动回退商人价，高基价/多单稀有件不受误伤。"""
+    # 1) 1 单挂 30,000₽ 的 360₽ AK-74 木制护木 -> 拦截虚标，回退商人 360₽
+    flea, best, src = compute_best_price(
+        flea_avg24h=30_000,
+        flea_last_low=30_000,
+        trader_price_rub=360,
+        base_price=801,
+        last_offer_count=1,
+        is_mod=True,
+    )
+    assert flea == 30_000
+    assert best == 360
+    assert src == PriceSource.TRADER
+
+    # 2) 正常高流动性配件（offers=12）或高底价昂贵镜子（base=25,000）绝不拦截
+    _, best_liq, src_liq = compute_best_price(
+        flea_avg24h=45_000,
+        flea_last_low=42_000,
+        trader_price_rub=1_200,
+        base_price=2_000,
+        last_offer_count=12,
+        is_mod=True,
+    )
+    assert best_liq == 45_000 and src_liq == PriceSource.FLEA
+
+    _, best_rare, src_rare = compute_best_price(
+        flea_avg24h=180_000,
+        flea_last_low=175_000,
+        trader_price_rub=8_000,
+        base_price=15_000,
+        last_offer_count=1,
+        is_mod=True,
+    )
+    assert best_rare == 180_000 and src_rare == PriceSource.FLEA
+
+    # 3) 非配件物品（如 1 单稀缺神秘钥匙）绝不拦截
+    _, best_key, src_key = compute_best_price(
+        flea_avg24h=3_000_000,
+        flea_last_low=2_900_000,
+        trader_price_rub=2_000,
+        base_price=3_000,
+        last_offer_count=1,
+        is_mod=False,
+    )
+    assert best_key == 3_000_000 and src_key == PriceSource.FLEA
+
+
+

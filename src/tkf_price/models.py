@@ -45,6 +45,8 @@ class ItemRecord:
     grid_image_url: str = ""
     base_image_url: str = ""
     updated_at: str = ""
+    background_color: str = ""
+    last_offer_count: int = -1
 
 
 @dataclass(slots=True)

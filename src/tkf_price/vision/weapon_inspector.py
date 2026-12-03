@@ -1120,9 +1120,26 @@ class WeaponInspector:
             for pos, orig_idx in enumerate(populated_indices):
                 q_vecs[orig_idx] = emb_mat[pos]
 
-        mod_uids = self.db.mod_candidate_uids()
-        if not mod_uids:
+        mod_uids_all = self.db.mod_candidate_uids()
+        if not mod_uids_all:
             return []
+
+        # Tier S-3：直接从 json.tarkov.dev 静态图谱取出该枪的递归合法配件闭包（416–587 项，直降 75%–88% 搜索空间！）
+        # 及原厂 defaultPreset 配件先验集合；兼容未同步图谱的旧库（空集时平滑退回全局 mod_uids_all）。
+        legal_mod_set = self.db.legal_mods_for_weapon(base_weapon.uid)
+        default_mod_set = self.db.default_preset_mods_for_weapon(base_weapon.uid)
+        if legal_mod_set:
+            # 保留合法配件 + 单发子弹（供膛内单发识别并安静跳过，避免被误认作附近配件）
+            mod_uids = tuple(
+                u
+                for u in mod_uids_all
+                if (u in legal_mod_set) or ((it := self.db.get(u)) is not None and "ammo" in it.tags)
+            )
+            if not mod_uids:
+                mod_uids = mod_uids_all
+        else:
+            mod_uids = mod_uids_all
+
         mod_items_all = [it for u in mod_uids if (it := self.db.get(u)) is not None]
         weapon_tokens = {
             tok
@@ -1148,6 +1165,7 @@ class WeaponInspector:
                 q_vec=q_vec,
                 mod_uids=mod_uids,
                 mod_items_all=mod_items_all,
+                default_mod_set=default_mod_set,
                 weapon_calibers=weapon_calibers,
                 weapon_tokens=weapon_tokens,
                 deep_index=eff_deep,
@@ -1228,6 +1246,7 @@ class WeaponInspector:
         weapon_calibers: set[str],
         weapon_tokens: set[str],
         deep_index: DeepVisualIndex | None = None,
+        default_mod_set: frozenset[str] = frozenset(),
     ) -> InspectModEntry | None:
         queries = self._expand_mod_ocr_queries(ocr_text)
         cand_text: dict[str, tuple[ItemRecord, float]] = {}
@@ -1319,9 +1338,9 @@ class WeaponInspector:
             return None
 
         # 取文本前列 + 平台候选计算跨尺寸 DINOv2 视觉相似度（0.01ms/条）
+        eff_deep = deep_index if deep_index is not None else self.deep_index
         shortlist = sorted(cand_text.values(), key=lambda p: p[1], reverse=True)[:32]
         shortlist_uids = [it.uid for it, _ in shortlist]
-        eff_deep = deep_index if deep_index is not None else self.deep_index
         vis_map = (
             eff_deep.score_any_uids_from_vec(q_vec, shortlist_uids)
             if (eff_deep is not None and eff_deep.enabled and q_vec is not None)
@@ -1363,16 +1382,25 @@ class WeaponInspector:
                     continue
                 fused = 0.30 * t_norm + 0.70 * v_sc
 
-            # 显式尺寸/型号数字一致性校验（去前导零防 TANG06T->'06' 误伤 TANGO6T->'6'，同时严惩 'Vector5"' 错配 'Vector .45 6"'！）
+            # 显式尺寸/型号数字一致性校验（去前导零防 TANG06T->'06' 误伤 TANGO6T->'6'，同时严惩 'Vector5"' 错配 'Vector .45 6"'！
+            # 对漏空格粘连的型号+截断小数口径如 'Rotor43.3' (实为 'Rotor43 .366TKM')，允许按小数点拆出的整数部 '43' 参与匹配）
             ocr_nums = {(n.lstrip("0") or "0") for n in _MOD_NUM_RE.findall(ocr_text)}
             if ocr_nums:
                 it_nums = {
                     (n.lstrip("0") or "0")
                     for n in _MOD_NUM_RE.findall(f"{it.short_name} {it.en_short_name} {it.name} {it.en_name}")
                 }
+                ocr_nums_expanded = set(ocr_nums)
+                for n in ocr_nums:
+                    if "." in n:
+                        head = n.split(".", 1)[0].lstrip("0") or "0"
+                        if head:
+                            ocr_nums_expanded.add(head)
                 if it_nums:
                     if ocr_nums & it_nums:
                         fused += 0.08
+                    elif ocr_nums_expanded & it_nums:
+                        fused += 0.04
                     elif len(ocr_nums) == 1 and not any(float(n) >= 100.0 for n in ocr_nums):
                         # 单一显式 1~2 位数字（如 5" vs 6"、11" vs 13"）完全不交时强惩罚；>=100 的毫米长度允许与英寸版互转
                         fused -= 0.22
@@ -1401,6 +1429,11 @@ class WeaponInspector:
                 it_low = f"{it.name} {it.en_name}".lower()
                 if any(tok in it_low for tok in weapon_tokens if len(tok) >= 3):
                     fused += 0.04
+
+            # Tier S-3 原厂默认预设配件先验（精确决胜同简称视觉孪生配件，如 AKS-74N 6P20 0-20 / 6P21 vs 6P26，
+            # 权重 +0.07 足够打破近乎全同的视觉平局，同时绝不覆盖真实高改配件的 OCR+DINOv2 显著优势！）
+            if default_mod_set and it.uid in default_mod_set:
+                fused += 0.07
 
             # 弹匣容量实读加权（如右下角实读 16/20 -> 精准锁定 L7AWM 20发 7,080 而非 25发 41,479！）
             if mag_cap > 0:

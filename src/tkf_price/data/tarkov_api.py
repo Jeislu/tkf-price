@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -86,6 +87,8 @@ class SyncPayload:
     synced_at: str
     etag: str = ""
     not_modified: bool = False
+    # weapon_or_preset_uid -> (recursive_legal_mod_uids, default_preset_mod_uids)
+    weapon_legal_mods: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
 
 
 class TarkovApiClient:
@@ -226,6 +229,7 @@ class TarkovApiClient:
 
         raw_items_dict: dict[str, dict[str, Any]] = raw_root.get("data", {}).get("items", {})
         records = self._parse_json_cdn_items(raw_items_dict, zh_map, en_map, lang=lang)
+        weapon_legal_mods = self._extract_weapon_mod_graph(raw_items_dict)
         # 若英文双语词库拉取失败则不落盘 ETag，避免后续同步永久 304 无法自愈英文简称
         effective_etag = etag if en_ok else ""
         usd_rate = self.cfg.fallback_usd_to_rub
@@ -243,7 +247,80 @@ class TarkovApiClient:
             synced_at=synced_at,
             etag=effective_etag,
             not_modified=False,
+            weapon_legal_mods=weapon_legal_mods,
         )
+
+    @staticmethod
+    def _extract_weapon_mod_graph(
+        raw_items_dict: dict[str, dict[str, Any]],
+        max_depth: int = 6,
+    ) -> dict[str, tuple[list[str], list[str]]]:
+        """从已下载的 json.tarkov.dev 静态图谱递归计算每把武器的合法配件闭包与原厂默认配件集（零额外请求）。"""
+        if not raw_items_dict:
+            return {}
+
+        graph: dict[str, tuple[list[str], list[str]]] = {}
+        # 1) 对每把基础枪械（非 preset）做递归 BFS 展开 properties.slots[].filters.allowedItems
+        for uid_key, raw in raw_items_dict.items():
+            uid = str(raw.get("id") or uid_key)
+            types = raw.get("types") or []
+            if "gun" not in types or "preset" in types:
+                continue
+
+            # 收集该枪原厂默认配件（枪身 containsItems ∪ defaultPreset.containsItems，剔除自身）
+            default_mods: set[str] = set()
+            for ci in raw.get("containsItems") or []:
+                muid = str(ci.get("item") or "")
+                if muid and muid != uid:
+                    default_mods.add(muid)
+            props = raw.get("properties") or {}
+            dp_uid = str(props.get("defaultPreset") or "")
+            if dp_uid and dp_uid in raw_items_dict:
+                for ci in (raw_items_dict[dp_uid].get("containsItems") or []):
+                    muid = str(ci.get("item") or "")
+                    if muid and muid != uid:
+                        default_mods.add(muid)
+
+            # 递归 BFS 展开所有槽位允许配件（含多级导轨/护木/转接器/镜座嵌套）
+            seen: set[str] = {uid}
+            legal: set[str] = set(default_mods)
+            q: deque[tuple[str, int]] = deque([(uid, 0)])
+            while q:
+                cur_uid, depth = q.popleft()
+                if depth >= max_depth:
+                    continue
+                cur_props = (raw_items_dict.get(cur_uid) or {}).get("properties") or {}
+                for slot in cur_props.get("slots") or []:
+                    filt = slot.get("filters") or {}
+                    excl = set(filt.get("excludedItems") or ())
+                    for allowed_uid in filt.get("allowedItems") or ():
+                        if not allowed_uid or allowed_uid in excl or allowed_uid not in raw_items_dict:
+                            continue
+                        legal.add(allowed_uid)
+                        if allowed_uid not in seen:
+                            seen.add(allowed_uid)
+                            q.append((allowed_uid, depth + 1))
+
+            if legal:
+                graph[uid] = (sorted(legal), sorted(default_mods))
+
+        # 2) 将武器预设（preset）UID 也映射到对应底枪的合法配件闭包，兼容检视窗识别到预设 UID 的情况
+        for uid_key, raw in raw_items_dict.items():
+            uid = str(raw.get("id") or uid_key)
+            types = raw.get("types") or []
+            if "preset" not in types:
+                continue
+            base_uid = str((raw.get("properties") or {}).get("baseItem") or "")
+            if base_uid and base_uid in graph and uid not in graph:
+                base_legal, base_default = graph[base_uid]
+                preset_mods = set(base_default)
+                for ci in raw.get("containsItems") or []:
+                    muid = str(ci.get("item") or "")
+                    if muid and muid != base_uid and muid != uid:
+                        preset_mods.add(muid)
+                graph[uid] = (base_legal, sorted(preset_mods))
+
+        return graph
 
     def _parse_json_cdn_items(
         self,
@@ -282,6 +359,9 @@ class TarkovApiClient:
             base_price = int(raw.get("basePrice") or 0)
             avg24h = int(raw.get("avg24hPrice") or 0) if flea_allowed else 0
             last_low = int(raw.get("lastLowPrice") or 0) if flea_allowed else 0
+            raw_offers = raw.get("lastOfferCount")
+            last_offer_count = int(raw_offers) if raw_offers is not None else -1
+            bg_color = str(raw.get("backgroundColor") or "").strip().lower()
             if uid in CURRENCY_UIDS and best_trader_rub <= 0:
                 best_trader_rub = max(1, base_price)
                 best_trader_name = "货币"
@@ -290,6 +370,9 @@ class TarkovApiClient:
                 flea_last_low=last_low,
                 trader_price_rub=best_trader_rub,
                 strategy=self.cfg.flea_price_strategy,
+                base_price=base_price,
+                last_offer_count=last_offer_count,
+                is_mod=("mods" in types),
             )
 
             w = max(1, int(raw.get("width") or 1))
@@ -324,6 +407,8 @@ class TarkovApiClient:
                         raw.get("baseImageLink") or f"{ASSET_BASE_URL}/{uid}-base-image.webp"
                     ),
                     updated_at=str(raw.get("updated") or ""),
+                    background_color=bg_color,
+                    last_offer_count=last_offer_count,
                 )
             )
         return records

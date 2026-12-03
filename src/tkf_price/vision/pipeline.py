@@ -106,6 +106,25 @@ class HybridVisionPipeline:
         self._active_stack_cache: dict[tuple[int, int, int, int], int] = {}
         self._active_crop_fg_cache: dict[tuple[int, int, int, int], tuple[float, float, float, float, float, float] | None] = {}
 
+    def _is_strong_sprite_twin_skip_deep(
+        self,
+        cell: GridCellBox,
+        pixel_cands: list[VisualCandidate],
+    ) -> bool:
+        """Tier S-2：判断 1×1 格是否已由像素索引强锁定到同模钥匙/弹药孪生家族（跳过无效 DINOv2，预算全留给 OCR）。"""
+        if cell.cols != 1 or cell.rows != 1 or not pixel_cands:
+            return False
+        t1 = pixel_cands[0]
+        if not t1.has_visual_twin or t1.score < 0.78:
+            return False
+        if len(t1.twin_uids) < 2:
+            return False
+        it = self.db.get(t1.uid)
+        if it is None:
+            return False
+        # 仅针对像素图标完全一致、只能靠右上角简称区分的钥匙/门卡/弹药家族，不跳过同模异色装备/配件/手雷！
+        return any(t in {"keys", "key", "ammo"} for t in it.tags)
+
     def reset(self) -> None:
         self.state_detector.reset()
         self.cache.clear()
@@ -366,12 +385,16 @@ class HybridVisionPipeline:
                     t2 = vc[1] if len(vc) > 1 else None
                     gap = (t1.score - t2.score) if (t1 is not None and t2 is not None) else 1.0
                     is_char_2x2 = cell.cols == 2 and cell.rows == 2 and cell.x < equip_x_limit
+                    is_strong_sprite_twin = self._is_strong_sprite_twin_skip_deep(cell, vc)
                     needs_deep = (
-                        t1 is None
-                        or t1.score < 0.80
-                        or gap < 0.08
-                        or is_char_2x2
-                        or t1.has_visual_twin
+                        not is_strong_sprite_twin
+                        and (
+                            t1 is None
+                            or t1.score < 0.80
+                            or gap < 0.08
+                            or is_char_2x2
+                            or t1.has_visual_twin
+                        )
                     )
                     if needs_deep:
                         if max_deep_batch > 0 and len(hard_queries) >= max_deep_batch:
@@ -746,14 +769,20 @@ class HybridVisionPipeline:
                 need_deep_indices.append(idx_i)
 
         # 3) 对未决格与左侧 2×2 穿戴槽集中执行一次批量 DINOv2-Small 深度视觉推理（高负载慢机按预算自适应限流/熔断保 <3s！）
+        # Tier S-2 优化：对像素强命中且属于同模钥匙/弹药孪生家族的 1×1 格跳过 DINOv2（DINOv2 无法区分像素全同的钥匙编号，
+        # 跳过后立省 300-450ms 并把预算全部留给 Wave 2/3 OCR 精读！）
         elapsed_pre_deep = (time.perf_counter() - t0) * 1000.0
+        deep_run_indices = [
+            idx_i
+            for idx_i in need_deep_indices
+            if not self._is_strong_sprite_twin_skip_deep(valid_cells[idx_i][0], batch_visual[idx_i])
+        ]
         if (
-            need_deep_indices
+            deep_run_indices
             and deep_index is not None
             and deep_index.enabled
             and elapsed_pre_deep < budget_ms * 0.70
         ):
-            deep_run_indices = need_deep_indices
             if elapsed_pre_deep > budget_ms * 0.48 and len(deep_run_indices) > 20:
                 deep_run_indices = sorted(
                     deep_run_indices,

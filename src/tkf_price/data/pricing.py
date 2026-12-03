@@ -45,11 +45,16 @@ def compute_best_price(
     flea_last_low: int | None,
     trader_price_rub: int | None,
     strategy: str = "avg24h",
+    *,
+    base_price: int = 0,
+    last_offer_count: int = -1,
+    is_mod: bool = False,
 ) -> tuple[int, int, PriceSource]:
     """比较跳蚤市场与商人收购价，返回 (flea_price, best_price, best_source)。"""
     avg24h = max(0, int(flea_avg24h or 0))
     last_low = max(0, int(flea_last_low or 0))
     trader = max(0, int(trader_price_rub or 0))
+    base = max(0, int(base_price or 0))
 
     if strategy == "last_low":
         # 抗实时最低价异常冲高（如挂单被秒空只剩天价单）：超 24h 均价 2.5 倍时回退 avg24h
@@ -63,6 +68,18 @@ def compute_best_price(
             flea = last_low
         else:
             flea = avg24h if avg24h > 0 else last_low
+
+    # Tier S-3 PvE 低流动性配件防虚标护栏：仅 1~2 笔孤单挂单的廉价原厂/基础配件（底价/商价 < 5,000₽）
+    # 若跳蚤价虚高超过基准价 15 倍（如 500₽ 枪口/照门被 1 单标 3万~10万₽），自动回退商人价避免虚高污染估价。
+    anchor = max(base, trader)
+    if (
+        is_mod
+        and 0 < int(last_offer_count) <= 2
+        and 0 < anchor < 5_000
+        and flea > anchor * 15
+        and trader > 0
+    ):
+        return flea, trader, PriceSource.TRADER
 
     if flea > trader and flea > 0:
         return flea, flea, PriceSource.FLEA

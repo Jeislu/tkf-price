@@ -81,7 +81,15 @@ CREATE TABLE IF NOT EXISTS items (
     grid_image_url TEXT NOT NULL,
     base_image_url TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    background_color TEXT NOT NULL DEFAULT '',
+    last_offer_count INTEGER NOT NULL DEFAULT -1,
     PRIMARY KEY (uid, mode)
+);
+
+CREATE TABLE IF NOT EXISTS weapon_legal_mods (
+    weapon_uid TEXT PRIMARY KEY,
+    legal_mods_json TEXT NOT NULL,
+    default_mods_json TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_items_mode ON items(mode);
@@ -108,6 +116,8 @@ class _DbSnapshot:
     armband_uids: tuple[str, ...]
     armband_short_norms: frozenset[str]
     mod_uids: tuple[str, ...]
+    weapon_legal_mods: dict[str, frozenset[str]]
+    weapon_default_mods: dict[str, frozenset[str]]
 
 
 class PriceDatabase:
@@ -135,6 +145,8 @@ class PriceDatabase:
             armband_uids=(),
             armband_short_norms=frozenset(),
             mod_uids=(),
+            weapon_legal_mods={},
+            weapon_default_mods={},
         )
         # 兼容外部直接读取旧属性名（单向镜像，主路径统一原子读取 self._snap）
         self._by_uid = self._snap.by_uid
@@ -167,6 +179,10 @@ class PriceDatabase:
                 conn.execute("ALTER TABLE items ADD COLUMN en_name TEXT NOT NULL DEFAULT ''")
             if "en_short_name" not in cols:
                 conn.execute("ALTER TABLE items ADD COLUMN en_short_name TEXT NOT NULL DEFAULT ''")
+            if "background_color" not in cols:
+                conn.execute("ALTER TABLE items ADD COLUMN background_color TEXT NOT NULL DEFAULT ''")
+            if "last_offer_count" not in cols:
+                conn.execute("ALTER TABLE items ADD COLUMN last_offer_count INTEGER NOT NULL DEFAULT -1")
 
     def save_sync_payload(self, payload: SyncPayload, mode: str | None = None) -> int:
         """批量写入远程同步结果；若为 304 Not Modified 则仅更新检查时间并复用本地缓存。"""
@@ -221,6 +237,8 @@ class PriceDatabase:
                         it.grid_image_url,
                         it.base_image_url,
                         it.updated_at,
+                        it.background_color,
+                        int(it.last_offer_count),
                     )
                 )
 
@@ -232,11 +250,25 @@ class PriceDatabase:
                     tags_json, slots, width, height,
                     stack_max_size, flea_avg24h, flea_last_low, flea_price, trader_price_rub,
                     trader_name, base_price, best_price, best_source,
-                    icon_url, grid_image_url, base_image_url, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    icon_url, grid_image_url, base_image_url, updated_at,
+                    background_color, last_offer_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
+            if payload.weapon_legal_mods:
+                conn.execute("DELETE FROM weapon_legal_mods")
+                conn.executemany(
+                    "INSERT OR REPLACE INTO weapon_legal_mods(weapon_uid, legal_mods_json, default_mods_json) VALUES (?, ?, ?)",
+                    [
+                        (
+                            wuid,
+                            json.dumps(legal_list, separators=(",", ":")),
+                            json.dumps(default_list, separators=(",", ":")),
+                        )
+                        for wuid, (legal_list, default_list) in payload.weapon_legal_mods.items()
+                    ],
+                )
             if new_dims:
                 conn.executemany(
                     "INSERT OR REPLACE INTO item_dimensions(uid, width, height) VALUES (?, ?, ?)",
@@ -286,9 +318,13 @@ class PriceDatabase:
 
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM items WHERE mode = ?", (target_mode,)).fetchall()
+            mod_graph_rows = conn.execute(
+                "SELECT weapon_uid, legal_mods_json, default_mods_json FROM weapon_legal_mods"
+            ).fetchall()
 
         row_keys = set(rows[0].keys()) if rows else set()
         has_en_cols = "en_name" in row_keys and "en_short_name" in row_keys
+        has_meta_cols = "background_color" in row_keys and "last_offer_count" in row_keys
         for row in rows:
             item = ItemRecord(
                 uid=row["uid"],
@@ -313,6 +349,8 @@ class PriceDatabase:
                 grid_image_url=row["grid_image_url"],
                 base_image_url=row["base_image_url"],
                 updated_at=row["updated_at"],
+                background_color=row["background_color"] if has_meta_cols else "",
+                last_offer_count=int(row["last_offer_count"]) if has_meta_cols else -1,
             )
             by_uid[item.uid] = item
             by_slots[item.slots].append(item)
@@ -381,6 +419,16 @@ class PriceDatabase:
             if any(t in _mod_tag_set for t in it.tags) and not any(t in _mod_excl_set for t in it.tags):
                 mod_uid_list.append(it.uid)
 
+        weapon_legal_mods: dict[str, frozenset[str]] = {}
+        weapon_default_mods: dict[str, frozenset[str]] = {}
+        for mrow in mod_graph_rows:
+            wuid = str(mrow["weapon_uid"])
+            try:
+                weapon_legal_mods[wuid] = frozenset(json.loads(mrow["legal_mods_json"]))
+                weapon_default_mods[wuid] = frozenset(json.loads(mrow["default_mods_json"]))
+            except Exception:
+                continue
+
         snap = _DbSnapshot(
             mode=target_mode,
             by_uid=by_uid,
@@ -398,6 +446,8 @@ class PriceDatabase:
             armband_uids=tuple(armband_uid_list),
             armband_short_norms=frozenset(armband_sn_set),
             mod_uids=tuple(mod_uid_list),
+            weapon_legal_mods=weapon_legal_mods,
+            weapon_default_mods=weapon_default_mods,
         )
 
         # 单引用原子切换整个不可变快照（杜绝跨线程撕裂读与 PvP/PvE 切模式缓存投毒！）
@@ -431,6 +481,18 @@ class PriceDatabase:
     def has_bilingual_names(self) -> bool:
         """检查当前已加载物价库是否包含英文双语简称（用于旧库升级后自动穿透 304 自愈）。"""
         return any(bool(it.en_short_name) for it in self._snap.by_uid.values())
+
+    def has_weapon_mod_graph(self) -> bool:
+        """检查本地库是否已落盘武器递归配件兼容图谱（用于旧库升级后自动穿透 304 补全）。"""
+        return bool(self._snap.weapon_legal_mods)
+
+    def legal_mods_for_weapon(self, weapon_uid: str) -> frozenset[str]:
+        """返回指定武器（或武器预设）的递归合法配件 UID 集合；缺失时返回空集。"""
+        return self._snap.weapon_legal_mods.get(weapon_uid, frozenset())
+
+    def default_preset_mods_for_weapon(self, weapon_uid: str) -> frozenset[str]:
+        """返回指定武器的原厂默认预设配件 UID 集合（用于同简称视觉孪生配件决胜先验）。"""
+        return self._snap.weapon_default_mods.get(weapon_uid, frozenset())
 
     def last_etag(self, mode: str | None = None) -> str | None:
         m = (mode or self.mode).lower()
@@ -635,6 +697,9 @@ class PriceDatabase:
                     elif has_cjk_q and q_len >= 2 and sn_len == q_len + 1 and sn.startswith(query):
                         # 右侧视口裁掉最后 1 个汉字的短简称前缀（如 '检查' -> '检查站' 48.1万）优先于仅含子串的无关全名（如 X光检查室钥匙）
                         s_cur = 91.5
+                    elif has_cjk_q and q_len >= 2 and sn_len == q_len + 1 and sn.endswith(query):
+                        # 左侧裁掉首字 1 个汉字的短简称后缀（如 '匙卡' -> '钥匙卡'），优先于全名含泛称子串的高价变体（如 '实验室钥匙卡·绿' 简称实为 '绿卡'！）
+                        s_cur = 89.0
                     elif sn_len <= 4 or q_len <= 4:
                         s_cur = float(fuzz.ratio(query, sn))
                     elif q_len >= 3 and query in sn:
@@ -648,10 +713,13 @@ class PriceDatabase:
                         name_score = 0.0
                         if query == fn:
                             name_score = 94.0
-                        elif (has_cjk_q and (fn.startswith(query) or query in fn)) or (
+                        elif (has_cjk_q and (fn.startswith(query) or (q_len >= 3 and query in fn))) or (
                             (not has_cjk_q) and q_len >= 6 and fn.startswith(query)
                         ):
                             name_score = 84.0 + 8.0 * (q_len / max(1, len(fn)))
+                        elif has_cjk_q and q_len == 2 and query in fn:
+                            # 2 字中文仅作为全名中后部泛称子串（如 '匙卡' in '实验室钥匙卡绿'）时降权，严禁压过真实简称后缀匹配
+                            name_score = 78.0 + 2.0 * (q_len / max(1, len(fn)))
                         elif (not has_cjk_q) and q_len >= 6 and query in fn:
                             name_score = 84.0 + 6.0 * (q_len / max(1, len(fn)))
                         elif q_len >= 4:

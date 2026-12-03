@@ -66,9 +66,9 @@ _SHORTNAME_OCR_FIXES: dict[str, str] = {
 
 
 class OcrEngine:
-    """延迟初始化且支持后台预热的 RapidOCR 封装（PP-OCRv5 识别 + PP-OCRv4 暗底检测，线程安全 CPUExecutionProvider）。"""
+    """延迟初始化且支持后台预热的 RapidOCR 封装（PP-OCRv6 Small 识别 + PP-OCRv4 Mobile 暗底检测，线程安全 CPUExecutionProvider）。"""
 
-    def __init__(self, enabled: bool = True, rec_model_type: str = "mobile") -> None:
+    def __init__(self, enabled: bool = True, rec_model_type: str = "small") -> None:
         self.enabled = enabled
         self.rec_model_type = rec_model_type
         self._engine: Any = None
@@ -102,37 +102,66 @@ class OcrEngine:
             try:
                 from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR
 
-                rec_mt = (
-                    ModelType.SERVER
-                    if self.rec_model_type.strip().lower() == "server"
-                    else ModelType.MOBILE
-                )
-                base_params: dict[str, Any] = {
-                    "Global.use_cls": False,
-                    "Global.log_level": "error",
-                    "EngineConfig.onnxruntime.intra_op_num_threads": n_threads,
-                    "Det.engine_type": EngineType.ONNXRUNTIME,
-                    "Det.model_type": ModelType.MOBILE,
-                    "Det.ocr_version": OCRVersion.PPOCRV4,
-                    "Rec.engine_type": EngineType.ONNXRUNTIME,
-                    "Rec.model_type": rec_mt,
-                    "Rec.ocr_version": OCRVersion.PPOCRV5,
-                }
-                # RapidOCR 3.10.0 将 dml_ep_cfg 包装为 OmegaConf DictConfig（非原生 dict），导致 ORT 1.2x+ 100% 拒收并刷屏
-                # EP Error 回退 CPU 且默认未关 enable_mem_pattern；此处统一对 RapidOCR 走零告警稳定 CPUExecutionProvider，
-                # DirectML GPU 算力留给原生 ORT 管理的 DINOv2 与 Phase 2 YOLO11n 检测器。
-                cpu_params = dict(base_params)
-                cpu_params["EngineConfig.onnxruntime.use_dml"] = False
-                eng = RapidOCR(params=cpu_params)
-                self._probe_v3_engine(eng)
-                active_ep = "CPUExecutionProvider"
+                req_rec = self.rec_model_type.strip().lower()
+                # Tier S-4：实测 PP-OCRv6 Small Rec 比 PP-OCRv5 Mobile 快 29% 且 8–12px 塔科夫小字显著更准；
+                # 严禁同步升级 Det 到 v5/v6（暗底拼图会漏检 43% 框），必须坚守 PP-OCRv4 Mobile Det！
+                rec_candidates: list[tuple[Any, Any]] = []
+                if (
+                    req_rec in ("small", "auto", "v6", "")
+                    and hasattr(OCRVersion, "PPOCRV6")
+                    and hasattr(ModelType, "SMALL")
+                ):
+                    rec_candidates.append((OCRVersion.PPOCRV6, ModelType.SMALL))
+                if req_rec == "server":
+                    rec_candidates.append((OCRVersion.PPOCRV5, ModelType.SERVER))
+                rec_candidates.append((OCRVersion.PPOCRV5, ModelType.MOBILE))
 
+                eng = None
+                chosen_rec_ver = None
+                chosen_rec_mt = None
+                last_exc: Exception | None = None
+                for rec_ver, rec_mt in rec_candidates:
+                    try:
+                        # RapidOCR 3.10.0 将 dml_ep_cfg 包装为 OmegaConf DictConfig（非原生 dict），导致 ORT 1.2x+ 100% 拒收并刷屏
+                        # EP Error 回退 CPU 且默认未关 enable_mem_pattern；此处统一对 RapidOCR 走零告警稳定 CPUExecutionProvider，
+                        # DirectML GPU 算力留给原生 ORT 管理的 DINOv2 与 YOLO11n 检测器。
+                        cpu_params: dict[str, Any] = {
+                            "Global.use_cls": False,
+                            "Global.log_level": "error",
+                            "EngineConfig.onnxruntime.intra_op_num_threads": n_threads,
+                            "EngineConfig.onnxruntime.use_dml": False,
+                            "Det.engine_type": EngineType.ONNXRUNTIME,
+                            "Det.model_type": ModelType.MOBILE,
+                            "Det.ocr_version": OCRVersion.PPOCRV4,
+                            "Rec.engine_type": EngineType.ONNXRUNTIME,
+                            "Rec.model_type": rec_mt,
+                            "Rec.ocr_version": rec_ver,
+                        }
+                        cand_eng = RapidOCR(params=cpu_params)
+                        self._probe_v3_engine(cand_eng)
+                        eng = cand_eng
+                        chosen_rec_ver = rec_ver
+                        chosen_rec_mt = rec_mt
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        logger.warning(
+                            "RapidOCR Rec (%s %s) 初始化失败，尝试回退版本: %s",
+                            getattr(rec_ver, "value", rec_ver),
+                            getattr(rec_mt, "value", rec_mt),
+                            exc,
+                        )
+                if eng is None or chosen_rec_ver is None or chosen_rec_mt is None:
+                    raise last_exc or RuntimeError("RapidOCR 3.x 初始化失败")
+
+                active_ep = "CPUExecutionProvider"
                 # 严格在发布 self._engine 前写入 _is_v3_api，消除并发 DCL 竞态
                 self._is_v3_api = True
                 self._engine = eng
                 logger.info(
-                    "RapidOCR 3.x (PP-OCRv4 Det + PP-OCRv5 %s Rec ONNX, provider=%s) 初始化完成",
-                    rec_mt.value,
+                    "RapidOCR 3.x (PP-OCRv4 Det + %s %s Rec ONNX, provider=%s) 初始化完成",
+                    chosen_rec_ver.value,
+                    chosen_rec_mt.value,
                     active_ep,
                 )
             except ImportError:
@@ -1172,30 +1201,66 @@ class OcrEngine:
         bx, by, bw, bh = best_box
         return roi[by : by + bh, bx : bx + bw]
 
+    @staticmethod
+    def _tight_trim_title_bar(bgr_crop: np.ndarray) -> np.ndarray | None:
+        """紧裁检视窗标题单行条，剔除右侧大片纯黑空白；若无亮字像素直接返回 None（0.05ms 快速拒杀假标题栏）。"""
+        h, w = bgr_crop.shape[:2]
+        gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
+        bright_mask = gray > 100
+        if float(np.mean(bright_mask)) < 0.002:
+            return None
+        col_has = np.any(bright_mask, axis=0)
+        xs = np.flatnonzero(col_has)
+        if xs.size < 4:
+            return None
+        pad_x = max(6, int(round(h * 0.35)))
+        x0 = max(0, int(xs[0]) - pad_x)
+        x1 = min(w, int(xs[-1]) + 1 + pad_x)
+        row_has = np.any(bright_mask[:, x0:x1], axis=1)
+        ys = np.flatnonzero(row_has)
+        if ys.size < 4:
+            return None
+        pad_y = max(2, int(round(h * 0.14)))
+        y0 = max(0, int(ys[0]) - pad_y)
+        y1 = min(h, int(ys[-1]) + 1 + pad_y)
+        return bgr_crop[y0:y1, x0:x1]
+
     def read_inspect_title(self, bgr_crop: np.ndarray) -> tuple[str, float]:
-        """读取物品/武器检视窗标题栏或子分类行文本（自动 2× 放大并使用 PP-OCRv4+v5 精读）。"""
+        """读取物品/武器检视窗标题栏或子分类行文本（Tier S-2：先 ~4ms 紧裁 rec-only，低置信再回退 DBNet，省 400–850ms）。"""
         if not self.enabled or bgr_crop is None or bgr_crop.size == 0:
             return "", 0.0
         h, w = bgr_crop.shape[:2]
         if h < 8 or w < 24:
             return "", 0.0
-        scale = 2.0 if h < 34 else 1.5
-        up = cv2.resize(bgr_crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+
+        trimmed = self._tight_trim_title_bar(bgr_crop)
+        if trimmed is None or trimmed.size == 0:
+            return "", 0.0
+
+        th, tw = trimmed.shape[:2]
+        # 1) 极速单行 rec-only（~4ms）：绝大多数检视窗标题栏与子分类行是标准单行，直接命中可跳过 150-190ms DBNet
+        target_h = 40
+        new_w = max(48, min(960, int(round(tw * (float(target_h) / max(1, th))))))
+        up_line = cv2.resize(trimmed, (new_w, target_h), interpolation=cv2.INTER_CUBIC)
+        t_rec_raw, c_rec_raw = self._run_rec_only(up_line)
+        t_rec = t_rec_raw.strip()
+        c_rec = float(c_rec_raw)
+        if len(t_rec) >= 2 and c_rec >= 0.72:
+            return t_rec, c_rec
+
+        # 2) 低置信 / 空结果时再回退 DBNet（同样在紧裁条上跑，比整条黑栏快 2–3×）
+        scale = 2.0 if th < 34 else 1.5
+        up = cv2.resize(trimmed, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         lines = self._run_ocr(up)
         if lines:
-            # 过滤明显噪点并按从左到右拼接同一标题行
             valid = [ln for ln in lines if ln[1].strip() and float(ln[2]) >= 0.45]
             if valid:
                 valid.sort(key=lambda ln: min(p[0] for p in ln[0]) if ln[0] else 0.0)
                 text = " ".join(ln[1].strip() for ln in valid).strip()
                 conf = float(sum(float(ln[2]) for ln in valid) / len(valid))
-                if len(text) >= 2:
+                if len(text) >= 2 and (conf >= c_rec or len(t_rec) < 2):
                     return text, conf
-        # 兜底单行 rec-only（应对超窄标题栏）
-        new_w = max(48, int(round(w * (40.0 / max(1, h)))))
-        up_line = cv2.resize(bgr_crop, (new_w, 40), interpolation=cv2.INTER_CUBIC)
-        t_rec, c_rec = self._run_rec_only(up_line)
-        return (t_rec.strip(), float(c_rec)) if len(t_rec.strip()) >= 2 else ("", 0.0)
+        return (t_rec, c_rec) if len(t_rec) >= 2 else ("", 0.0)
 
     def read_mag_capacity(self, bgr_crop: np.ndarray) -> int:
         """读取武器检视窗弹匣槽右下角 '16/20'、'0/50'、'7/30' 文本中的弹匣最大容量（如 20/30/50），失败返回 0。"""

@@ -18,23 +18,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
-import httpx
 import numpy as np
 from PIL import Image
 
 from tkf_price.data.icon_index import TARKOV_CELL_BG_BGR, _composite_rgba_on_tarkov_bg
+from tkf_price.data.model_registry import DINOV2_SPEC
+from tkf_price.data.model_registry import ensure_dinov2_model as _registry_ensure_dinov2
 from tkf_price.models import ItemRecord
 
 logger = logging.getLogger(__name__)
 
 DINOV2_INPUT_SIZE = 140  # 10×10 patches of 14×14 -> CPU ~5.3ms/crop，精度与速度最佳甜点
 DINOV2_EMBED_DIM = 384
-DINOV2_MODEL_FILENAME = "dinov2_small_q8.onnx"
-DINOV2_MIN_BYTES = 10 * 1024 * 1024
-DINOV2_DOWNLOAD_URLS: tuple[str, ...] = (
-    "https://hf-mirror.com/onnx-community/dinov2-small-ONNX/resolve/main/onnx/model_quantized.onnx",
-    "https://huggingface.co/onnx-community/dinov2-small-ONNX/resolve/main/onnx/model_quantized.onnx",
-)
+DINOV2_MODEL_FILENAME = DINOV2_SPEC.filename
+DINOV2_MIN_BYTES = DINOV2_SPEC.min_bytes
+DINOV2_DOWNLOAD_URLS: tuple[str, ...] = DINOV2_SPEC.urls
 
 # 穿戴到角色装备栏（固定 2×2 槽位）时与仓库占格不同的大类标签
 # 严禁放入 container（避免 Gamma 变注射器盒）和长枪（width>=3 步枪/冲锋枪不会出现在 2×2 槽位！）
@@ -66,41 +64,8 @@ _PATCH_WEIGHTS = _build_patch_weights(DINOV2_INPUT_SIZE // 14)
 
 
 def ensure_dinov2_model(models_dir: Path, timeout_sec: float = 120.0) -> Path | None:
-    """确保本地存在 DINOv2-Small INT8 ONNX 模型；若缺失则自动按镜像优先级下载。"""
-    models_dir.mkdir(parents=True, exist_ok=True)
-    model_path = models_dir / DINOV2_MODEL_FILENAME
-    if model_path.exists() and model_path.stat().st_size >= DINOV2_MIN_BYTES:
-        return model_path
-
-    tmp_path = model_path.with_suffix(".onnx.tmp")
-    headers = {"User-Agent": "tkf-price-overlay/0.2"}
-    for url in DINOV2_DOWNLOAD_URLS:
-        try:
-            logger.info("正在下载轻量级视觉模型 DINOv2-Small INT8 (~24MB): %s", url)
-            with httpx.Client(headers=headers, follow_redirects=True, timeout=timeout_sec) as client:
-                with client.stream("GET", url) as resp:
-                    resp.raise_for_status()
-                    with tmp_path.open("wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=131072):
-                            if chunk:
-                                fh.write(chunk)
-            if tmp_path.exists() and tmp_path.stat().st_size >= DINOV2_MIN_BYTES:
-                tmp_path.replace(model_path)
-                logger.info(
-                    "DINOv2-Small 模型下载完成 (%.1f MB) -> %s",
-                    model_path.stat().st_size / 1e6,
-                    model_path,
-                )
-                return model_path
-        except Exception as exc:
-            logger.warning("从 %s 下载 DINOv2 模型失败，尝试下一镜像: %s", url, exc)
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-    logger.warning("未能下载 DINOv2 模型，将自动降级为纯手工视觉索引 + OCR 模式")
-    return None
+    """确保本地存在通过 SHA-256 校验的 DINOv2-Small INT8 ONNX 模型；若缺失则按镜像优先级下载。"""
+    return _registry_ensure_dinov2(models_dir, timeout_sec=timeout_sec)
 
 
 def _letterbox_bgr_to_square(bgr: np.ndarray, size: int = DINOV2_INPUT_SIZE) -> np.ndarray:

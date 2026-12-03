@@ -135,3 +135,115 @@ def test_fetch_remote_head_never_sends_github_token_to_mirror_hosts() -> None:
     assert seen_calls[0][1].get("Authorization") == "Bearer test-token-do-not-leak"
     for url, hdrs in seen_calls[1:]:
         assert "Authorization" not in hdrs, f"Token leaked to non-API host: {url}"
+
+
+def test_download_archive_zip_uses_only_official_github_and_scopes_token() -> None:
+    """供应链安全回归：热更新代码包仅允许官方 GitHub 域名，绝不走无校验第三方代理，且 Token 仅发给 api.github.com。"""
+    import pytest
+
+    from tkf_price.updater import _download_archive_zip
+
+    seen_calls: list[tuple[str, dict[str, str]]] = []
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("tkf-price-main/src/tkf_price/main.py", "# clean\n" * 2000)
+    fake_zip = buf.getvalue()
+
+    class _FakeResp:
+        def __init__(self, status_code: int, content: bytes = b"") -> None:
+            self.status_code = status_code
+            self.content = content
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def get(self, url: str, headers: dict[str, str] | None = None) -> _FakeResp:
+            seen_calls.append((url, dict(headers or {})))
+            if "api.github.com" in url:
+                return _FakeResp(403)
+            return _FakeResp(200, fake_zip)
+
+    with patch("tkf_price.updater.httpx.Client", _FakeClient):
+        out = _download_archive_zip(
+            repo="Jeislu/tkf-price",
+            branch="main",
+            github_token="test-token-do-not-leak",
+        )
+
+    assert out == fake_zip
+    assert len(seen_calls) == 2
+    assert seen_calls[0][0].startswith("https://api.github.com/")
+    assert seen_calls[0][1].get("Authorization") == "Bearer test-token-do-not-leak"
+    assert seen_calls[1][0].startswith("https://github.com/")
+    assert "Authorization" not in seen_calls[1][1]
+    assert all("ghfast" not in u and "gh-proxy" not in u for u, _ in seen_calls)
+
+    with pytest.raises(ValueError):
+        _download_archive_zip(repo="bad/repo/inject")
+
+
+def test_model_registry_verifies_sha256_and_rejects_tampered_mirror(tmp_path: Path) -> None:
+    """Tier S-1 回归：镜像文件若 SHA-256 不匹配必须立即拒绝并继续下一源，合法文件校验通过后原子落盘。"""
+    import hashlib
+
+    from tkf_price.data.model_registry import ModelSpec, ensure_model, verify_model_file
+
+    good_bytes = b"ONNX_GOOD_PAYLOAD" * 100
+    bad_bytes = b"TAMPERED_PAYLOAD!" * 100
+    good_sha = hashlib.sha256(good_bytes).hexdigest()
+
+    spec = ModelSpec(
+        key="test_model",
+        filename="test_model.onnx",
+        sha256=good_sha,
+        min_bytes=100,
+        urls=("https://mirror-bad.example/m.onnx", "https://mirror-good.example/m.onnx"),
+        description="test",
+    )
+
+    class _StreamResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> _StreamResp:
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_bytes(self, chunk_size: int = 131072):
+            yield self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def stream(self, method: str, url: str) -> _StreamResp:
+            return _StreamResp(bad_bytes if "mirror-bad" in url else good_bytes)
+
+    with patch("tkf_price.data.model_registry.httpx.Client", _FakeClient):
+        out = ensure_model(spec, tmp_path)
+
+    assert out is not None
+    assert out.read_bytes() == good_bytes
+    assert verify_model_file(out, spec) is True

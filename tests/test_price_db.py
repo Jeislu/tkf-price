@@ -388,3 +388,113 @@ def test_db_ocr_confusable_exact_match_rescues_small_font_typos(tmp_path: Path) 
         assert hits and hits[0][0].uid == expected_uid and hits[0][1] == 95.0, f"{typo} -> {hits}"
 
 
+def test_weapon_mod_graph_extraction_and_db_persistence(tmp_path: Path) -> None:
+    """Tier S-3 回归：递归槽位配件闭包、preset 继承与 backgroundColor/lastOfferCount 完整落盘与重载。"""
+    from tkf_price.data.tarkov_api import TarkovApiClient
+
+    raw_items = {
+        "gun_ak": {
+            "id": "gun_ak",
+            "types": ["gun"],
+            "containsItems": [{"item": "mod_brake_stock", "count": 1}],
+            "properties": {
+                "defaultPreset": "preset_ak",
+                "slots": [
+                    {"filters": {"allowedItems": ["mod_hg", "mod_brake_stock"], "excludedItems": []}},
+                ],
+            },
+        },
+        "preset_ak": {
+            "id": "preset_ak",
+            "types": ["gun", "preset"],
+            "containsItems": [{"item": "gun_ak"}, {"item": "mod_brake_stock"}, {"item": "mod_hg"}],
+            "properties": {"baseItem": "gun_ak"},
+        },
+        "mod_hg": {
+            "id": "mod_hg",
+            "types": ["mods"],
+            "properties": {
+                "slots": [
+                    {"filters": {"allowedItems": ["mod_grip_nested"], "excludedItems": ["mod_illegal"]}},
+                ]
+            },
+        },
+        "mod_brake_stock": {"id": "mod_brake_stock", "types": ["mods"]},
+        "mod_grip_nested": {"id": "mod_grip_nested", "types": ["mods"]},
+        "mod_illegal": {"id": "mod_illegal", "types": ["mods"]},
+    }
+    graph = TarkovApiClient._extract_weapon_mod_graph(raw_items)
+    assert "gun_ak" in graph and "preset_ak" in graph
+    legal_ak, default_ak = graph["gun_ak"]
+    assert set(legal_ak) == {"mod_hg", "mod_brake_stock", "mod_grip_nested"}
+    assert "mod_illegal" not in legal_ak
+    assert set(default_ak) == {"mod_brake_stock", "mod_hg"}
+
+    db = PriceDatabase(tmp_path / "graph.db", mode="pve")
+    assert db.has_weapon_mod_graph() is False
+    items = [
+        ItemRecord(
+            uid="gun_ak",
+            name="AKS-74N",
+            short_name="AKS-74N",
+            tags=["gun"],
+            background_color="black",
+            last_offer_count=8,
+            best_price=40_000,
+            best_source=PriceSource.FLEA,
+        ),
+    ]
+    db.save_sync_payload(
+        SyncPayload(
+            items=items,
+            source_endpoint="json_cdn:pve",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-03T00:00:00Z",
+            weapon_legal_mods=graph,
+        ),
+        mode="pve",
+    )
+    assert db.has_weapon_mod_graph() is True
+    assert db.legal_mods_for_weapon("gun_ak") == frozenset({"mod_hg", "mod_brake_stock", "mod_grip_nested"})
+    assert db.default_preset_mods_for_weapon("preset_ak") == frozenset({"mod_brake_stock", "mod_hg"})
+    reloaded_ak = db.get("gun_ak")
+    assert reloaded_ak is not None
+    assert reloaded_ak.background_color == "black"
+    assert reloaded_ak.last_offer_count == 8
+
+
+def test_db_left_truncated_cjk_short_name_beats_generic_fullname_substring(tmp_path: Path) -> None:
+    """P0 回归测试：左截断 2 字中文简称 '匙卡' 必须锁定简称 '钥匙卡'(白卡 9.5万)，绝不因全名更短误劫持 '实验室钥匙卡·绿'(绿卡 90万)。"""
+    db = PriceDatabase(tmp_path / "keycards.db", mode="pve")
+    items = [
+        ItemRecord(
+            uid="labs_white",
+            name="TerraGroup实验室访问钥匙卡",
+            short_name="钥匙卡",
+            width=1,
+            height=1,
+            best_price=95_000,
+            best_source=PriceSource.FLEA,
+        ),
+        ItemRecord(
+            uid="labs_green",
+            name="实验室钥匙卡·绿",
+            short_name="绿卡",
+            width=1,
+            height=1,
+            best_price=900_000,
+            best_source=PriceSource.FLEA,
+        ),
+    ]
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-03"),
+        mode="pve",
+    )
+    hits = db.match_short_name("匙卡", candidate_uids=["labs_white", "labs_green"], limit=2, min_score=60.0)
+    assert hits and hits[0][0].uid == "labs_white"
+    assert hits[0][1] > hits[1][1] + 5.0
+
+
+
+

@@ -8,8 +8,9 @@ import logging
 import sys
 
 from tkf_price.config import load_config
-from tkf_price.data.deep_embedder import DeepIndexBuilder, ensure_dinov2_model
+from tkf_price.data.deep_embedder import DeepIndexBuilder
 from tkf_price.data.icon_index import IconIndexBuilder
+from tkf_price.data.model_registry import ensure_dinov2_model, ensure_yolo_grid_model
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import TarkovApiClient
 
@@ -76,10 +77,12 @@ def main(argv: list[str] | None = None) -> int:
 
     for mode in modes:
         db.reload(mode)
-        needs_bilingual = db.item_count > 0 and not db.has_bilingual_names()
+        needs_meta_backfill = db.item_count > 0 and (
+            (not db.has_bilingual_names()) or (not db.has_weapon_mod_graph())
+        )
         if (
             not args.force
-            and not needs_bilingual
+            and not needs_meta_backfill
             and db.is_cache_fresh(cfg.data.min_refresh_interval_minutes, mode=mode)
         ):
             logger.info(
@@ -89,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             continue
 
-        etag = None if (args.force or needs_bilingual) else db.last_etag(mode)
+        etag = None if (args.force or needs_meta_backfill) else db.last_etag(mode)
         logger.info("正在同步 %s 模式简体中文物价...", mode.upper())
         payload = api.fetch_items(mode=mode, lang=cfg.game.lang, if_none_match=etag)
         count = db.save_sync_payload(payload, mode=mode)
@@ -131,9 +134,12 @@ def main(argv: list[str] | None = None) -> int:
     db.update_dimensions(dims_map)
     db.reload(modes[0])
 
+    models_dir = data_dir / "models"
+    model_timeout = max(60.0, float(cfg.data.request_timeout_sec) * 4)
+    ensure_yolo_grid_model(models_dir, timeout_sec=model_timeout)
+
     if not args.no_deep:
-        models_dir = data_dir / "models"
-        model_path = ensure_dinov2_model(models_dir, timeout_sec=max(60.0, float(cfg.data.request_timeout_sec) * 4))
+        model_path = ensure_dinov2_model(models_dir, timeout_sec=model_timeout)
         if model_path is not None:
             deep_builder = DeepIndexBuilder(
                 icons_dir=icons_dir,

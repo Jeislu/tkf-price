@@ -60,8 +60,10 @@ class YoloGridDetector:
         try:
             st = self.model_path.stat()
             self._file_valid = st.st_size >= YOLO_MIN_BYTES
+            self._model_mtime = st.st_mtime
         except OSError:
             self._file_valid = False
+            self._model_mtime = 0.0
 
     @property
     def available(self) -> bool:
@@ -70,6 +72,10 @@ class YoloGridDetector:
     @property
     def init_failed(self) -> bool:
         return self._init_failed
+
+    @property
+    def model_mtime(self) -> float:
+        return self._model_mtime
 
     def warm_up(self) -> bool:
         """后台预加载并探活 ONNX 会话（含 DirectML -> CPU 自动降级）。"""
