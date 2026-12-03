@@ -102,5 +102,5 @@ update:
   # GitHub 仓库与分支
   repo: "Jeislu/tkf-price"
   branch: "main"
-  # 若仓库为私有且通过 ZIP 解压运行，可填 GitHub 只读 Token（或改用 git clone 免密拉取；公开仓库留空即可）
+  # 可选：填写 GitHub 只读 Token 以提高 API 限额（公开仓库留空即可）
   github_token: ""

@@ -15,10 +15,31 @@ dist/
 /logs/
 /samples/
 /config.yaml
+config.local.yaml
 *.db
 *.db-journal
 *.db-wal
+*.sqlite
+*.sqlite3
 *.npz
+*.log
+
+# Secrets & credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Models, screenshots & build artifacts
+*.onnx
+*.pt
+*.pth
+*.png
+*.jpg
+*.jpeg
+*.zip
+*.exe
+*.spec
 
 # OS / IDE
 .DS_Store

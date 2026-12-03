@@ -159,15 +159,16 @@ def _fetch_remote_head(
 
     token = _resolve_token(github_token)
     api_url = f"https://api.github.com/repos/{repo}/commits/{branch}"
-    headers = {"User-Agent": "tkf-price-updater/0.3", "Accept": "application/vnd.github+json"}
+    base_headers = {"User-Agent": "tkf-price-updater/0.3"}
+    api_headers = {"Accept": "application/vnd.github+json"}
     if token:
-        headers["Authorization"] = f"Bearer {token}"
+        api_headers["Authorization"] = f"Bearer {token}"
 
     saw_404 = False
-    with httpx.Client(timeout=timeout_sec, follow_redirects=True, headers=headers) as client:
-        # 1. GitHub Commits API（带 Token 时支持私有仓库且 5000 次/小时）
+    with httpx.Client(timeout=timeout_sec, follow_redirects=True, headers=base_headers) as client:
+        # 1. GitHub Commits API（仅向官方 api.github.com 附带 Token，绝不透传给第三方镜像）
         try:
-            resp = client.get(api_url)
+            resp = client.get(api_url, headers=api_headers)
             if resp.status_code == 200:
                 payload = resp.json()
                 sha = str(payload.get("sha", "")).strip().lower()
@@ -181,7 +182,7 @@ def _fetch_remote_head(
         except Exception:
             pass
 
-        # 2. 免限流 Atom Feed（公开仓库支持直连与国内镜像）
+        # 2. 免限流 Atom Feed（公开仓库支持直连与国内镜像，严格不携带任何认证头）
         atom_urls = (
             f"https://github.com/{repo}/commits/{branch}.atom",
             f"https://ghfast.top/https://github.com/{repo}/commits/{branch}.atom",

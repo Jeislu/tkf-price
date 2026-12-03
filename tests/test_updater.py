@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from tkf_price.updater import apply_hot_update, check_for_updates
+from tkf_price.updater import _fetch_remote_head, apply_hot_update, check_for_updates
 
 
 def _build_fake_release_zip(new_main_body: str) -> bytes:
@@ -82,3 +82,56 @@ def test_apply_hot_update_zip_replaces_src_and_preserves_user_data(tmp_path: Pat
     assert (data_dir / "tarkov_prices.db").read_bytes() == b"SQLITE_USER_DB"
     assert (data_dir / "deep_index.npz").read_bytes() == b"USER_DEEP_INDEX"
     assert (venv_dir / "keep.txt").read_text(encoding="utf-8") == "KEEP_VENV"
+
+
+def test_fetch_remote_head_never_sends_github_token_to_mirror_hosts() -> None:
+    """P1 安全回归测试：api.github.com 失败回退第三方镜像时，严禁附带 Authorization 头。"""
+    seen_calls: list[tuple[str, dict[str, str]]] = []
+    valid_sha = "abcdef1234567890abcdef1234567890abcdef12"
+    atom_xml = (
+        f"<feed><entry><id>tag:github.com,2008:Grit::Commit/{valid_sha}</id>"
+        f"<title>public update</title><updated>2026-12-03T00:00:00Z</updated></entry></feed>"
+    )
+
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str = "") -> None:
+            self.status_code = status_code
+            self.text = text
+
+        def json(self) -> dict:
+            return {}
+
+    class _FakeClient:
+        def __init__(self, *args, headers=None, **kwargs) -> None:
+            self._default_headers = dict(headers or {})
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def get(self, url: str, headers: dict[str, str] | None = None) -> _FakeResp:
+            merged = {**self._default_headers, **(headers or {})}
+            seen_calls.append((url, merged))
+            if "api.github.com" in url:
+                return _FakeResp(403)
+            if "ghfast.top" in url:
+                return _FakeResp(200, atom_xml)
+            return _FakeResp(502)
+
+    with patch("tkf_price.updater.httpx.Client", _FakeClient):
+        sha, msg, dt = _fetch_remote_head(
+            repo="Jeislu/tkf-price",
+            branch="main",
+            github_token="test-token-do-not-leak",
+        )
+
+    assert sha == valid_sha
+    assert msg == "public update"
+    assert dt == "2026-12-03T00:00:00Z"
+    assert len(seen_calls) == 3  # api.github.com -> github.com atom -> ghfast.top atom
+    assert seen_calls[0][0].startswith("https://api.github.com/")
+    assert seen_calls[0][1].get("Authorization") == "Bearer test-token-do-not-leak"
+    for url, hdrs in seen_calls[1:]:
+        assert "Authorization" not in hdrs, f"Token leaked to non-API host: {url}"
