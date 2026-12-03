@@ -1283,7 +1283,7 @@ class HybridVisionPipeline:
                         w1_cf >= 0.72 or has_v_twin
                     ):
                         continue
-                    if refused.matched_via == "ambiguous_clipped" and w1_cf >= 0.85:
+                    if refused.matched_via == "ambiguous_clipped" and w1_cf >= 0.78:
                         continue
                 refused_vis_ok = bool(
                     vc
@@ -1413,25 +1413,26 @@ class HybridVisionPipeline:
                     rec.stack_count = stk_val
         stage_ms["stack"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
-        # Wave 2：高吞吐自适应分块拼图 DBNet det+rec（充裕时 16 格，余量收紧时阶梯缩块至 10/6 并在 620ms 截断，严守 <3s SLA 与现金堆叠余量）
+        # Wave 2：高吞吐自适应分块拼图 DBNet det+rec（充裕时 12 格，余量收紧时阶梯缩块至 8/4 并在 780ms 截断，严守 <3s SLA 与 CTC/Lab 尾预算）
         t_stage = time.perf_counter()
         need_wave2.sort(
             key=lambda i: (
+                0 if (results[i].item is None or results[i].is_low_confidence) else 1,
                 0 if (merged_cands[i] and merged_cands[i][0].has_visual_twin) else 1,
                 -(merged_cands[i][0].score if merged_cands[i] else 0.0),
             )
         )
         wave2_processed: set[int] = set()
         need_wave3: list[int] = []
-        w2_chunk_sz = 16
+        w2_chunk_sz = 12
         if need_wave2 and self.ocr.enabled:
             c_start = 0
             while c_start < len(need_wave2):
                 rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
-                if rem_ms <= 620.0:
+                if rem_ms <= 780.0:
                     circuit_breakers["w2_budget_cut"] = len(need_wave2) - c_start
                     break
-                eff_sz = 6 if rem_ms < 850.0 else (10 if rem_ms < 1200.0 else w2_chunk_sz)
+                eff_sz = 4 if rem_ms < 1000.0 else (8 if rem_ms < 1350.0 else w2_chunk_sz)
                 chunk_idxs = need_wave2[c_start : c_start + eff_sz]
                 c_start += eff_sz
                 if hasattr(self.ocr, "read_short_names_batch_precise"):
@@ -2805,7 +2806,7 @@ class HybridVisionPipeline:
         """
         if not self._is_scroll_clipped_bottom(cell):
             return None
-        if ocr_conf < 0.82 or not ((has_cjk and len(norm_ocr_raw) >= 2) or len(norm_ocr_raw) >= 3):
+        if ocr_conf < 0.72 or not ((has_cjk and len(norm_ocr_raw) >= 2) or len(norm_ocr_raw) >= 3):
             return None
 
         # 检查当前观测尺寸是否存在“严格相等”的简称命中（排除仅靠前缀拿 100 分的伪命中）
@@ -2902,6 +2903,8 @@ class HybridVisionPipeline:
         min_fused_conf = float(self.cfg.vision.fused_confidence)
 
         if not same_dim_exact:
+            if ocr_conf < 0.82:
+                return None
             # 若当前格物理未截短且同尺寸视觉已有极强命中，宁可回落常规融合也不误判为滚动截半格！
             strong_intact_same_vis = (
                 cell.h >= int(round(cell.w * 0.88))
@@ -2951,14 +2954,16 @@ class HybridVisionPipeline:
                 ocr_conf=ocr_conf,
             )
 
-        # 分支 B：同尺寸与扩展尺寸均有精确简称命中（如 1×1 消焰器/护木蓝底 vs 1×2 弹匣黄底）：
-        # 仅当同尺寸视觉弱且扩展候选在跨尺寸视觉 + 格底色上占据决定性优势时恢复
-        if q_vec is None:
-            return None
+        # 分支 B：同尺寸与扩展尺寸均有精确简称命中（如 1×1 与 1×2/1×3 同简称双态物品）：
+        # 1) 仅当同尺寸视觉弱且扩展候选在跨尺寸视觉 + 格底色上占据决定性优势时恢复扩展尺寸；
+        # 2) 若跨尺寸价差显著且无法证明当前格是物理完整且视觉绝对胜出的同尺寸物品，则按精度优先保守拒识（ambiguous_clipped），
+        #    彻底杜绝滚动底缘截断导致的高价 1×2 物品误标为低价 1×1 同简称物品（P0）。
         same_best_vis = max((visual_score_map.get(it.uid, 0.0) for it in same_dim_exact), default=0.0)
         same_best_comb = max((_score_cand(it)[0] for it in same_dim_exact), default=0.0)
         if (
-            same_best_vis < 0.54
+            q_vec is not None
+            and ocr_conf >= 0.82
+            and same_best_vis < 0.54
             and top_deep >= 0.52
             and top_comb >= same_best_comb + 0.14
             and (len(exp_scored) == 1 or margin >= 0.06)
@@ -2973,6 +2978,35 @@ class HybridVisionPipeline:
                 ocr_text=ocr_text,
                 ocr_conf=ocr_conf,
             )
+
+        price_consistent_cross = self.fusion_matcher.is_price_consistent_set(
+            same_dim_exact + expanded_exact
+        )
+        if not price_consistent_cross:
+            cpx_ref = (
+                self._active_cell_px
+                if self._active_cell_px > 20.0
+                else float(cell.w) / max(1, cell.cols)
+            )
+            physically_intact = cell.h >= int(round(cpx_ref * cell.rows * 0.90))
+            if q_vec is not None:
+                same_decisive = (
+                    physically_intact
+                    and same_best_vis >= 0.70
+                    and same_best_comb >= top_comb + 0.08
+                )
+            else:
+                same_decisive = physically_intact and same_best_vis >= 0.74
+            if not same_decisive:
+                return RecognitionResult(
+                    cell=cell,
+                    item=None,
+                    confidence=0.0,
+                    is_low_confidence=True,
+                    matched_via="ambiguous_clipped",
+                    ocr_text=ocr_text,
+                    ocr_conf=ocr_conf,
+                )
         return None
 
     def _get_ctc_scorer(self) -> HybridCtcScorer | None:

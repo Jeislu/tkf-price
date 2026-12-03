@@ -558,3 +558,102 @@ def test_pipeline_resolves_icons_dir_from_db_path_when_cwd_differs(tmp_path: Pat
     )
     assert pipe._icons_dir == icons_dir
     assert pipe.lab_reranker.icons_dir == icons_dir
+
+
+def test_scroll_clipped_branch_b_suppresses_cross_height_price_ambiguity(tmp_path: Path) -> None:
+    from tkf_price.config import AppConfig, DataConfig
+    from tkf_price.data.icon_index import IconIndex
+    from tkf_price.data.price_db import PriceDatabase
+    from tkf_price.data.tarkov_api import SyncPayload
+    from tkf_price.models import ItemRecord
+    from tkf_price.vision.pipeline import HybridVisionPipeline
+
+    db = PriceDatabase(tmp_path / "prices.db")
+    it_1x1 = ItemRecord(
+        uid="uid_alpha_1x1",
+        name="Alpha Keycard",
+        short_name="AlphaX",
+        en_name="Alpha Keycard",
+        en_short_name="AlphaX",
+        width=1,
+        height=1,
+        flea_price=60_000,
+        trader_price_rub=30_000,
+        best_price=60_000,
+        trader_name="Therapist",
+        background_color="blue",
+        tags=["keys"],
+    )
+    it_1x2 = ItemRecord(
+        uid="uid_alpha_1x2",
+        name="Alpha Research Notes",
+        short_name="AlphaX",
+        en_name="Alpha Research Notes",
+        en_short_name="AlphaX",
+        width=1,
+        height=2,
+        flea_price=750_000,
+        trader_price_rub=120_000,
+        best_price=750_000,
+        trader_name="Therapist",
+        background_color="violet",
+        tags=["barter"],
+    )
+    db.save_sync_payload(
+        SyncPayload(
+            items=[it_1x1, it_1x2],
+            source_endpoint="test",
+            usd_to_rub=122.0,
+            eur_to_rub=130.0,
+            synced_at="2026-12-04T00:00:00Z",
+        ),
+        mode="pve",
+    )
+
+    pipe = HybridVisionPipeline(
+        cfg=AppConfig(data=DataConfig(data_dir=tmp_path)),
+        db=db,
+        icon_index=IconIndex({}),
+        ocr=OcrEngine(enabled=False),
+    )
+    pipe._active_cell_px = 63.0
+    pipe._active_grid_regions = [(1263, 100, 630, 820, 10, 13)]
+
+    # 1) 滚动底缘截短的 1x1 格（h=44 < 57）在同简称高价差 1x1 vs 1x2 冲突下必须触发 ambiguous_clipped 拒识
+    clipped_cell = GridCellBox(x=1263, y=876, w=63, h=44, cols=1, rows=1)
+    crop = np.full((44, 63, 3), 24, dtype=np.uint8)
+    res_clipped = pipe._try_recover_scroll_clipped_cell(
+        cell=clipped_cell,
+        bgr_crop=crop,
+        clean_ocr="AlphaX",
+        norm_ocr_raw="alphax",
+        ocr_text="AlphaX",
+        ocr_conf=0.80,
+        has_cjk=False,
+        matches=[(it_1x1, 100.0)],
+        visual_score_map={it_1x1.uid: 0.58},
+        q_embs=None,
+        d_idx=None,
+    )
+    assert res_clipped is not None
+    assert res_clipped.item is None
+    assert res_clipped.is_low_confidence is True
+    assert res_clipped.matched_via == "ambiguous_clipped"
+
+    # 2) 物理完整（h=63）且同尺寸视觉极强（0.82 >= 0.74）的底行真 1x1 格允许放行给常规融合
+    intact_cell = GridCellBox(x=1263, y=857, w=63, h=63, cols=1, rows=1)
+    crop_intact = np.full((63, 63, 3), 24, dtype=np.uint8)
+    res_intact = pipe._try_recover_scroll_clipped_cell(
+        cell=intact_cell,
+        bgr_crop=crop_intact,
+        clean_ocr="AlphaX",
+        norm_ocr_raw="alphax",
+        ocr_text="AlphaX",
+        ocr_conf=0.90,
+        has_cjk=False,
+        matches=[(it_1x1, 100.0)],
+        visual_score_map={it_1x1.uid: 0.82},
+        q_embs=None,
+        d_idx=None,
+    )
+    assert res_intact is None
