@@ -1,151 +1,157 @@
-# `tkf-price` 技术演进路线图（Phase 4B-Lite → Phase 4B-Full）
+# `tkf-price` 技术演进路线图（修正版 Phase 4B-Full）
 
-本文档记录 `tkf-price` 在完成 **Phase 4A** 后的最新实测基线、瓶颈解剖、2025–2026 开源视觉/OCR/推理引擎选型结论，以及面向下一阶段（**Phase 4B-Lite + Phase 4B-Full**）的完整工程与训练规范，便于在 Windows 独显开发机与实机环境无缝延续迭代。
+本文档记录 `tkf-price` 在完成 **Phase 4A** 并经多路独立架构/源码/许可复核后的**修正版演进路线（Phase 4B-0 → Phase 4B-6）**，供 Windows 独显开发机与实机环境无缝衔接迭代。
 
----
-
-## 1. 当前基线（Post-Phase-4A 实测成绩）
-
-### 已落地的核心能力（Phase 1 – Phase 4A）
-- **模型安全分发（`data/model_registry.py`）**：`dinov2_small_q8.onnx` 与 `yolo11n_tarkov_grid.onnx` 统一由 `ModelRegistry` 管理，流式 SHA-256 强校验 + 官方/镜像容灾 + 后台自动补拉与热加载。
-- **检视窗与孪生格耗时优化**：`read_inspect_title` 紧裁单行优先 `~4ms rec-only`（检视标题耗时从 `441–908ms` 压至 `14–33ms`）；1×1 像素强命中同模钥匙/弹药家族跳过无效 DINOv2 直入 OCR。
-- **官方静态图谱融合（`json.tarkov.dev`）**：零额外请求递归解析 `properties.slots` 生成 565 把武器/预设的合法配件闭包（搜索空间直降 `75%–88%`）、`defaultPreset` 原厂先验、`backgroundColor` 9 色底色入库，以及 `lastOfferCount` PvE 低流动性防虚标护栏。
-- **OCR 识别升级**：`PP-OCRv4 Mobile Det`（暗底高检出）+ **`PP-OCRv6 Small Rec`**（较 `v5 Mobile` 单条提速 `29%` 且小字精度反超）。
-
-### 115 例离线评测基线（Phase 3.1 → Phase 4A）
-
-| 评测集 | 命中标价 / 转化率 | 负样本误报 | P50 耗时 | P95 耗时 | Max 耗时 |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| **Dev 42**（34 正 + 8 负） | `1,280 → 1,298`（TRUE Visual Recall **`84.89%`**） | `0 / 8` | `1,128ms` | `1,552ms` | `2,063ms` |
-| **Blind Holdout 68**（43 正 + 25 负） | `1,126 → 1,173`（转化率 **`77.53%`**，`+3.06pp`） | `0 / 25` | `917ms` | `1,547ms` | `2,276ms` |
-| **Weapon Inspect 5**（6 窗） | 原生 1080p/2K 配件 **`44/45 (97.8%)`**；总计 `56/67 (83.6%)` | — | `981ms` | — | `1,289ms` |
+> **核心工程原则（硬约束）**：
+> 1. **全程自动化，零人工标注/人工复核**：真值构造、回归评测与发布门禁必须 100% 自动化。
+> 2. **以“显示价格正确率”为核心目标**：优化指标围绕真实显示价格误差（含高价值加权与红/紫档分桶），而非可刷高的“贴签数 ÷ 检测数”代理转化率。
+> 3. **严守许可合规与防过拟合**：仓库为 **MIT**，新引入模型必须使用纯 **Apache-2.0 / MIT** 代码与可商用权重；禁止在新增 `src/` 源码注释中点名具体测试样例，所有阈值与融合参数只能在 dev / 自动真值集上拟合。
 
 ---
 
-## 2. Post-Phase-4A 真实瓶颈解剖
+## 1. 当前基线与实测诊断（Post-Phase-4A）
 
-### 2.1 剩余未标格根因分布（剔除 0₽ 物品与安全护栏后共 ~519 真实未标格）
-1. **检测框与尺寸失配（`~48%–52%`）**：
-   - 空 OCR + 暗底/ReShade 滤镜/多层嵌套背包框偏（`~33%`）与经典网格 `5×5`/`5×4` 超大粘连合并框（`~9.7%`）；
-   - **关键新发现（44 格，占 `7.6%`）**：容器顶部/底部滚动截半导致实测框尺寸缩小（如 `2×2`/`3×3`/`4×4` 被裁成 `2×1`/`3×1`），**OCR 其实已经 100% 读对唯一简称**（`MBSS`、`M32`、`物品箱`、`Redut-M`、`中继器`、`6L31`、`MPPV`），却被尺寸硬门控拒杀。
-2. **OCR 失真、左截断与旧译名（`~38%–40%`）**：
-   - 极小字粘连/错字（`Prapital`、`Amamal`、`酸指环`、`止血齐`、`广量卡`、`别卡/例意卡`、`San124`）及 1 列格左截断（`gpita` → `Propital`）。
-3. **剩余网格精度误差（0 P0，仅剩少量 P1/P2）**：
-   - 约 **65%** 来自冻结 ImageNet `DINOv2-Small` 对**同模异色变体**天然钝感（`MOE 绿/黑`、`M32 黑/白`、`Fast MT 沙/黑`、`M67/V40`、`THICC 武器箱/物品箱`）。
+### 1.1 已落地能力（Phase 1 – Phase 4A）
+- **模型安全分发（`data/model_registry.py`）**：`dinov2_small_q8.onnx` 与 `yolo11n_tarkov_grid.onnx` 统一由 `ModelRegistry` 管理，流式 SHA-256 校验 + 官方/镜像容灾 + 后台热加载（许可声明见 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)）。
+- **检视窗与孪生格耗时优化**：`read_inspect_title` 紧裁单行优先 `~4ms rec-only`（检视标题耗时从 `441–908ms` 压至 `14–33ms`）；1×1 强像素同模钥匙/弹药家族跳过无效 DINOv2 直入 OCR。
+- **官方静态图谱融合（`json.tarkov.dev`）**：递归解析 `properties.slots`（565 把武器/预设合法配件闭包，搜索空间直降 `75%–88%`）、`defaultPreset` 原厂先验、`backgroundColor` 9 色入库与 `lastOfferCount` PvE 低流动性防虚标护栏。
+- **OCR 识别升级**：`PP-OCRv4 Mobile Det` + **`PP-OCRv6 Small Rec`**（RapidOCR 3.10+ 内置，Apache-2.0，输出 `(B, T=W/8, 18710)` post-softmax 概率张量）。
 
-### 2.2 耗时分布新发现（`cProfile` + 消融实测）
-1. **OCR 链路仍是第一大户（占 `51%–64%`）**：高密满仓帧 `Wave1 rec + Wave2/3 拼图 DBNet` 约 `720–1,330ms`。
-2. **隐藏 #2 耗时怪兽 — `_fuse_visual_and_shortname()` 单帧吃掉 `206–373ms`**：
-   - `price_db.match_short_name()` 在 100 格高密帧被调用 **600+ 次**、纯 Python 消耗 **`~376ms`**（动态 `pool_uids` 绕过缓存 + 对 2,529 个 `1×1` 物品做 O(N) 线性扫描）；
-   - `pipeline._get_icon_fg_stats()` 在热路径中从磁盘重复读取几十次 PNG（`33–53ms`）。
-3. **经典网格 `grid_detector.py` 性价比已反转（12 帧 676 件已标物消融）**：
-   - 经典网格平均耗 **`127ms`**（最高 `239ms`）vs YOLO 平均 **`37ms`**（慢 `3.4×`），但 YOLO 独自已覆盖 **`97.8%`（661/676）**，经典网格唯一增量仅 **`2.1%`（14 件）**。
-
----
-
-## 3. Phase 4B-Lite：零训练工程收割（预计 Dev `88–90%` / Holdout `82–84%` / P50 `650–800ms`）
-
-### Step 4B-1：消除隐藏 CPU 热点（零风险净省 `200–350ms`）
-- **倒排索引重构 `PriceDatabase.match_short_name()`**（`src/tkf_price/data/price_db.py`）：
-  - 在 `_DbSnapshot` 预建轻量内存倒排索引：精确归一化表、形近混淆表、中英文 2-gram / 3-gram 倒排桶（按 `(cols, rows)` 分桶或全局位集交集）；
-  - 精确/混淆命中 O(1) 返回；模糊查询仅对共享至少一个 n-gram 的少量候选（通常 `< 40` 条，而非 `2,529` 条）跑 RapidFuzz；
-  - 将动态 `candidate_uids` 集合规范化后也可安全命中短生命期帧内缓存。
-- **预计算前景色彩统计进 `icon_index.npz`**（`src/tkf_price/data/icon_index.py` & `pipeline.py`）：
-  - 在 `IconIndexBuilder.build_index()` 构建索引时顺带写入每个物品（含 90° 旋转态）的 6 维前景 Lab/HSV 统计向量 `fg_stats`，`pipeline.py` 运行时直接内存 O(1) 查表，彻底消除热路径 `np.fromfile` 磁盘读 PNG（向下兼容旧 `icon_index.npz` 自动回退原逻辑）。
-
-### Step 4B-2：`0.36ms` 切片闭集 Trie-CTC 前缀束搜索（零新模型，召回 `+2.5~4pp`）
-- **已验证架构可行性**：`RapidOCR 3.10+` 的 `eng.text_rec.session(norm_img_batch)` 直接返回 `(B, T=30, V=18710)` post-softmax 概率张量 `preds`，**无需任何新模型或二次推理**。
-- **实现方案**（新增 `src/tkf_price/vision/ctc_trie_decoder.py` 并接入 `ocr_engine.py` / `pipeline.py`）：
-  1. 提取 `PriceDatabase` 全量中英简称（~5,980 条）的唯一字符集（仅 **~1,000** 字符，映射西里尔同形字母 `сСхМТ → cCxMT` 后 100% 覆盖 `PP-OCRv6` 词表）；
-  2. 按 `(cols, rows)` 构建紧凑前缀 Trie（并对 `cols == 1` 的 1 列窄格加入左截断后缀分支如 `Propital → pital`、合并常用历史别名如 `San.XXX`）；
-  3. 仅当贪婪 CTC 解码低置信（`< 0.85`）或未能命中词库时，将已算好的 `(T, 18710)` 切片为 `(T, ~1000)`（缩减 `18.7×`）并跑 Top-K 裁剪前缀束搜索（单格实测 **`0.36ms`**，整帧 `< 10ms`）；
-  4. **验收门禁**：保持 `0 P0` 与 `0` 负样本误报，重点验证 `Propital`、`gpita`、`显卡`、`止血剂`、`钥匙卡`、`San.xxx` 等顽固样本稳定救回，同时减少 Wave 2 拼图 DBNet 触发次数（再省 `~150–250ms`）。
-
-### Step 4B-3：滚动截半格尺寸放宽 + `background_color` 软加权 + 检视窗原厂先验微调
-- **滚动截半格恢复（解锁 ~44 格）**：
-  - 仅针对位于容器/面板顶部或底部边界（可能被滚动条截断高度）的格子，当 OCR 以高置信（`>= 0.82`）精确命中全库唯一或极少数合理宽度的物品简称（如 `MBSS`、`M32`、`物品箱`、`Redut-M`、`中继器`、`6L31`），且观测宽高满足 `obs_cols == true_cols`（或旋转一致）且 `obs_rows < true_rows` 时，允许放宽高度匹配并通过局部视觉验证放行。
-- **`background_color` 软 Tie-Break（`±0.03–0.05`，严禁硬过滤）**：
-  - 实证统计：全库 `cos >= 0.85` 同尺寸视觉近邻中 **`92.1%`** 底色相同，因此 `background_color` 无法替代 Metric Learning 解决 `MOE`/`M32`/`Fast MT` 异色配件，但对 **`10.3%`** 跨稀有度同模钥匙/钥匙卡/臂带（如白卡 `blue` vs 彩卡 `violet` vs `#11SR` `green`）有明确区分度；
-  - 需先用帧内空白暗灰格做中性白平衡校准抗 ReShade 色偏，再仅在视觉分接近时施加轻微 `±0.04` 软权重。
-- **武器检视窗原厂先验精修**：
-  - 对旧汉化通用简称（如 SPEAR 上的 `MCX/MPX` 槽），当某候选仅凭全名子串匹配且非原厂件，而原厂 `defaultPreset` 中存在高视觉相似的合法配件（如 `SIG LSHA` / `SIG LPT`）时，优先校验原厂件，冲击原生 1080p/2K `45/45 = 100%`。
+### 1.2 当前已确认的核心瓶颈与隐患
+1. **评测体系缺口（最高优先级前置）**：现有 `scripts/eval_all_cases.py` 缺少自动化 Ground-Truth，仅输出检测数与贴签数，且默认 `skip_state_gate=True`；旧 Holdout 68 例已被逐例分析过，**不再是真正盲测集**，需并入 dev 并从全新未见来源构建冻结封存集。
+2. **代码审计确认的 4 处真实产品缺陷（直接导致实机错价/残影，须优先修复）**：
+   - **P0（`main.py:270-308`）**：按 `F2` 锁屏展示后，玩家在背包内滚动或挪动物品时价签**不会自动失效**，会错贴到移动后的其他物品上；且 L305 存在裸 `except Exception: pass` 静默吞异常。
+   - **P1（`pipeline.py:2981-2989`）**：禁售（`noFlea`）高穿弹药包仅在存在同名可上跳蚤兄弟项时才替换，无兄弟项时退回 `450₽` 商人价，未利用 `json.tarkov.dev` 的 `containsItems` 按“包内数量 × 单发价”计算。
+   - **P1（`weapon_inspector.py:745-769`）**：识别出 `>= 2` 个配件就去掉 `>` 视为精确总价（对 14 槽步枪仅读出 3 个配件时明显偏低），且 `is_low_confidence=False` 写死未走低置信抑制。
+   - **P1（`pricing.py:43-85`）**：跳蚤与商人比价尚未支持扣除跳蚤上架手续费的净价比较（已支持 `avg24h`/`last_low` 策略切换，待补可选净价扣费）。
+3. **CPU 耗时热点分布（Mac ARM64 `cProfile` 实测，Windows 需在 4B-1 补实测日志）**：
+   - **#1 OCR 链路（`51%–64%`）**：其中 Wave 2/3 拼图 DBNet 单帧占 **`287–816ms`**；
+   - **#2 `_fuse_visual_and_shortname()`（`206–373ms`）**：`price_db.match_short_name()` 单帧被调 600+ 次且动态 `pool_uids` 绕过缓存、`pipeline._get_icon_fg_stats()` 热路径磁盘读 PNG（`33–53ms`）；
+   - **#3 `DINOv2-Small`（`130–420ms`）** 与 **经典网格 `grid_detector.py`（`80–215ms`）**（12 帧消融显示 YOLO 已独自覆盖 97.8% 已标物，经典网格唯一增量仅 2.1%）。
+4. **结构性漏标与剩余精度误差**：
+   - 容器上下边界滚动截半导致实测尺寸缩小但 OCR 已读对（~44 格）；
+   - 极小字单字符误读（含高置信读错 1 位如 `San.306/308`）；
+   - 冻结 `DINOv2-Small`（预训练数据为 **LVD-142M**，非 ImageNet）对同模异色变体钝感；`background_color` 仅在 `~10.3%` 跨稀有度钥匙/卡片/臂带对上有区分度（`92.1%` 视觉近邻底色相同）。
 
 ---
 
-## 4. Phase 4B-Full：纯 Apache-2.0 检测器 + 领域微调 + 架构减负（目标 Dev `92%+` / Holdout `87%+` / P50 `< 620ms` / 纯 MIT+Apache-2.0 合规）
+## 2. 修正后的演进顺序（每步均在自动真值 dev 集验证零退化）
 
-> **为什么强烈建议在 Windows 独显机上推进 Phase 4B-Full？**  
-> 本阶段包含 3 个离线合成训练任务，在 Windows NVIDIA/AMD 独显机上训练速度快 10–30×，且可直接同步采集团队真实 1080p/2K 游戏内无边框截屏反哺合成域真实感。
-
-### Step 4B-4：纯 Apache-2.0 检测器替代 AGPL-3.0 YOLO + 退役热路径 `grid_detector.py`
-- **开源协议目标**：彻底替换当前基于 Ultralytics AGPL-3.0 权重的 `yolo11n_tarkov_grid.onnx`（注意：`YOLO26n` 与 `THU-MIG/yolov10` 同样为 **AGPL-3.0**，不可用于去 AGPL 目标）。
-- **2025–2026 纯 Apache-2.0 候选对比与选型**：
-  1. **首选：`DEIMv2-Pico`（1.5M / 5.2G）或 `DEIMv2-N`（3.6M / 6.9G）**（`Intellindust-AI-Lab/DEIMv2`，Apache-2.0）：原生 **NMS-free**（天生适合紧邻 `1×1` 物品格不误抑）、Dense O2O 密集目标极强。
-     - ⚠️ **两条硬约束**：① **只能选基于 HGNetv2 骨干的 `Pico` / `N`**，严禁选 `S/M/L`（其使用含自定义非 MIT 协议的 Meta DINOv3 骨干）；② 导出与训练需配置 **`num_queries >= 300`** 以覆盖 135+ 格满仓。
-  2. **稳健纯 CNN 备选：`RTMDet-tiny`**（OpenMMLab，Apache-2.0，4.9M / 8.1G）或 **`YOLOX-Tiny`**（Apache-2.0）：零 Transformer 算子，在各种中低端 x86 CPU AVX2 上推理极其稳定。
-  3. **选型门禁**：在同一份 v2 合成验证集上导出 `1024×1024` ONNX，在 Windows CPU ORT 上实测 **`< 80ms/帧`** 且 115 例集召回不低于 `YOLO11n`（目标 Holdout 难场景再 `+3~5pp`）者胜出。
-- **v2 高仿真合成数据引擎（15,000 – 20,000 帧，严格零数据泄露）**：
-  - 全部基于 `tarkov.dev` 官方透明图标 + 程序化塔科夫暗灰 UI 渲染，**绝不混入任何评估集真实截图**；
-  - 重点补齐 v1 缺失的实机分布：ReShade / PostFX 色偏与暗室低对比度、H.264 / 视频流压缩块噪点、容器上下边缘滚动截半格、3 层以上嵌套背包/胸挂弹窗、窄长比例（`2×3` / `1×3` / `4×1`）与大箱子（`4×4` / `5×5`）、直播间 HUD/弹幕/装备栏标题文字负样本干扰，并增加第 4 类 **`weapon_mod_slot`**（武器检视窗底部 1×1 配件槽）。
-- **退役热路径经典网格（净省 `~115–200ms/帧`）**：
-  - 当新检测器覆盖掉最后 `2.1%` 唯一经典框后，将默认热路径改为 **「Apache-2.0 检测器主控 + ~8ms 轻量轴线精吸附 (`lock_axis_ticks`)」**，原 2,178 行 `grid_detector.py` 退居无模型降级分支。
-- **Release 隐私清洗门禁**：导出新 ONNX 后必须清洗全部 `metadata_props` / `doc_string`，全字节扫描 0 本机路径与用户名，更新 `model_registry.py` SHA-256 后发布 `models-v2`。
-
-### Step 4B-5：领域微调双终局（塔科夫小字 OCR + 硬负样本同模异色 Metric Head）
-1. **塔科夫字体微调轻量化 OCR（目标 Wave 1 直通率 `90%+`，整帧 `< 1.0s`）**：
-   - 使用塔科夫精确字体组合（英文/数字 Bender Condensed + 8–12px 微软雅黑/思源黑体）+ 塔科夫 9 色单元格底色 + 右下角数字/勾/耐久遮挡 + ReShade/JPEG 降质，离线合成 **~50 万条**短名训练行；
-   - 微调 **`PP-OCRv6 Small`** 或 **`OpenOCR / SVTRv2 (RepSVTR)`**（均为 Apache-2.0、纯 CTC 架构，输出词表裁剪至塔科夫 ~1,100 字符），单格 CPU 推理压至 `~1.8–2.5ms`（体积仅 `~6–8MB` ONNX），可与 `4B-2` 的 Trie-CTC 无缝叠加，同时大幅精简 `ocr_engine.py` 中的 35 条手工错字表。
-2. **硬负样本同模异色 Metric-Learning 视觉适配器（根治 80–90% 剩余网格 P1/P2）**：
-   - 保持现有 **Apache-2.0 `DINOv2-Small INT8`** 底座冻结，仅在其 384 维空间加权特征后训练一个 **`< 0.8MB` 的 `384 → 256` 残差投影头**（或离线微调轻量 `ConvNeXt-Tiny` / `MobileNetV4-Small`）；
-   - 训练数据：全库 5,498 个官方透明图标做强仿真增强（加背景色、右上角文字遮挡、右下角图标、90° 旋转、轻度亮度/压缩扰动但**严格保留色相保真**）；
-   - 损失函数与采样：**`Multi-Similarity Loss` / `Sub-center ArcFace` + 显式 Hard-Negative Mining**，重点拉大视觉余弦 `>= 0.85` 的同模异色/近亲对间隔（如 `MOE 橄榄绿/黑/FDE`、`M32 黑/白`、`Fast MT 沙/黑`、`M67/V40`、`THICC 武器箱/物品箱`、`完好/损坏 LCD`、`ComTac IV/V/VI`）。
-
-### Step 4B-6：架构模块化与 Windows 体验进阶
-- **拆分 3,084 行单体 `vision/pipeline.py`**（含 1,115 行 `_fuse_visual_and_shortname`）：在全量单元测试保护下渐进拆出 `vision/fusion_matcher.py`、`vision/precision_guards.py`、`vision/inspect_graph.py`，外置旧别名与错字配置表。
-- **可选 Intel `OpenVINO EP` 加速通道（opt-in）**：为 Intel Core / Core Ultra 玩家提供可选 OpenVINO 推理后端（CPU/核显提速 `1.5×–3×`，不抢占游戏独显），默认安装包仍保持轻量 `onnxruntime` CPU EP。
-- **产品小增值（零额外网络请求）**：直接利用 `json.tarkov.dev` 已同步的数据，为任务/藏身处急需物品提供可选紧凑角标提示。
+### Step 4B-0：全自动真值集与价格精度评分器（零人工标注，最高优先级前置）
+1. **合成真值集（100% 精确标签，防退化回归门禁）**：
+   - 用 `tarkov.dev` 官方透明图标按真实格距（1080p `63px`、2K `84px`）渲染到**真实空仓库/背包/舔包背景截图**上，叠塔科夫字体短名、堆叠数、角标、滚动截半、弹窗遮挡、H.264 压缩噪点与 ReShade 色偏；
+   - 自动产出 `gt/<case>.json`（`bbox`、`uid`、`acceptable_price_uids`、`stack`、`expected_price_text`）。
+2. **离线三路交叉标注真实真值集 + 全新冻结封存集**：
+   - *注：“禁用 VLM”仅约束线上 `< 3s` 运行时；离线评测标注允许使用重型模型，但必须与线上管线完全独立。*
+   - 三路独立信号：① `PP-OCRv6 medium/server` 精读高分辨短名；② 离线大型 VLM 识别物品；③ 高分辨图标模板/像素残差比对。
+   - **三路一致的格子写入真值**；同时显式统计并暴露**三路分歧率/难例桶**（防止只测容易格掩盖真实难例盲区）。
+   - 将已有历史 Holdout 并入 dev；从全新未见视频/实机截屏切出**冻结封存集（Frozen Holdout）**，仅在版本发布前运行一次。
+3. **价格导向评分器与 CI 门禁**：
+   - **主指标**：**显示价格错误率**（总体 + 价值加权 + 红档/紫档分桶；价格落入可接受区间即判正确，不被无价差近亲 ID 干扰）。
+   - **辅助指标**：覆盖率、风险-覆盖曲线（Risk-Coverage Curve）、按尺寸/分辨率分层、Top-N 混淆对、置信区间。
+   - `scripts/eval_all_cases.py` 同时支持并评测 `skip_state_gate=False`（端到端真实状态门控）与 `True`，作为后续所有优化的自动化回归基准。
 
 ---
 
-## 5. 明确避坑清单（已实测证伪，严禁浪费时间）
-
-| 陷阱项 | 实测 / 第一性原理反证 |
-| :--- | :--- |
-| **升级 `PP-OCRv6 Small Det` / `PP-OCRv5 Det`** | 暗底塔科夫 24 格拼图实测漏检 43% 文本框（`13/24` vs `v4 Mobile Det` `23/24`）。必须坚守 `PP-OCRv4 Mobile Det`。 |
-| **使用 `PP-OCRv5 Server Rec` (81MB)** | 比 `v6 Small` 慢 `4.3×` 且在钥匙卡裁条上高频吐空串。 |
-| **调大 RapidOCR CPU `rec_batch_num` 至 16/32** | 实测反而**慢 23%**（按批最大宽 padding + 18k 类大头缓存抖动）。 |
-| **引入本地小 VLM / VLM-OCR（`Qwen3-VL` / `PaddleOCR-VL` / `LightOnOCR` / `DeepSeek-OCR` / `Florence-2`）** | 内存 2–8GB、纯 CPU 单次 `3–20s+` 击穿 `< 3s` SLA、存在品名幻觉；仅适合离线数据质检，绝不进主链路。 |
-| **换用冻结的 `DINOv3` / `PE-Core` / `SigLIP 2` / `MobileCLIP2`** | `DINOv3` 采用**非 MIT 自定义协议（含门控限制）**；所有通用冻结视觉基座均无法解决同模异色误差。 |
-| **采用 `YOLO26n` / `YOLOv10` 或 `DEIMv2-S/M/L`** | 前两者为 **AGPL-3.0**；`DEIMv2-S/M/L` 内含非 MIT 的 `DINOv3` 骨干。纯 Apache-2.0 只选 `DEIMv2-Pico/N (HGNetv2)` 或 `RTMDet-tiny`。 |
-| **对 `PP-OCRv6` / `PP-OCRv4 Det` / 检测器盲做 ORT INT8** | 算子 Profile 实测 `51%–70%` 为 `Conv`，动态量化几乎无效、静态量化伤 8–12px 中文小字区分度。 |
-| **默认绑定 `TensorRT-RTX` 或 `DirectML`** | 游戏 PC 上会与《逃离塔科夫》抢占独显算力/DX12 队列引发掉帧微卡顿，小条 OCR 的 GPU dispatch 开销甚至高于 CPU。 |
-| **依赖 `api.tarkov.dev/graphql` 拉图谱** | 实测经常返回 `HTTP 422`；主通道静态 CDN `json.tarkov.dev` 已内置全量 `properties.slots` / `defaultPreset` / `backgroundColor` / `lastOfferCount`。 |
+### Step 4B-1：立即修复产品 P0/P1 缺陷 + 零风险 CPU 热点消除
+1. **代码缺陷修复**：
+   - **P0 锁屏失效机制（`main.py:270-308`）**：锁屏展示期间每 `0.45s` 对网格区域计算下采样灰度哈希/帧差，变化超阈值立即清空旧价签（避免滚动/挪动后错贴）；将 L305 `except Exception: pass` 改为分级告警日志。
+   - **P1 禁售弹药包估价（`tarkov_api.py` / `price_db.py` / `pipeline.py`）**：解析 `json.tarkov.dev` 的 `containsItems`，对 `noFlea` 弹药包按 `包内发数 × 单发价` 计算真实价值。
+   - **P1 武器检视 `>` 与低置信门控（`weapon_inspector.py:745-775`）**：仅当 `已识别配件数 == 已占用非空槽位数`（或覆盖全部有效占槽）时才移除 `>` 视为精确总价，否则保留 `>` 保底提示；检视标题与低置信配件接入正常低置信抑制。
+   - **P1 可选跳蚤净价扣费（`pricing.py`）**：保留现有 `flea_price_strategy`（`avg24h` / `last_low`）配置，新增可选净价开关（基于 `basePrice` 估算跳蚤手续费及可配情报中心等级，避免把扣费后低于商人的物品标成 `市`）。
+   - **Windows 实机可观测性**：日志输出逐阶段耗时、预算熔断次数与未识别格数，并在 Windows 真机建立首个真实延迟基线。
+2. **零风险 CPU 热点消除（预计再省 `200–350ms`）**：
+   - **`match_short_name()` 整桶分数缓存 + 子集过滤**（行为 100% 等价于现状，消除动态 `pool_uids` 绕过缓存导致的重复扫描）；若后续需要进一步压低高密帧首次查询开销，再在自动真值集上 A/B 验证 n-gram 倒排预筛；
+   - **`fg_color_stats` 预计算入 `icon_index.npz`**（消除热路径磁盘读 PNG，向下兼容旧 `.npz`）。
 
 ---
 
-## 6. Windows 开发机衔接与实机验证清单
+### Step 4B-2：滚动截半格恢复 + `background_color` 软特征 + 检视窗原厂先验
+- **滚动截半格恢复**：限定框贴近容器/视口上下边界、观测宽/高与旋转合理、且高置信 OCR 唯一命中时放宽尺寸门控。
+- **`background_color` 软特征**：作为融合层特征或帧内中性白平衡参照（仅作轻微软加权，绝不硬过滤）。
+- **武器检视原厂先验微调**：针对旧译名碰撞（如 `MCX/MPX`），优先核验该武器 `defaultPreset` 内的合法原厂配件（如 `SIG LSHA` / `SIG LPT`）。
 
-在 Windows 电脑拉取仓库后，按以下顺序衔接即可立即进入实机验证与 **Phase 4B** 开发：
+---
+
+### Step 4B-3：混合闭集 CTC 全格精打分 + 零训练对齐 Lab 色彩残差重排
+1. **混合闭集 CTC 似然打分（修正版 4B-2）**：
+   - **触发范围升级**：不再仅在 `greedy_conf < 0.85` 时触发；对**所有视觉孪生格、编号钥匙、弹药、钥匙卡以及未强锁定格**统一运行（专门捕获高置信单字符误读，如 `San.306` vs `San.308` 这类 P0/P1 风险！）。
+   - **两级混合架构（兼顾 `< 0.6ms` 速度与精确似然差）**：
+     1. 复用 `PP-OCRv6 Small` 已有 `(T, 18710)` post-softmax 矩阵，切片到塔科夫 ~1,000 字符集（缩减 `18.7×`），先用 **`0.36ms` 切片 Trie-CTC 束搜索** 召回 Top-10~15 文本候选；
+     2. 合并视觉 Top-10 候选（合计 ~20–25 条，避免对 2,529 个 `1×1` 物品暴力循环），对 shortlist 逐条计算**精确 CTC forward 对数似然**，输出 **`top1_logp` 与 `top1 - top2` 似然差（margin）** 作为融合与拒识的核心概率特征！
+2. **零训练对齐 Lab 色彩像素残差重排**：
+   - 因为塔科夫图标本身是精确 2D 渲染，对视觉/文本 Top-K 同模异色候选（`MOE 绿/黑`、`M32 黑/白`、`Fast MT 沙/黑`、`M67/V40`）先做中心前景对齐 + 帧内白平衡，再计算逐像素 Lab 色差残差重排，零训练即可检验同模异色上限。
+3. **零训练 OCR 档位 A/B（基于自动真值集）**：验证 `PP-OCRv6 tiny`（Wave 1 快筛）与 `PP-OCRv6 medium`（低置信精查兜底）相对 `PP-OCRv6 small` 的精度/延迟帕累托前沿。
+
+---
+
+### Step 4B-4：校准融合层 + 价格感知拒识 + 拆分 `pipeline.py`（从 4B-6 提前）
+1. **模块化拆解 `vision/pipeline.py`（3,084 行）与 `_fuse_visual_and_shortname`（1,115 行）**：
+   - `vision/precision_guards.py`：保留确定性硬安全护栏（0₽ 不可交易、槽位互斥、不合法尺寸、狗牌/空槽过滤），确保硬底线可单独单测；
+   - `vision/fusion_matcher.py`：用**校准后的轻量分类/打分模型**（逻辑回归或极小 GBDT，输入特征：ZNCC、DINO/视觉余弦、精确 CTC 似然及 top1-top2 似然差、对齐 Lab 色彩残差、尺寸、`background_color` 距离、价格档）取代 1,115 行手写阈值面条代码，在自动真值 dev 集拟合校准，并让 `config.default.yaml` 阈值真正生效（清除 `pipeline.py` 中覆盖配置的硬编码常量）；
+   - `vision/inspect_graph.py`：承接武器配件兼容图谱与原厂先验逻辑。
+2. **价格感知拒识（Price-Aware Rejection）**：
+   - 当高置信合理候选集合的价格全部落在 **`±10%` 以内且属于同一价值档位**时，直接安全展示价签（无需纠结价格一致的变体 UID）；反之价差显著且似然/残差无法拉开时果断抑制，直接对齐“显示出来的价格必须准确”的产品目标。
+
+---
+
+### Step 4B-5：纯 Apache-2.0 检测器 + `shortname_text` 类 + 退役热路径经典网格
+1. **许可干净的检测器选型（彻底移出非商用的 `DEIMv2`！）**：
+   - ⚠️ **`DEIMv2` 全系已于 2026-08 转为非商用自定义 "DEIMv2 License"，与 MIT 冲突，严禁采用。**
+   - 仅从**纯 Apache-2.0 可商用**方案中在 **Windows CPU `1024×1024` ONNX 实测**择优：
+     - **`RTMDet-tiny`**（OpenMMLab，代码与 COCO 权重均 Apache-2.0，4.9M / 8.1G，纯 CNN 零 Transformer 算子）；
+     - **`D-FINE-N`**（`Peterande/D-FINE`，代码与 **`*_coco.pth` COCO 权重**为 Apache-2.0；⚠️ **严禁使用 `*_obj365.pth` / `*_obj2coco.pth` 学术限制权重**）；
+     - 备选：`YOLOX-Tiny`（Apache-2.0，32.8 AP）/ `PicoDet` / `DEIM v1`（Apache-2.0）。
+2. **架构级提速突破：新增 `shortname_text` 检测类（结构性取消 Wave 2/3 DBNet！）**：
+   - 单次检测前向同步输出 `item_box`、`popup_window`、`inspect_window` 以及每个物品右上角的 **`shortname_text`** 紧凑文本框；
+   - 将检测器直接给出的紧凑文字框直喂 `rec-only`（~3.8ms），从架构上砍掉目前单项最大耗时 **`287–816ms` 的 Wave 2/3 拼图 DBNet**（DBNet 仅保留作极少数未检出兜底）。
+3. **训练数据升级与实测 INT8**：
+   - 15,000–20,000 张零泄露高仿真合成图（补齐 ReShade、H.264、滚动截半、多层弹窗、窄长/大箱子）**+ 几百张经离线三路自动伪标注的真实帧**（与冻结封存集严格物理隔离）；
+   - 在新 Apache-2.0 检测器上**实测校准静态 QDQ INT8 vs FP32** 的 Windows CPU 延迟与自动真值集精度，按数据决策是否启用 INT8；
+   - 新检测器稳定覆盖后，退役 2,178 行 `grid_detector.py` 热路径（仅保留 `~8ms` 轻量轴线精吸附 + 无模型降级分支），并彻底移除对可选 AGPL-3.0 `YOLO11n` 的依赖。
+
+---
+
+### Step 4B-6：按剩余自动真值错误驱动的模型终局（不预设臆测指标，数据达标即止）
+1. **细粒度同模异色诊断 → 按需替换 DINOv2**：
+   - **先花 1 天在现有 `DINOv2-Small`（LVD-142M）特征上跑线性探针诊断**，检验冻结特征中是否仍保留颜色区分度（若主干已丢弃颜色信息，加 `<0.8MB` 投影头无法补回！）；
+   - 优先验证 **4B-3 的零训练对齐 Lab 像素残差** 能消除多少同模异色错误；
+   - 若残差仍不足，用度量学习（`Multi-Similarity` / `Sub-center ArcFace` + 色相保真硬负样本增强）端到端微调轻量 **`MobileNetV4-Conv-S`** **直接取代 DINOv2**（同时砍掉当前 `130–420ms/帧` 的 DINOv2 耗时；**否决在 CPU 逐格跑 `ConvNeXt-Tiny`**）。
+2. **按剩余 OCR 误差决定是否微调 OCR**：
+   - 待 4B-3 闭集 CTC + 4B-5 `shortname_text` 上线后，量化剩余 OCR 错误占比；确有显著收益再合成塔科夫字体微调 **`PP-OCRv6 Small`** 或 **`OpenOCR / RepSVTR`**（Apache-2.0，纯 CTC）。
+3. **外围演进（低优先级按需推进）**：
+   - 热更新从 `main.zip` 升级为 **GitHub Release Tag + SHA-256 校验**且不再静默执行 `pip install`；
+   - 检测器稳定后再考虑增加 `weapon_mod_slot` 类；
+   - 清理重复的 `opencv-python` / Dead DirectML 代码、将 RapidOCR 模型纳入 `ModelRegistry` 统一托管校验、按需提供 opt-in Intel `OpenVINO EP` 与任务/藏身处需求标记。
+
+---
+
+## 3. 明确的禁止项与暂缓待实测项
+
+### 🚫 明确禁止（许可冲突 / 架构不符）
+- **许可红线**：严禁引入 **`DEIMv2`**（非商用 DEIMv2 License）、**`D-FINE` Objects365 权重**（学术限制）、**`DINOv3`**（自定义门控许可）、**`YOLO26` / `YOLOv10`**（AGPL-3.0）。
+- **运行时红线**：严禁把本地 VLM / VLM-OCR（`Qwen3-VL` / `PaddleOCR-VL` / `LightOnOCR` / `DeepSeek-OCR` / `Florence-2`）引入线上 `< 3s` CPU 链路（仅限离线自动标注）；严禁默认绑定 `DirectML`（已入维护期）或 `TensorRT-RTX`；严禁 CPU 逐格跑 `ConvNeXt-Tiny`；严禁使用 `PP-OCRv5 Server Rec`（81MB，慢 4.3× 且钥匙卡吐空）或把 CPU `rec_batch_num` 盲调至 16/32（慢 23%）。
+- **数据源**：主通道坚守 `json.tarkov.dev/{pve,regular}/items`（`api.tarkov.dev/graphql` 高频返回 HTTP 422）。
+
+### ⏸ 暂缓、待实测（非永久禁令）
+- **`PP-OCRv6 Small Det`**：此前在单张 24 格暗底拼图上漏检 43% 框（`13/24` vs `v4 Mobile Det` `23/24`），暂保留 `PP-OCRv4 Mobile Det`；待 4B-0 自动真值集就绪后再做多帧统计复测（且 4B-5 的 `shortname_text` 类有望从结构上淘汰 DBNet）。
+- **静态 INT8 量化**：动态 INT8 对卷积占比 51%–70% 的 OCR/检测模型无效；**校准静态 QDQ INT8** 在 4B-5 的新 Apache-2.0 检测器上应于 Windows CPU 实测精度与延迟后再定夺。
+
+---
+
+## 4. Windows 独显开发机衔接清单
 
 ```powershell
-# 1. 拉取最新代码并安装 Windows 完整环境（含 dxcam + dev）
 git clone https://github.com/Jeislu/tkf-price.git
 cd tkf-price
 uv sync --extra windows --extra dev
-
-# 2. 验证基线单元测试与代码规范
 uv run pytest -q
 uv run ruff check src/ tests/ scripts/
-
-# 3. 首次同步 PvE 物价库（含 565 把武器配件图谱）、图标、视觉索引与 SHA-256 校验模型
 uv run tkf-sync --mode pve
-
-# 4. 启动悬浮窗实机体验（游戏设为「无边框窗口 Borderless」）
 uv run tkf-price
 ```
 
-**建议实机优先记录的 4 类真实反馈（直接反哺 4B-1 ~ 4B-5）：**
-1. 不同 Windows 桌面 DPI 缩放（`100%` / `125%` / `150%`）下 1080p 与 2K 价签像素对齐精度；
-2. 实机高密度仓库/舔包按 `F2` 的真实端到端延迟与游戏帧率波动（核验 CPU 线程数是否零掉帧）；
-3. 游戏内自定义 PostFX / 暗光环境 / 滚动截半边缘 / 武器检视双窗的漏标或误标截屏样本；
-4. 按 `docs/ROADMAP.md` 第 3–4 节顺序推进：**先用 1–2 天落地 4B-1 ~ 4B-3（零训练收割 `< 800ms`）**，再利用 Windows 独显训练 **4B-4（Apache-2.0 检测器）** 与 **4B-5（塔科夫小字 OCR + 硬负样本色度头）**。
+**Windows 机启动后的前 3 件事**：
+1. 实机打开《逃离塔科夫》（无边框窗口 Borderless），记录 1080p / 2K 真实延迟与 DPI 对齐，验证 F2 锁屏滚动/挪动物品问题；
+2. 启动 **Step 4B-0**（搭建合成真值集 + 离线三路交叉标注脚本 + 价格错误率评分器），告别无 GT 代理转化率；
+3. 按 **4B-1（P0/P1 修复 + 桶缓存/前景预计算）→ 4B-2 → 4B-3 → 4B-4 → 4B-5 → 4B-6** 稳步迭代，每步在自动真值 dev 集保持零退化。

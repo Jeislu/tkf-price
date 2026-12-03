@@ -97,10 +97,11 @@ uv run ruff check src/ tests/ scripts/
 
 ## 演进路线图（Roadmap）
 
-后续演进规划（**Phase 4B-Lite → Phase 4B-Full**）详见 [**`docs/ROADMAP.md`**](docs/ROADMAP.md)（面向 AI 协作者的工程约束与交接说明见 [`AGENTS.md`](AGENTS.md)），核心方向包括：
+后续演进规划（**Phase 4B-0 → Phase 4B-6**）详见 [**`docs/ROADMAP.md`**](docs/ROADMAP.md)（面向 AI 协作者的工程约束与交接说明见 [`AGENTS.md`](AGENTS.md)，第三方模型与依赖许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)），核心方向包括：
 
-1. **零训练工程提速与召回增强（Phase 4B-Lite）**：`match_short_name` 内存倒排索引与前景特征预计算（再省 `200–350ms`）、复用 `PP-OCRv6` logits 的 `0.36ms` 闭集 Trie-CTC 前缀束搜索、滚动截半边缘格恢复。
-2. **纯 Apache-2.0 检测器 + 领域微调（Phase 4B-Full）**：以纯 Apache-2.0 检测器（`DEIMv2-Pico/N` 或 `RTMDet-tiny` + 20k 高仿真合成集）替代可选 AGPL-3.0 权重并退役慢路径经典网格，辅以塔科夫字体微调 OCR 与硬负样本同模异色 Metric-Learning 投影头。
+1. **全自动真值评测 + 实机 P0/P1 修复（Phase 4B-0 ~ 4B-1）**：建立合成真值 + 离线三路交叉标注真实集与价格错误率门禁；修复 F2 锁屏滚动失效、禁售弹药包估价与武器检视 `>` 严格条件；通过 `match_short_name` 整桶缓存与前景特征预计算削减 CPU 热点。
+2. **闭集 CTC 精打分 + 校准融合与价格感知拒识（Phase 4B-2 ~ 4B-4）**：复用 `PP-OCRv6` logits 做全孪生格闭集 CTC 似然差打分 + 零训练对齐 Lab 色彩残差重排；拆分 `pipeline.py` 并引入校准融合层与价格感知拒识。
+3. **纯 Apache-2.0 检测器 + 取消热路径 DBNet/经典网格（Phase 4B-5 ~ 4B-6）**：用纯 Apache-2.0 检测器（`RTMDet-tiny` 或 `D-FINE-N` COCO 权重）+ `shortname_text` 类替代可选 AGPL-3.0 权重并结构性取消大部分 Wave 2/3 DBNet 耗时，按残余误差决定是否用 `MobileNetV4-Conv-S` 替换 DINOv2 或微调 OCR。
 
 ---
 
