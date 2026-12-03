@@ -18,9 +18,9 @@
   * **背包/舔包全屏扫描**：未展开配件的整枪统一以 **`>` 前缀**标示基础保底价（如 **`>10.3万`**），避免低估高改枪。
   * **武器检视窗口精确估价**：双击任意枪械打开检视窗后按 **`F2`**，自动识别武器本体与底部全部已装配件（支持 1080p / 2K、单窗及双窗对比、自动区分口径与弹匣容量），按 `max(底枪保底价, 裸机匣商人收购价 + 全部配件总价)` 零重复计算，直接输出 **不带 `>` 的精确改配总价卡片 + 高价值配件明细**，并在每个已装配件槽同步贴出独立价签。
   * **单品检视窗口全名精查**：双击任意物品或同名同外观钥匙（如海岸线 `保险箱` 钥匙）打开检视窗后按 **`F2`**，直接读取标题全名输出精确价签。
-* **纯 ONNX 多路融合视觉管线（零 PyTorch 运行依赖）**：
-  * **混合网格定位**：亚像素经典网格检测 + `YOLO11n` ONNX 混合融合（由 `ModelRegistry` 通过 GitHub Releases + 国内镜像自动下载并执行流式 **SHA-256 完整性校验**，离线缺失时无感降级纯经典网格）。
-  * **三信号融合识别**：`DINOv2-Small INT8` 跨尺寸深度视觉语义向量（含 `2×2` 穿戴槽专用桶）+ 平移容错三通道前景掩码 ZNCC + `RapidOCR`（`PP-OCRv4 Mobile Det + PP-OCRv6 Small Rec`）中英双语增强 OCR。
+* **纯 ONNX 多路融合视觉管线（零 PyTorch 运行依赖，纯 MIT / Apache-2.0 可商用权重）**：
+  * **四类 Apache-2.0 检测器 + 像素级网格精吸附**：内置纯 Apache-2.0 **`RTMDet-tiny`** 四类 ONNX 检测器（同步输出 `item_box` / `popup_window` / `inspect_window` / `shortname_text`，由 `ModelRegistry` 通过 GitHub Release `models-v2` + 国内镜像自动下载并执行流式 **SHA-256 完整性校验**），热路径以 `~16ms` 像素级精吸附取代重型经典网格（离线缺失模型时仍自动降级纯经典网格），并直接将 `shortname_text` 紧裁框送入批量 `rec-only` OCR 大幅削减冗余 DBNet 耗时。
+  * **四信号校准融合 + 价格感知拒识**：`DINOv2-Small INT8` 跨尺寸深度视觉向量 + 平移容错三通道前景掩码 ZNCC + `RapidOCR`（`PP-OCRv4 Mobile Det + PP-OCRv6 Small Rec`）闭集 CTC 似然差打分 + 零训练对齐 CIE Lab 色彩残差重排；结合校准融合器与价格感知拒识（同档价差 `±10%` 安全放行，滚动底缘截断跨高度高价差保守拒识），严守零 P0 错价底线。
   * **官方装备兼容图谱与防虚标**：直接解析 `json.tarkov.dev` 静态图谱中的 565 把武器/预设递归配件闭包、`defaultPreset` 原厂先验与 `lastOfferCount` PvE 低流动性防虚标护栏，大幅压缩武器检视配件搜索空间并过滤孤单天价挂单。
 * **贴合国内玩家的展示设计**：
   * **RPG 四档价值配色**（可在 `config.yaml` 中自由调整）：
@@ -97,11 +97,12 @@ uv run ruff check src/ tests/ scripts/
 
 ## 演进路线图（Roadmap）
 
-后续演进规划（**Phase 4B-0 → Phase 4B-6**）详见 [**`docs/ROADMAP.md`**](docs/ROADMAP.md)（面向 AI 协作者的工程约束与交接说明见 [`AGENTS.md`](AGENTS.md)，第三方模型与依赖许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)），核心方向包括：
+完整演进规划（**Phase 4B-0 → Phase 4B-6**）与 `v0.4.0` 验收数据详见 [**`docs/ROADMAP.md`**](docs/ROADMAP.md)（工程约束与交接规范见 [`AGENTS.md`](AGENTS.md)，第三方模型与依赖许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）：
 
-1. **全自动真值评测 + 实机 P0/P1 修复（Phase 4B-0 ~ 4B-1）**：建立合成真值 + 离线三路交叉标注真实集与价格错误率门禁；修复 F2 锁屏滚动失效、禁售弹药包估价与武器检视 `>` 严格条件；通过 `match_short_name` 整桶缓存与前景特征预计算削减 CPU 热点。
-2. **闭集 CTC 精打分 + 校准融合与价格感知拒识（Phase 4B-2 ~ 4B-4）**：复用 `PP-OCRv6` logits 做全孪生格闭集 CTC 似然差打分 + 零训练对齐 Lab 色彩残差重排；拆分 `pipeline.py` 并引入校准融合层与价格感知拒识。
-3. **纯 Apache-2.0 检测器 + 取消热路径 DBNet/经典网格（Phase 4B-5 ~ 4B-6）**：用纯 Apache-2.0 检测器（`RTMDet-tiny` 或 `D-FINE-N` COCO 权重）+ `shortname_text` 类替代可选 AGPL-3.0 权重并结构性取消大部分 Wave 2/3 DBNet 耗时，按残余误差决定是否用 `MobileNetV4-Conv-S` 替换 DINOv2 或微调 OCR。
+1. **✅ 已完成（v0.4.0 / Phase 4B-0 ~ 4B-1）**：全自动合成真值集 + 实机交叉标注集 + 价格错误率 CI 门禁；修复托盘彻底退出、`F2` 锁屏滚动自动失效、禁售弹药包估价、跳蚤净价扣费与武器检视 `>` 严格条件；实现 `match_short_name` 整桶缓存与前景特征预计算。
+2. **✅ 已完成（v0.4.0 / Phase 4B-2 ~ 4B-4）**：滚动截半格受控恢复 + `background_color` 软特征 + 检视窗原厂先验；`PP-OCRv6` 闭集 CTC 似然差打分 + 零训练对齐 Lab 色彩残差重排；模块化拆分 `precision_guards` / `fusion_matcher` 并引入校准融合与价格感知拒识。
+3. **✅ 已完成（v0.4.0 / Phase 4B-5）**：上线纯 Apache-2.0 四类 **`RTMDet-tiny` FP32 ONNX**（`models-v2`，含 `shortname_text` 直喂批量 `rec-only` OCR）并退役热路径重型经典网格与可选 AGPL-3.0 依赖，Windows CPU 四套基准（含实机与全新盲测集）全绿通关且单帧稳居 `< 2.7s`。
+4. **⏭ 可选后续（Phase 4B-6）**：按残余误差按需推进 Wave 1/2 OCR 动态加速、重度 ReShade 色偏变体强化或轻量 `MobileNetV4-Conv-S` 视觉骨干替换。
 
 ---
 

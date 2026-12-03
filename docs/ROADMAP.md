@@ -155,3 +155,16 @@ uv run tkf-price
 1. 实机打开《逃离塔科夫》（无边框窗口 Borderless），记录 1080p / 2K 真实延迟与 DPI 对齐，验证 F2 锁屏滚动/挪动物品问题；
 2. 启动 **Step 4B-0**（搭建合成真值集 + 离线三路交叉标注脚本 + 价格错误率评分器），告别无 GT 代理转化率；
 3. 按 **4B-1（P0/P1 修复 + 桶缓存/前景预计算）→ 4B-2 → 4B-3 → 4B-4 → 4B-5 → 4B-6** 稳步迭代，每步在自动真值 dev 集保持零退化。
+
+---
+
+## 5. Phase 4B-0 ~ 4B-5 落地验收记录（`v0.4.0`）
+
+- **已发布模型资产（`models-v2`）**：`rtmdet_tiny_tarkov_4cls.onnx`（Apache-2.0，FP32 `22,310,499` bytes，已清洗全部本机元数据/路径，SHA-256 `6ff193154e23767df6ed9a7a075be8fdf8b2a0481a5a044d7056d3afdc47ff02`）。
+- **FP32 vs INT8 实测拍板**：Windows CPU 6 线程下 FP32 `36.8ms` / `AP_shortname_text=0.8415`，显著优于 Backbone-Only INT8（`0.7932`）与 Full QDQ-INT8（`0.7473`），采用 FP32。
+- **Windows 单机独占 CPU 四套基准终检（vs 旧 YOLO11n 基线，全部 `CI Gate = PASS`）**：
+  - `dev`（1,743 GT）：召回 `99.31%`、覆盖 `96.79%`、真实错率 `0.12%`（2/1701，0 P0）、`P50=1582.5ms` / `Max=2368.1ms`。
+  - `dev_hard_v2`（1,785 GT）：召回 `99.16%`、覆盖 `96.64%`、真实错率 `0.06%`（1/1733，0 P0，`StackErr 4→0`）、`P50=1699.0ms` / `Max=2206.4ms`（`-806ms`）。
+  - `real_live_cross_v2`（183 实机人工核验真 GT）：召回 **`100.00%`**（`+6.56%`）、覆盖 **`99.45%`**、展示价错率 **`0.00%`**（0/182，0 P0）、`Max=2690.0ms`、重复帧 `spread=0 / uid_diff=0`。
+  - 全新独立盲测 `holdout_v2`（`seed=800000000`，1,722 GT）：覆盖 `95.76%`（`+1.68%`）、错率 `0.72%`（比基线 `-31%`）、`P50=1973.6ms`（`-259ms`）、`Max=2574.6ms`（比基线 `3434.3ms` 快 `-860ms`）。
+- **工程门禁**：`pytest -q` **98 passed**、`ruff check src/ tests/ scripts/` 零告警、`pyproject.toml` 零 PyTorch/Ultralytics 依赖。
