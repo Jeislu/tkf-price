@@ -364,3 +364,87 @@ def test_price_scorer_p0_wilson_aurc_and_regression_gate() -> None:
     assert rifle_score["primary"]["partial_box_hits"] == 1
     assert rifle_score["primary"]["displayed_price_error_rate"] == 0.0
     assert rifle_score["primary"]["detection_recall"] == 0.0  # 严格 IoU>=0.45 仍忠实暴露切片问题！
+
+
+def test_scorer_closes_uid_price_bypass_stack_whitewash_and_dataset_mismatch(tmp_path: Path) -> None:
+    """证伪测试（Eval Finding 5 & 6）：封堵 uid_ok 跳过总价校验、stack_error 被 tier_ok 洗白、跨数据集误比，并验证底边截半生成。"""
+    from auto_gt_scorer import _evaluate_tag_price
+
+    # 1) uid 命中但价格错 333× (150k -> 450₽) 必须判错且触发 P0！
+    ev_price_bug = _evaluate_tag_price(
+        {"uid": "ammo_box_1", "unit_price": 450, "total_price": 450, "stack": 1, "tier": "white"},
+        {
+            "uid": "ammo_box_1",
+            "unit_price": 150_000,
+            "total_price": 150_000,
+            "stack": 1,
+            "tier": "purple",
+            "acceptable_price_uids": ["ammo_box_1"],
+            "acceptable_unit_price_range": [135_000, 165_000],
+            "acceptable_total_price_range": [135_000, 165_000],
+        },
+    )
+    assert ev_price_bug["is_correct"] is False
+    assert ev_price_bug["is_p0"] is True
+
+    # 2) 堆叠物品 60 发被错读为 1 发，即便同属 white 档也绝不可洗白为 is_correct=True！
+    ev_stack_bug = _evaluate_tag_price(
+        {"uid": "ammo_white", "unit_price": 300, "total_price": 300, "stack": 1, "tier": "white"},
+        {
+            "uid": "ammo_white",
+            "unit_price": 300,
+            "total_price": 18_000,
+            "stack": 60,
+            "tier": "white",
+            "acceptable_price_uids": ["ammo_white"],
+            "acceptable_unit_price_range": [270, 330],
+            "acceptable_total_price_range": [16_200, 19_800],
+        },
+    )
+    assert ev_stack_bug["stack_error"] is True
+    assert ev_stack_bug["is_correct"] is False
+
+    # 3) compare_reports 必须拒绝 eval_mode / gt_evaluable 不一致以及 stack_errors 退化
+    base_stub = {
+        "eval_mode": "e2e_state_gate",
+        "positive_frames": 10,
+        "primary": {
+            "p0_error_count": 0,
+            "displayed_price_error_rate": 0.0,
+            "value_weighted_error_rate": 0.0,
+            "coverage": 0.95,
+            "gt_evaluable": 100,
+            "stack_errors": 0,
+        },
+        "negative_frames": {"fp_tags_e2e": 0},
+        "latency": {"p50_ms": 1500.0, "max_ms": 2200.0},
+    }
+    mismatch_stub = json.loads(json.dumps(base_stub))
+    mismatch_stub["eval_mode"] = "skip_state_gate"
+    mismatch_stub["primary"]["gt_evaluable"] = 80
+    gate_mm = compare_reports(base_stub, mismatch_stub)
+    assert gate_mm["passed"] is False
+    assert any("Eval mode mismatch" in r for r in gate_mm["reasons"])
+    assert any("GT evaluable count mismatch" in r for r in gate_mm["reasons"])
+
+    stack_reg_stub = json.loads(json.dumps(base_stub))
+    stack_reg_stub["primary"]["stack_errors"] = 10
+    gate_stk = compare_reports(base_stub, stack_reg_stub)
+    assert gate_stk["passed"] is False
+    assert any("Stack errors regressed" in r for r in gate_stk["reasons"])
+
+    # 4) 验证 auto_gt_synth.py 底行截半死代码已修复（在 4 帧 scroll_clipped_edges 中能真正产出 bottom 截半高件）
+    db, icons_dir = _make_dummy_db_and_icons(tmp_path)
+    gen = SyntheticTarkovGenerator(db=db, icons_dir=icons_dir, icon_index=None)
+    bot_clips = 0
+    for sd_i in range(6):
+        gt_c = gen.generate_case(
+            f"clip_{sd_i}.png",
+            "scroll_clipped_edges",
+            "dev",
+            200 + sd_i,
+            tmp_path / f"clip_{sd_i}.png",
+            tmp_path / f"clip_{sd_i}.json",
+        )
+        bot_clips += sum(1 for it in gt_c["items"] if it["clipped_edge"] == "bottom")
+    assert bot_clips >= 1, "scroll_clipped_edges failed to generate bottom-clipped items!"

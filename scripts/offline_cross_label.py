@@ -36,6 +36,8 @@ from tkf_price.data.pricing import classify_tier, format_price_zh
 from tkf_price.models import GridCellBox, ItemRecord
 from tkf_price.vision.grid_detector import GridDetector
 from tkf_price.vision.ocr_engine import OcrEngine
+from tkf_price.vision.weapon_inspector import WeaponInspector
+from tkf_price.vision.yolo_detector import YOLO_MODEL_FILENAME, YoloGridDetector
 
 
 class AlphaLabTemplateMatcher:
@@ -338,6 +340,8 @@ def cross_label_image(
     vlm_model: str = "",
     vlm_api_key: str = "",
     tiers: TierConfig | None = None,
+    yolo_detector: YoloGridDetector | None = None,
+    weapon_inspector: WeaponInspector | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """对单张真实截图执行离线三路（或显式双路）独立交叉标注，返回 (gt_obj, diag_obj)。"""
     tiers = tiers or TierConfig()
@@ -345,8 +349,43 @@ def cross_label_image(
     if bgr is None:
         raise FileNotFoundError(f"Cannot read image: {img_path}")
     h, w = bgr.shape[:2]
-    grid_out = GridDetector().detect(bgr)
+    grid_det = GridDetector()
+    grid_out = grid_det.detect(bgr)
+    # 合并 YOLO11n 检测到的滚动截半/边缘格，避免线上合法召回格被评测器误判为幽灵标签！
+    yolo_out = None
+    if yolo_detector is not None and yolo_detector.available and h >= 640 and w >= 1000:
+        yolo_out = yolo_detector.detect(bgr)
+        grid_out = grid_det.fuse_with_yolo(bgr, grid_out, yolo_out)
     cells = [c for c in grid_out.items if not c.is_searching and c.w >= 24 and c.h >= 24]
+
+    # 定位武器检视弹窗：弹窗内 inspect_weapon/inspect_mod 由专用模块产出，离线网格标注不覆盖该区，显式写入 ignore_regions
+    extra_ignore_regions: list[list[int]] = []
+    if weapon_inspector is not None and h >= 640 and w >= 1000:
+        ins_wins = weapon_inspector.detect_inspect_windows(
+            bgr,
+            grid_out.cell_px,
+            yolo_inspects=yolo_out.inspects if yolo_out is not None else None,
+        )
+        for iw in ins_wins:
+            extra_ignore_regions.append([int(iw.x), int(iw.y), int(iw.w), int(iw.h)])
+        if yolo_out is not None:
+            for ib in yolo_out.inspects:
+                if ib.conf >= 0.55 and ib.w >= 200 and ib.h >= 200:
+                    extra_ignore_regions.append([int(ib.x), int(ib.y), int(ib.w), int(ib.h)])
+        if extra_ignore_regions:
+            filtered_cells: list[GridCellBox] = []
+            for c in cells:
+                c_area = float(max(1, c.w * c.h))
+                in_ins = any(
+                    max(0, min(c.x + c.w, ix + iw) - max(c.x, ix))
+                    * max(0, min(c.y + c.h, iy + ih) - max(c.y, iy))
+                    / c_area
+                    >= 0.25
+                    for ix, iy, iw, ih in extra_ignore_regions
+                )
+                if not in_ins:
+                    filtered_cells.append(c)
+            cells = filtered_cells
 
     use_vlm = bool(vlm_url and vlm_model)
     mode_tag = "3way_with_vlm" if use_vlm else "2way_no_vlm"
@@ -484,7 +523,7 @@ def cross_label_image(
         "cell_px": round(float(grid_out.cell_px), 2),
         "is_negative": False,
         "is_partial_gt": True,
-        "ignore_regions": [d["bbox"] for d in disagreements],
+        "ignore_regions": [d["bbox"] for d in disagreements] + extra_ignore_regions,
         "popups": [],
         "items": agreed_items,
         "cross_label_stats": {
@@ -513,6 +552,12 @@ def main() -> int:
     parser.add_argument("--vlm-url", type=str, default="", help="可选：离线 OpenAI 兼容 VLM 接口 URL")
     parser.add_argument("--vlm-model", type=str, default="", help="可选：离线 VLM 模型名")
     parser.add_argument("--vlm-api-key", type=str, default="", help="可选：VLM API Key")
+    parser.add_argument(
+        "--rec-model-type",
+        choices=["small", "medium", "server"],
+        default="medium",
+        help="离线标注专用 OCR 档位（默认 medium，与线上 small 异构独立）",
+    )
     args = parser.parse_args()
 
     img_paths: list[Path] = []
@@ -531,8 +576,13 @@ def main() -> int:
     data_dir = cfg.data.resolved_data_dir()
     db = PriceDatabase(data_dir / "tarkov_prices.db", mode=args.mode)
     matcher = AlphaLabTemplateMatcher(db=db, icons_dir=data_dir / "icons")
-    ocr = OcrEngine(enabled=True)
+    ocr = OcrEngine(enabled=True, rec_model_type=args.rec_model_type)
     ocr.warm_up()
+    yolo_path = data_dir / "models" / YOLO_MODEL_FILENAME
+    yolo_det = YoloGridDetector(yolo_path) if yolo_path.exists() else None
+    if yolo_det is not None and yolo_det.available:
+        yolo_det.warm_up()
+    weapon_ins = WeaponInspector(db=db, ocr=ocr, deep_index=None)
 
     gt_dir = args.out_dir / "gt"
     gt_dir.mkdir(parents=True, exist_ok=True)
@@ -552,6 +602,8 @@ def main() -> int:
             vlm_url=args.vlm_url,
             vlm_model=args.vlm_model,
             vlm_api_key=args.vlm_api_key,
+            yolo_detector=yolo_det,
+            weapon_inspector=weapon_ins,
         )
         gt_path = gt_dir / f"{ip.stem}.json"
         gt_path.write_text(json.dumps(gt_obj, ensure_ascii=False, indent=2), encoding="utf-8")

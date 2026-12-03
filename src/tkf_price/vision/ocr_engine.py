@@ -71,11 +71,19 @@ class OcrEngine:
     def __init__(self, enabled: bool = True, rec_model_type: str = "small") -> None:
         self.enabled = enabled
         self.rec_model_type = rec_model_type
+        self.active_rec_model: str = ""
         self._engine: Any = None
         self._is_v3_api: bool = False
         self._init_failed = False
         self._init_lock = threading.Lock()
         self._infer_lock = threading.Lock()
+        self._tls = threading.local()
+
+    def pop_last_rec_probs(self) -> np.ndarray | None:
+        """取回并清空当前线程最近一次 `read_short_name` 产出的 `(T, V)` CTC post-softmax 矩阵。"""
+        probs = getattr(self._tls, "last_rec_probs", None)
+        self._tls.last_rec_probs = None
+        return probs
 
     def warm_up(self) -> None:
         """在启动后台线程调用，预先加载并探活 RapidOCR ONNX 会话，避免首帧卡顿。"""
@@ -106,8 +114,12 @@ class OcrEngine:
                 # Tier S-4：实测 PP-OCRv6 Small Rec 比 PP-OCRv5 Mobile 快 29% 且 8–12px 塔科夫小字显著更准；
                 # 严禁同步升级 Det 到 v5/v6（暗底拼图会漏检 43% 框），必须坚守 PP-OCRv4 Mobile Det！
                 rec_candidates: list[tuple[Any, Any]] = []
+                if req_rec == "tiny" and hasattr(OCRVersion, "PPOCRV6") and hasattr(ModelType, "TINY"):
+                    rec_candidates.append((OCRVersion.PPOCRV6, ModelType.TINY))
+                elif req_rec == "medium" and hasattr(OCRVersion, "PPOCRV6") and hasattr(ModelType, "MEDIUM"):
+                    rec_candidates.append((OCRVersion.PPOCRV6, ModelType.MEDIUM))
                 if (
-                    req_rec in ("small", "auto", "v6", "")
+                    req_rec in ("small", "auto", "v6", "", "tiny", "medium")
                     and hasattr(OCRVersion, "PPOCRV6")
                     and hasattr(ModelType, "SMALL")
                 ):
@@ -122,9 +134,7 @@ class OcrEngine:
                 last_exc: Exception | None = None
                 for rec_ver, rec_mt in rec_candidates:
                     try:
-                        # RapidOCR 3.10.0 将 dml_ep_cfg 包装为 OmegaConf DictConfig（非原生 dict），导致 ORT 1.2x+ 100% 拒收并刷屏
-                        # EP Error 回退 CPU 且默认未关 enable_mem_pattern；此处统一对 RapidOCR 走零告警稳定 CPUExecutionProvider，
-                        # DirectML GPU 算力留给原生 ORT 管理的 DINOv2 与 YOLO11n 检测器。
+                        # RapidOCR 统一走零告警稳定 CPUExecutionProvider（避免 DML EP 配置兼容性回退与显存争用）。
                         cpu_params: dict[str, Any] = {
                             "Global.use_cls": False,
                             "Global.log_level": "error",
@@ -155,6 +165,7 @@ class OcrEngine:
                     raise last_exc or RuntimeError("RapidOCR 3.x 初始化失败")
 
                 active_ep = "CPUExecutionProvider"
+                self.active_rec_model = f"{chosen_rec_ver.value}_{chosen_rec_mt.value}"
                 # 严格在发布 self._engine 前写入 _is_v3_api，消除并发 DCL 竞态
                 self._is_v3_api = True
                 self._engine = eng
@@ -185,6 +196,53 @@ class OcrEngine:
                 logger.warning("RapidOCR 初始化失败，将降级为纯图标匹配模式: %s", exc)
                 return None
         return self._engine
+
+    def get_rec_vocab(self) -> list[str]:
+        """返回底层 CTC 识别模型的完整字符表（索引 0 为 blank）；未加载或旧版接口时返回空列表。"""
+        engine = self._ensure_loaded()
+        if engine is None or not self._is_v3_api:
+            return []
+        trec = getattr(engine, "text_rec", None)
+        post = getattr(trec, "postprocess_op", None) if trec is not None else None
+        chars = getattr(post, "character", None) if post is not None else None
+        return list(chars) if chars else []
+
+    def _run_rec_only_with_probs(self, line_img: np.ndarray) -> tuple[str, float, np.ndarray | None]:
+        """单次前向同步返回贪心文本、置信度与 `(T, V)` post-softmax CTC 概率矩阵（零额外推理耗时）。"""
+        engine = self._ensure_loaded()
+        if engine is None or line_img.size == 0:
+            return "", 0.0, None
+        trec = getattr(engine, "text_rec", None) if self._is_v3_api else None
+        if (
+            trec is not None
+            and hasattr(trec, "resize_norm_img")
+            and hasattr(trec, "session")
+            and hasattr(trec, "postprocess_op")
+        ):
+            try:
+                img_h, img_w = line_img.shape[:2]
+                _, rec_h, rec_w = trec.rec_image_shape[:3]
+                wh_ratio = img_w / float(max(1, img_h))
+                max_wh_ratio = max(rec_w / float(max(1, rec_h)), wh_ratio)
+                norm_img = trec.resize_norm_img(line_img, max_wh_ratio)
+                batch = norm_img[np.newaxis, :].astype(np.float32)
+                with self._infer_lock:
+                    preds = trec.session(batch)
+                line_results, _ = trec.postprocess_op(
+                    preds,
+                    False,
+                    wh_ratio_list=[wh_ratio],
+                    max_wh_ratio=max_wh_ratio,
+                )
+                probs_2d = np.asarray(preds[0], dtype=np.float32) if preds is not None and len(preds) > 0 else None
+                if line_results and len(line_results) > 0:
+                    txt, sc = line_results[0]
+                    return str(txt).strip(), float(sc), probs_2d
+                return "", 0.0, probs_2d
+            except Exception as exc:
+                logger.debug("rec-only 概率提取回退标准路径: %s", exc)
+        txt, conf = self._run_rec_only(line_img)
+        return txt, conf, None
 
     def _run_rec_only(self, line_img: np.ndarray) -> tuple[str, float]:
         """对已紧裁好的单行简称图直跑识别网络（跳过 DBNet 检测，耗时仅 ~7ms，线程安全）。"""
@@ -298,11 +356,30 @@ class OcrEngine:
         allow_inv_pass: bool = True,
     ) -> tuple[str, float]:
         """极速读取物品格右上角的塔科夫简称文本（支持快速 rec-only 与按需 DBNet det+rec 精读）。"""
+        txt, conf, probs = self.read_short_name_with_probs(
+            bgr_crop,
+            cols=cols,
+            rows=rows,
+            allow_det_fallback=allow_det_fallback,
+            allow_inv_pass=allow_inv_pass,
+        )
+        self._tls.last_rec_probs = probs
+        return txt, conf
+
+    def read_short_name_with_probs(
+        self,
+        bgr_crop: np.ndarray,
+        cols: int = 1,
+        rows: int = 1,
+        allow_det_fallback: bool = True,
+        allow_inv_pass: bool = True,
+    ) -> tuple[str, float, np.ndarray | None]:
+        """极速读取物品格右上角简称，并附带同一次前向产出的 `(T, V)` CTC post-softmax 矩阵供闭集打分。"""
         if not self.enabled:
-            return "", 0.0
+            return "", 0.0, None
         h, w = bgr_crop.shape[:2]
         if h < 20 or w < 20:
-            return "", 0.0
+            return "", 0.0, None
 
         # 塔科夫简称永远位于“最顶行单格”的顶部偏右；用 cell_ref=max(cell_h, cell_w) 兼顾底边滚动半格 (如 63×39px) 不截字
         cell_h = h / float(max(1, rows))
@@ -316,7 +393,10 @@ class OcrEngine:
             x0 = min(x0, max(0, w - 24))
         roi = bgr_crop[1:y1, x0 : max(x0 + 8, w - 1)]
         if roi.size == 0:
-            return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
+            if not allow_det_fallback:
+                return "", 0.0, None
+            dt, dc = self.read_short_name_precise(bgr_crop, cols, rows)
+            return dt, dc, None
         roi = self._mask_top_left_hotbar_badge(roi, cell_w, cell_ref, is_single_col=(cols <= 1))
 
         # 提取明亮低饱和文字掩码并紧裁最顶部单行文字外接框
@@ -324,7 +404,10 @@ class OcrEngine:
         text_mask = (hsv[:, :, 2] > 128) & (hsv[:, :, 1] < 95)
         ys, xs = np.where(text_mask)
         if len(xs) < 6:
-            return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
+            if not allow_det_fallback:
+                return "", 0.0, None
+            dt, dc = self.read_short_name_precise(bgr_crop, cols, rows)
+            return dt, dc, None
 
         # 仅保留最顶部单行文字高度范围（避免下方明亮物体高光拉高裁剪框导致字体缩小失真）
         max_line_h = max(13, int(round(cell_ref * 0.25)))
@@ -333,7 +416,10 @@ class OcrEngine:
         ys = ys[in_top_line]
         xs = xs[in_top_line]
         if len(xs) < 6:
-            return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
+            if not allow_det_fallback:
+                return "", 0.0, None
+            dt, dc = self.read_short_name_precise(bgr_crop, cols, rows)
+            return dt, dc, None
 
         tx0 = max(0, int(xs.min()) - 2)
         tx1 = min(roi.shape[1], int(xs.max()) + 3)
@@ -341,16 +427,19 @@ class OcrEngine:
         ty1 = min(roi.shape[0], int(ys.max()) + 3)
         tight = roi[ty0:ty1, tx0:tx1]
         if tight.shape[0] < 5 or tight.shape[1] < 6:
-            return ("", 0.0) if not allow_det_fallback else self.read_short_name_precise(bgr_crop, cols, rows)
+            if not allow_det_fallback:
+                return "", 0.0, None
+            dt, dc = self.read_short_name_precise(bgr_crop, cols, rows)
+            return dt, dc, None
 
-        # 将单行高度标准化至 ~36px（兼顾 PP-OCRv5 3×小字体弹药 7N1/M80 锐度与速度）
+        # 将单行高度标准化至 ~36px（兼顾 PP-OCRv6 小字体弹药/编号钥匙锐度与速度）
         scale = 36.0 / float(tight.shape[0])
         new_w = max(24, int(round(tight.shape[1] * scale)))
         up = cv2.resize(tight, (new_w, 36), interpolation=cv2.INTER_CUBIC)
         padded = cv2.copyMakeBorder(up, 4, 4, 8, 8, cv2.BORDER_CONSTANT, value=(16, 18, 21))
 
-        # 第一阶段：极速 rec-only（~6ms）
-        best_text, best_conf = self._run_rec_only(padded)
+        # 第一阶段：极速 rec-only（同步取回 CTC post-softmax 矩阵，零额外推理！）
+        best_text, best_conf, best_probs = self._run_rec_only_with_probs(padded)
         best_text = self._fix_shortname_typos(best_text)
 
         def _is_clean_shortname(txt: str, c: float, min_c: float = 0.85) -> bool:
@@ -370,7 +459,7 @@ class OcrEngine:
         if _is_clean_shortname(best_text, best_conf, min_c=pass1_thr) or (
             (not allow_det_fallback) and (not allow_inv_pass)
         ):
-            return best_text, best_conf
+            return best_text, best_conf, best_probs
 
         # 第二阶段：白底黑字增强图补跑 rec-only（~6ms）
         up_hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
@@ -379,13 +468,13 @@ class OcrEngine:
         inv_pad = cv2.copyMakeBorder(
             inv_bgr, 4, 4, 8, 8, cv2.BORDER_CONSTANT, value=(255, 255, 255)
         )
-        text2, conf2 = self._run_rec_only(inv_pad)
+        text2, conf2, probs2 = self._run_rec_only_with_probs(inv_pad)
         text2 = self._fix_shortname_typos(text2)
         if conf2 > best_conf + 0.03:
-            best_text, best_conf = text2, conf2
+            best_text, best_conf, best_probs = text2, conf2, probs2
 
         if (not allow_det_fallback) or _is_clean_shortname(best_text, best_conf):
-            return best_text, best_conf
+            return best_text, best_conf, best_probs
 
         # 第三阶段（高精度 DBNet det+rec 升级）
         det_text, det_conf = self.read_short_name_precise(bgr_crop, cols=cols, rows=rows)
@@ -401,8 +490,9 @@ class OcrEngine:
                 0.15 if (best_text and best_clean_chars / max(1, len(best_text)) < 0.65) else 0.0
             )
             if det_quality >= best_quality:
-                return det_text, det_conf
-        return best_text, best_conf
+                # Stage 3 DBNet 使用独立裁剪框与前向通道，严禁将 Stage 1 的旧 CTC 概率矩阵错配给 det_text！
+                return det_text, det_conf, None
+        return best_text, best_conf, best_probs
 
     def read_short_name_precise(
         self,

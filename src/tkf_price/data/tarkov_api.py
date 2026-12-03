@@ -149,6 +149,7 @@ class TarkovApiClient:
                 usd_to_rub=self.cfg.fallback_usd_to_rub,
                 eur_to_rub=self.cfg.fallback_eur_to_rub,
                 synced_at=synced_at,
+                ammo_box_unpacked=True,
             )
 
     def _get_with_polite_backoff(

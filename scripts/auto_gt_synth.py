@@ -305,11 +305,32 @@ class SyntheticTarkovGenerator:
             p_hi = max(base_p, s.best_price)
             p_lo = min(base_p, s.best_price)
             ratio = p_hi / max(1, p_lo)
-            if same_visual_twin and ratio <= 1.15 and classify_tier(s.best_price, self.tiers) == my_tier:
+            pixel_identical = False
+            if (
+                same_visual_twin
+                and (s.background_color or "default") == (item.background_color or "default")
+            ):
+                sp_a = self._load_sprite(item.uid)
+                sp_b = self._load_sprite(s.uid)
+                if sp_a is not None and sp_b is not None:
+                    a_arr = np.asarray(sp_a.resize((32, 32), Image.Resampling.BILINEAR), dtype=np.int16)
+                    b_arr = np.asarray(sp_b.resize((32, 32), Image.Resampling.BILINEAR), dtype=np.int16)
+                    diff = np.abs(a_arr - b_arr)
+                    if int(diff.max()) <= 8 and float(diff.mean()) <= 1.2:
+                        pixel_identical = True
+            if same_visual_twin and (
+                (ratio <= 1.15 and classify_tier(s.best_price, self.tiers) == my_tier)
+                or (pixel_identical and ratio <= 1.40 and classify_tier(s.best_price, self.tiers) == my_tier)
+            ):
                 acceptable_uids.append(s.uid)
                 min_acc_p = min(min_acc_p, s.best_price)
                 max_acc_p = max(max_acc_p, s.best_price)
-            elif same_visual_twin and p_hi >= 25_000 and ratio >= 3.0 and s.name != item.name:
+            elif (
+                same_visual_twin
+                and p_hi >= 25_000
+                and s.name != item.name
+                and (ratio >= 3.0 or (pixel_identical and ratio >= 2.0))
+            ):
                 # 真正视觉全同 + 简称全同 + 高价差双胞胎（如海岸线同简称保险箱钥匙）：抑制不贴标属正确行为
                 is_ambiguous_twin = True
 
@@ -449,14 +470,22 @@ class SyntheticTarkovGenerator:
             255,
         )
         cdraw.rectangle([1, 1, w - 2, h - 2], fill=bg_fill)
+        # 叠加微弱塔科夫斜向暗纹底格（贴近实机半透明格底，降低纯色矩形自洽性）
+        if w >= 24 and h >= 24:
+            mesh_arr = np.array(cell_img, dtype=np.uint8)
+            my, mx = np.indices((h, w))
+            m_mask = (((mx + my) % 4) == 0) & (my >= 1) & (my < h - 1) & (mx >= 1) & (mx < w - 1)
+            mesh_arr[m_mask, :3] = np.clip(mesh_arr[m_mask, :3].astype(np.int16) + 5, 0, 255).astype(np.uint8)
+            cell_img = Image.fromarray(mesh_arr, mode="RGBA")
+            cdraw = ImageDraw.Draw(cell_img)
 
-        # 缩放图标至目标占格像素
+        # 缩放图标至目标占格像素（附加极轻微实机亮度衰减 ~0.95× 贴合游戏暗UI）
         sp_resized = sp.resize((w, h), Image.Resampling.LANCZOS)
         cell_img.alpha_composite(sp_resized, (0, 0))
 
-        # 外边框（已投保物品带暗橙黄内描边）
+        # 外边框（已投保物品带 2px 暗橙黄内描边，贴近实机投保框宽度）
         if add_insured:
-            cdraw.rectangle([1, 1, w - 2, h - 2], outline=(168, 126, 36, 220), width=1)
+            cdraw.rectangle([1, 1, w - 2, h - 2], outline=(196, 138, 34, 230), width=2)
         cdraw.rectangle([0, 0, w - 1, h - 1], outline=(82, 90, 96, 255), width=1)
 
         scale = cell_px / 63.0
@@ -489,6 +518,17 @@ class SyntheticTarkovGenerator:
             cdraw.rectangle([2, 2, 2 + hk_box, 2 + hk_box], fill=(18, 20, 22, 220), outline=(95, 102, 108, 220))
             hk_font = _load_font(hk_sz, prefer_ascii=True)
             cdraw.text((5, 2), hotkey_digit, font=hk_font, fill=(220, 224, 228, 255))
+
+        # 左下角耐久/使用次数角标（钥匙/护甲/医疗品常见 40/40 或 100/100）
+        if stack_count == 1 and any(t in ("keys", "meds", "armor") for t in item.tags) and rng.random() < 0.35:
+            dur_str = rng.choice(["40/40", "25/25", "100/100", "38/40"])
+            dur_font = _load_font(max(8, int(round(9.5 * scale))), prefer_ascii=True)
+            db = cdraw.textbbox((0, 0), dur_str, font=dur_font)
+            dh_s = db[3] - db[1]
+            dx_s = max(3, int(round(3 * scale)))
+            dy_s = h - dh_s - max(3, int(round(3 * scale))) - db[1]
+            cdraw.text((dx_s + 1, dy_s + 1), dur_str, font=dur_font, fill=(6, 8, 10, 235))
+            cdraw.text((dx_s, dy_s), dur_str, font=dur_font, fill=(210, 214, 216, 245))
 
         # 右下角堆叠数量（子弹/现金）或战局发现(FIR)小对勾
         if stack_count > 1:
@@ -640,18 +680,21 @@ class SyntheticTarkovGenerator:
             while r0 + max_h < grid_rows and not occ[r0 + max_h, c0]:
                 max_h += 1
 
-            # 滚动截半场景在顶行/底行强制放置纵向 >=2 格的多格物品（模拟真实仓库滚动切半）
-            is_clip_row = clip_rect is not None and (r0 == 0 or r0 == grid_rows - 1)
+            # 滚动截半场景在顶行/底行强制放置纵向 >=2 格的多格物品（底行允许向下延伸出 clip_rect，修复原 max_h==1 死代码！）
+            is_top_clip_row = clip_rect is not None and r0 == 0
+            is_bot_clip_row = clip_rect is not None and (r0 == grid_rows - 1 or r0 == grid_rows - 2)
+            is_clip_row = is_top_clip_row or is_bot_clip_row
+            eff_max_h = max(max_h, 3) if is_bot_clip_row else max_h
             item: ItemRecord | None = None
             rotate_cw = False
-            if is_clip_row and self.tall_clip_pool and max_h >= 2:
-                for _ in range(16):
+            if is_clip_row and self.tall_clip_pool and eff_max_h >= 2:
+                for _ in range(20):
                     cand = rng.choice(self.tall_clip_pool)
-                    if cand.height >= 2 and cand.width <= max_w and cand.height <= max_h:
+                    if cand.height >= 2 and cand.width <= max_w and cand.height <= eff_max_h:
                         item = cand
                         rotate_cw = False
                         break
-                    if cand.width >= 2 and cand.height <= max_w and cand.width <= max_h:
+                    if cand.width >= 2 and cand.height <= max_w and cand.width <= eff_max_h:
                         item = cand
                         rotate_cw = True
                         break
@@ -674,7 +717,10 @@ class SyntheticTarkovGenerator:
 
             dw = item.height if rotate_cw else item.width
             dh = item.width if rotate_cw else item.height
-            if np.any(occ[r0 : r0 + dh, c0 : c0 + dw]):
+            occ_r1 = min(grid_rows, r0 + dh)
+            if c0 + dw > grid_cols or (not is_bot_clip_row and r0 + dh > grid_rows):
+                continue
+            if np.any(occ[r0:occ_r1, c0 : c0 + dw]):
                 continue
 
             stack_count = 1
@@ -712,8 +758,8 @@ class SyntheticTarkovGenerator:
                 z_layer=z_layer,
             )
             if rec is not None:
-                occ[r0 : r0 + dh, c0 : c0 + dw] = True
-                filled_cells += dw * dh
+                occ[r0:occ_r1, c0 : c0 + dw] = True
+                filled_cells += dw * (occ_r1 - r0)
                 placed.append(rec)
         return placed
 
@@ -721,13 +767,14 @@ class SyntheticTarkovGenerator:
     def _apply_h264_and_reshade(canvas: Image.Image, rng: random.Random) -> Image.Image:
         """施加 H.264/JPEG 压缩块噪点与 ReShade 色偏/对比度扰动（检验跨域鲁棒性）。"""
         arr = np.array(canvas, dtype=np.float32)
-        # ReShade 暖/冷色调 + gamma + 轻对比度偏移
+        # ReShade/PostFX 暖/冷色调 + gamma + 轻度亮度漂移（覆盖真实 Cognac/Boost 等滤镜）
         gains = np.array(
-            [rng.uniform(0.91, 1.09), rng.uniform(0.93, 1.07), rng.uniform(0.91, 1.09)],
+            [rng.uniform(0.86, 1.14), rng.uniform(0.90, 1.10), rng.uniform(0.86, 1.14)],
             dtype=np.float32,
         )
-        gamma = rng.uniform(0.90, 1.12)
-        arr = np.clip((arr / 255.0) ** gamma * 255.0 * gains[None, None, :], 0.0, 255.0).astype(
+        gamma = rng.uniform(0.86, 1.15)
+        bias = rng.uniform(-6.0, 10.0)
+        arr = np.clip((arr / 255.0) ** gamma * 255.0 * gains[None, None, :] + bias, 0.0, 255.0).astype(
             np.uint8
         )
         # JPEG 压缩模拟 H.264 4:2:0 色度子采样与量化伪影

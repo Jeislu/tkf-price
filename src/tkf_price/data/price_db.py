@@ -353,11 +353,7 @@ class PriceDatabase:
             best_price = int(row["best_price"])
             best_source = PriceSource(row["best_source"])
             last_offer_count = int(row["last_offer_count"]) if has_meta_cols else -1
-            if (
-                "noFlea" not in tags
-                and (flea_avg24h > 0 or flea_last_low > 0)
-                and (self.flea_deduct_fee or self.flea_price_strategy != "avg24h")
-            ):
+            if "noFlea" not in tags and (flea_avg24h > 0 or flea_last_low > 0):
                 flea_price, best_price, best_source = compute_best_price(
                     flea_avg24h=flea_avg24h,
                     flea_last_low=flea_last_low,

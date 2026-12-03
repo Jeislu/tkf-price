@@ -22,8 +22,10 @@ from tkf_price.models import (
     OverlayTag,
     RecognitionResult,
 )
+from tkf_price.vision.ctc_scorer import CtcScoreResult, HybridCtcScorer
 from tkf_price.vision.frame_cache import CellFrameCache
 from tkf_price.vision.grid_detector import GridDetectionOutput, GridDetector
+from tkf_price.vision.lab_reranker import AlignedLabReranker, LabResidualScore
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.state_detector import InventoryStateDetector
 from tkf_price.vision.weapon_inspector import WeaponInspector
@@ -75,6 +77,8 @@ class HybridVisionPipeline:
         skip_state_gate: bool = False,
         deep_index: DeepVisualIndex | None = None,
         yolo_detector: YoloGridDetector | None = None,
+        enable_ctc: bool = True,
+        enable_lab_reranker: bool = True,
     ) -> None:
         self.cfg = cfg
         self.db = db
@@ -82,6 +86,8 @@ class HybridVisionPipeline:
         self.deep_index = deep_index
         self.ocr = ocr if ocr is not None else OcrEngine(enabled=True)
         self.skip_state_gate = skip_state_gate
+        self.enable_ctc = bool(enable_ctc)
+        self.enable_lab_reranker = bool(enable_lab_reranker)
 
         self.state_detector = InventoryStateDetector()
         self.grid_detector = GridDetector(
@@ -114,12 +120,20 @@ class HybridVisionPipeline:
         self._last_output: FrameOutput | None = None
         self._has_pending_work: bool = False
         self._icons_dir = cfg.data.resolved_data_dir() / "icons"
+        self.lab_reranker = AlignedLabReranker(icons_dir=self._icons_dir)
+        self._ctc_scorer: HybridCtcScorer | None = None
+        self._ctc_init_attempted: bool = False
+        self._ctc_db_snap_id: int = -1
+        self._last_cell_rec_probs: np.ndarray | None = None
+        self._active_ctc_ms: float = 0.0
+        self._active_lab_ms: float = 0.0
+        self._active_budget_deadline_ts: float = 0.0
         self._icon_fg_cache: dict[tuple[str, bool], tuple[float, float, float, float, float, float] | None] = {}
         self._active_frame_h: int = 1080
         self._active_frame: np.ndarray | None = None
         self._active_cell_px: float = 0.0
         self._active_grid_regions: list[tuple[int, int, int, int, int, int]] = []
-        self._active_frame_wb_lab: tuple[float, float] = (0.0, 0.0)
+        self._active_frame_wb_lab: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._active_slot_hdr_cache: dict[tuple[int, int, int], str] = {}
         self._active_stack_cache: dict[tuple[int, int, int, int], int] = {}
         self._active_crop_fg_cache: dict[tuple[int, int, int, int], tuple[float, float, float, float, float, float] | None] = {}
@@ -156,6 +170,12 @@ class HybridVisionPipeline:
         self._last_yolo_out = None
         self._active_frame = None
         self._has_pending_work = False
+        self._ctc_scorer = None
+        self._ctc_init_attempted = False
+        self._ctc_db_snap_id = -1
+        self._last_cell_rec_probs = None
+        self.lab_reranker.clear_cache()
+        self._icon_fg_cache.clear()
 
     def process_frame(
         self,
@@ -175,8 +195,9 @@ class HybridVisionPipeline:
         finally:
             self._active_frame = None
             self._active_grid_regions = []
-            self._active_frame_wb_lab = (0.0, 0.0)
+            self._active_frame_wb_lab = (0.0, 0.0, 0.0)
             self._active_crop_bg_cache = {}
+            self._active_budget_deadline_ts = 0.0
 
     def _process_frame_impl(
         self,
@@ -284,6 +305,11 @@ class HybridVisionPipeline:
         if not self.skip_state_gate and (not pixels_static or pending_close):
             was_open = self.state_detector.is_active
             is_open = self.state_detector.update(bgr_frame)
+            if (not is_open) and was_open and self.ocr.enabled and hasattr(self.ocr, "is_active_gear_screen"):
+                if self.ocr.is_active_gear_screen(bgr_frame):
+                    self.state_detector._active = True
+                    self.state_detector._negative_streak = 0
+                    is_open = True
             if is_open and (not was_open or global_changed_ratio > 0.25) and self.ocr.enabled:
                 # 打开跳变或全屏大切换（如仓库 -> 商人交易界面 neg_07）执行 ~8ms 顶栏单行检查，彻底拦截误触发
                 neg_ui = self.ocr.detect_negative_ui_screen(bgr_frame)
@@ -560,8 +586,9 @@ class HybridVisionPipeline:
         finally:
             self._active_frame = None
             self._active_grid_regions = []
-            self._active_frame_wb_lab = (0.0, 0.0)
+            self._active_frame_wb_lab = (0.0, 0.0, 0.0)
             self._active_crop_bg_cache = {}
+            self._active_budget_deadline_ts = 0.0
 
     def _scan_snapshot_high_precision_impl(
         self,
@@ -585,11 +612,14 @@ class HybridVisionPipeline:
         self._active_frame = bgr_frame
         self._active_cell_px = 0.0
         self._active_grid_regions = []
-        self._active_frame_wb_lab = (0.0, 0.0)
+        self._active_frame_wb_lab = (0.0, 0.0, 0.0)
         self._active_slot_hdr_cache = {}
         self._active_stack_cache = {}
         self._active_crop_fg_cache = {}
         self._active_crop_bg_cache = {}
+        self._active_ctc_ms = 0.0
+        self._active_lab_ms = 0.0
+        self._active_budget_deadline_ts = t0 + (budget_ms / 1000.0)
         self._last_yolo_out = None
 
         stage_ms: dict[str, float] = {}
@@ -751,7 +781,9 @@ class HybridVisionPipeline:
         #    把 DINOv2 与拼图 DBNet 算力 100% 集中到真正疑难/穿戴/高价未决格（107 格满仓耗时从 3.8s 暴降至 ~1.9s！）
         t_stage = time.perf_counter()
         results: list[RecognitionResult] = []
-        wave1_ocr_cache: list[tuple[str, float]] = [("", 0.0)] * len(valid_cells)
+        wave1_ocr_cache: list[tuple[str, float, np.ndarray | None]] = [("", 0.0, None)] * len(
+            valid_cells
+        )
         merged_cands: list[list[VisualCandidate]] = list(batch_visual)
         q_embs_list: list[tuple[np.ndarray, np.ndarray | None, np.ndarray | None] | None] = [
             None
@@ -771,6 +803,7 @@ class HybridVisionPipeline:
                 w1_ocr_cut += 1
             elif dense_frame and not allow_inv_w1:
                 w1_inv_cut += 1
+            self._last_cell_rec_probs = None
             rec, _, _, defer = self._finalize_cell_recognition(
                 cell=cell,
                 bgr_crop=crop,
@@ -784,6 +817,7 @@ class HybridVisionPipeline:
                 deep_index=deep_index,
                 allow_inv_ocr=allow_inv_w1,
             )
+            w1_rec_probs = self._last_cell_rec_probs
             if defer and not rec.ocr_text and not is_char_2x2:
                 fb_fast = self._fallback_visual_decision(cell, vc, "", 0.0)
                 if (
@@ -794,8 +828,8 @@ class HybridVisionPipeline:
                     rec = fb_fast
                     defer = False
             results.append(rec)
-            # 保留 Wave 1 真实 OCR 置信度，绝不硬编码伪造 0.78 误杀高分视觉命中（修复 cn_06 注射器！）
-            wave1_ocr_cache[idx_i] = (rec.ocr_text, float(rec.ocr_conf))
+            # 保留 Wave 1 真实 OCR 置信度与同一次前向产出的 CTC post-softmax 矩阵，供 Post-Deep 复融合延续 CTC 护栏！
+            wave1_ocr_cache[idx_i] = (rec.ocr_text, float(rec.ocr_conf), w1_rec_probs)
 
             # 左侧 2×2 穿戴槽、Wave 1 未确认/延迟格、易被右缘截断的超短 1~2 字符英文弹药简称（如 SPP->SP）
             # 以及 1×1 短英文低置信模糊读数（如 beg_11 SPP 误读 SFP conf=0.72~0.74）一律进入 DINOv2 + 拼图 DBNet 精扫！
@@ -851,11 +885,12 @@ class HybridVisionPipeline:
             if not self._is_strong_sprite_twin_skip_deep(valid_cells[idx_i][0], batch_visual[idx_i])
         ]
         if deep_run_indices and deep_index is not None and deep_index.enabled:
-            if elapsed_pre_deep >= budget_ms * 0.70:
+            if elapsed_pre_deep >= budget_ms * 0.68:
                 circuit_breakers["deep_budget_skip"] = len(deep_run_indices)
             else:
-                if elapsed_pre_deep > budget_ms * 0.48 and len(deep_run_indices) > 20:
-                    circuit_breakers["deep_capped"] = len(deep_run_indices) - 20
+                deep_cap = 18 if elapsed_pre_deep > budget_ms * 0.45 else 28
+                if len(deep_run_indices) > deep_cap:
+                    circuit_breakers["deep_capped"] = len(deep_run_indices) - deep_cap
                     deep_run_indices = sorted(
                         deep_run_indices,
                         key=lambda i: (
@@ -863,7 +898,7 @@ class HybridVisionPipeline:
                             0 if (batch_visual[i] and batch_visual[i][0].has_visual_twin) else 1,
                             -(batch_visual[i][0].score if batch_visual[i] else 0.0),
                         ),
-                    )[:20]
+                    )[:deep_cap]
                 deep_queries = [
                     (valid_cells[i][1], valid_cells[i][0].cols, valid_cells[i][0].rows)
                     for i in deep_run_indices
@@ -902,8 +937,8 @@ class HybridVisionPipeline:
             cell, crop = valid_cells[idx_i]
             vc = merged_cands[idx_i]
             qemb = q_embs_list[idx_i]
-            w1_txt, w1_cf = wave1_ocr_cache[idx_i]
-            # 1×1 超短 <=2 字符英文可堆叠弹药及 <=3 字符低置信模糊读数（如 SPP->SP/SFP）必须送入 Wave 2 拼图 DBNet 核实！
+            w1_txt, w1_cf, w1_probs = wave1_ocr_cache[idx_i]
+            # 1×1 超短 <=2 字符英文可堆叠弹药及 <=3 字符低置信模糊读数必须送入 Wave 2 拼图 DBNet 核实！
             w1_norm = normalize_text(w1_txt)
             w1_has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in w1_norm)
             is_short_1x1_w1 = (
@@ -922,16 +957,30 @@ class HybridVisionPipeline:
                 )
             )
             if w1_txt and not is_short_1x1_w1:
+                # 严禁将低置信 (<0.68) 编号钥匙误读强抬至 0.82 绕过护栏，同时必须透传 Wave 1 的 rec_probs！
+                eff_w1_cf = w1_cf if w1_cf < 0.68 else max(0.82, w1_cf)
                 refused = self._fuse_visual_and_shortname(
                     cell=cell,
                     bgr_crop=crop,
                     visual_cands=vc,
                     ocr_text=w1_txt,
-                    ocr_conf=max(0.82, w1_cf),
+                    ocr_conf=eff_w1_cf,
                     q_embs=qemb,
                     icon_index=icon_index,
                     deep_index=deep_index,
+                    rec_probs=w1_probs,
                 )
+                if refused is not None and refused.matched_via in (
+                    "slot_blocked",
+                    "ambiguous_twin",
+                    "ctc_ambiguous",
+                ):
+                    results[idx_i] = refused
+                    # 高置信读数经 CTC 闭集证实存在单字符高价差歧义且视觉难分时直接锁定抑制，避免 Wave 2 无 probs 误覆写
+                    if refused.matched_via == "ctc_ambiguous" and w1_cf >= 0.85:
+                        continue
+                    if refused.matched_via in ("slot_blocked", "ambiguous_twin"):
+                        continue
                 refused_vis_ok = bool(
                     vc
                     and refused is not None
@@ -958,105 +1007,8 @@ class HybridVisionPipeline:
                     continue
             need_wave2.append(idx_i)
 
-        # Wave 2：每块 24 格拼图批量 DBNet det+rec（低余量时自适应缩块并严守 380ms 堆叠预算红线，杜绝 2.0× 慢机超 3s！）
-        t_stage = time.perf_counter()
-        need_wave2.sort(
-            key=lambda i: (
-                0 if (merged_cands[i] and merged_cands[i][0].has_visual_twin) else 1,
-                -(merged_cands[i][0].score if merged_cands[i] else 0.0),
-            )
-        )
-        wave2_processed: set[int] = set()
-        need_wave3: list[int] = []
-        w2_chunk_sz = 24
-        if need_wave2 and self.ocr.enabled:
-            c_start = 0
-            while c_start < len(need_wave2):
-                rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
-                if rem_ms <= 380.0:
-                    circuit_breakers["w2_budget_cut"] = len(need_wave2) - c_start
-                    break
-                eff_sz = 12 if rem_ms < 580.0 else w2_chunk_sz
-                chunk_idxs = need_wave2[c_start : c_start + eff_sz]
-                c_start += eff_sz
-                if hasattr(self.ocr, "read_short_names_batch_precise"):
-                    w2_queries = [(valid_cells[i][1], valid_cells[i][0].cols, valid_cells[i][0].rows) for i in chunk_idxs]
-                    w2_texts = self.ocr.read_short_names_batch_precise(w2_queries, enhanced=False, chunk_size=eff_sz)
-                else:
-                    w2_texts = [
-                        self.ocr.read_short_name_precise(
-                            valid_cells[i][1], cols=valid_cells[i][0].cols, rows=valid_cells[i][0].rows
-                        )
-                        if hasattr(self.ocr, "read_short_name_precise")
-                        else ("", 0.0)
-                        for i in chunk_idxs
-                    ]
-                for idx_i, (det_text, det_conf) in zip(chunk_idxs, w2_texts, strict=True):
-                    wave2_processed.add(idx_i)
-                    cell, crop = valid_cells[idx_i]
-                    vc = merged_cands[idx_i]
-                    qemb = q_embs_list[idx_i]
-                    cur = results[idx_i]
-                    cur_is_valid = cur.item is not None and not cur.is_low_confidence
-                    best_rec = cur
-                    if det_text:
-                        det_fused = self._fuse_visual_and_shortname(
-                            cell=cell,
-                            bgr_crop=crop,
-                            visual_cands=vc,
-                            ocr_text=det_text,
-                            ocr_conf=det_conf,
-                            q_embs=qemb,
-                            icon_index=icon_index,
-                            deep_index=deep_index,
-                        )
-                        # 若 DBNet 读出更完整的真简称（如 SP -> SPP），即使置信度相近也允许精准升级
-                        is_longer_upgrade = (
-                            det_fused is not None
-                            and not det_fused.is_low_confidence
-                            and det_fused.item is not None
-                            and len(normalize_text(det_text)) > len(normalize_text(cur.ocr_text))
-                            and det_conf >= 0.85
-                        )
-                        if det_fused is not None and (
-                            det_fused.matched_via in ("slot_blocked", "ambiguous_twin")
-                            or not cur_is_valid
-                            or (
-                                cur.item is not None
-                                and cur.item.best_price == 0
-                                and det_fused.item is not None
-                                and det_fused.item.best_price > 0
-                            )
-                            or is_longer_upgrade
-                            or (not det_fused.is_low_confidence and det_fused.confidence > cur.confidence)
-                        ):
-                            best_rec = det_fused
-                        elif not cur_is_valid and cur.matched_via not in ("slot_blocked", "ambiguous_twin"):
-                            # 仅在原本未确认时才回落纯视觉，绝不允许 Wave 2 覆盖已确认的有效 Wave 1 命中（修复 7 颗 F-1 被抹杀！）
-                            best_rec = self._fallback_visual_decision(
-                                cell=cell,
-                                visual_cands=vc,
-                                ocr_text=det_text or wave1_ocr_cache[idx_i][0],
-                                ocr_conf=det_conf,
-                            )
-                    elif not cur_is_valid and cur.matched_via not in ("slot_blocked", "ambiguous_twin"):
-                        # Wave 2 DBNet 返回空文本时，绝不放任低置信 Wave 1 噪字误杀清晰视觉命中
-                        w1_t, w1_c = wave1_ocr_cache[idx_i]
-                        best_rec = self._fallback_visual_decision(
-                            cell=cell,
-                            visual_cands=vc,
-                            ocr_text=w1_t if w1_c >= 0.72 else "",
-                            ocr_conf=w1_c if w1_c >= 0.72 else 0.0,
-                        )
-                    results[idx_i] = best_rec
-                    if (
-                        (best_rec.item is None or best_rec.is_low_confidence)
-                        and best_rec.matched_via not in ("slot_blocked", "ambiguous_twin")
-                    ):
-                        need_wave3.append(idx_i)
-        stage_ms["wave2"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
-
-        # 显式预留 ~240ms 给堆叠数量读取（优先于 Wave 3 执行，彻底消除 beg_11 24 格弹药被预算截断成 stk=1！）
+        # 优先在 Wave 2 之前为 Wave 1/Post-Deep 已确认的可堆叠物品（现金/弹药）读取堆叠数（~35-55ms），
+        # 彻底杜绝 Wave 2 耗时波动榨干预算导致 stack_budget_cut 掉回 stack=1！
         t_stage = time.perf_counter()
         stack_priority_indices = [
             idx_i
@@ -1066,7 +1018,6 @@ class HybridVisionPipeline:
             and rec.item.stack_max_size > 1
             and rec.stack_count <= 1
         ]
-        # 现金 (max_stack >= 1000) 最高优先级，随后按单价降序读取弹药堆叠
         stack_priority_indices.sort(
             key=lambda i: (
                 0 if results[i].item.stack_max_size >= 1000 else 1,
@@ -1095,17 +1046,187 @@ class HybridVisionPipeline:
                     rec.stack_count = stk_val
         stage_ms["stack"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
-        # Wave 3：分块拼图 CLAHE+锐化+宽格最右角增强精读（严守 360ms 余量防止单块 ~270ms 压线超预算！）
+        # Wave 2：高吞吐自适应分块拼图 DBNet det+rec（充裕时 16 格单次批处理免重复 CNN 固定开销，低余量缩块并在 520ms 处硬截断守 <3s！）
+        t_stage = time.perf_counter()
+        need_wave2.sort(
+            key=lambda i: (
+                0 if (merged_cands[i] and merged_cands[i][0].has_visual_twin) else 1,
+                -(merged_cands[i][0].score if merged_cands[i] else 0.0),
+            )
+        )
+        wave2_processed: set[int] = set()
+        need_wave3: list[int] = []
+        w2_chunk_sz = 16
+        if need_wave2 and self.ocr.enabled:
+            c_start = 0
+            while c_start < len(need_wave2):
+                rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
+                if rem_ms <= 520.0:
+                    circuit_breakers["w2_budget_cut"] = len(need_wave2) - c_start
+                    break
+                eff_sz = 6 if rem_ms < 680.0 else (10 if rem_ms < 920.0 else w2_chunk_sz)
+                chunk_idxs = need_wave2[c_start : c_start + eff_sz]
+                c_start += eff_sz
+                if hasattr(self.ocr, "read_short_names_batch_precise"):
+                    w2_queries = [(valid_cells[i][1], valid_cells[i][0].cols, valid_cells[i][0].rows) for i in chunk_idxs]
+                    w2_texts = self.ocr.read_short_names_batch_precise(w2_queries, enhanced=False, chunk_size=eff_sz)
+                else:
+                    w2_texts = [
+                        self.ocr.read_short_name_precise(
+                            valid_cells[i][1], cols=valid_cells[i][0].cols, rows=valid_cells[i][0].rows
+                        )
+                        if hasattr(self.ocr, "read_short_name_precise")
+                        else ("", 0.0)
+                        for i in chunk_idxs
+                    ]
+                for idx_i, (det_text, det_conf) in zip(chunk_idxs, w2_texts, strict=True):
+                    wave2_processed.add(idx_i)
+                    cell, crop = valid_cells[idx_i]
+                    vc = merged_cands[idx_i]
+                    qemb = q_embs_list[idx_i]
+                    cur = results[idx_i]
+                    cur_is_valid = cur.item is not None and not cur.is_low_confidence
+                    best_rec = cur
+                    if det_text:
+                        # 若 Wave 1 已由 CTC 证实当前文本存在单字符高价差歧义，Wave 2 读出相同文本且无 rec_probs 时绝不解禁！
+                        if (
+                            cur.matched_via == "ctc_ambiguous"
+                            and normalize_text(det_text) == normalize_text(cur.ocr_text)
+                        ):
+                            results[idx_i] = cur
+                            continue
+                        det_fused = self._fuse_visual_and_shortname(
+                            cell=cell,
+                            bgr_crop=crop,
+                            visual_cands=vc,
+                            ocr_text=det_text,
+                            ocr_conf=det_conf,
+                            q_embs=qemb,
+                            icon_index=icon_index,
+                            deep_index=deep_index,
+                        )
+                        # 若 DBNet 读出更完整的真简称（如 SP -> SPP），即使置信度相近也允许精准升级
+                        is_longer_upgrade = (
+                            det_fused is not None
+                            and not det_fused.is_low_confidence
+                            and det_fused.item is not None
+                            and len(normalize_text(det_text)) > len(normalize_text(cur.ocr_text))
+                            and det_conf >= 0.85
+                        )
+                        allow_ctc_override = (
+                            cur.matched_via != "ctc_ambiguous"
+                            or (
+                                normalize_text(det_text) != normalize_text(cur.ocr_text)
+                                and det_conf >= 0.90
+                            )
+                        )
+                        if (
+                            det_fused is not None
+                            and allow_ctc_override
+                            and (
+                                det_fused.matched_via in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous")
+                                or not cur_is_valid
+                                or (
+                                    cur.item is not None
+                                    and cur.item.best_price == 0
+                                    and det_fused.item is not None
+                                    and det_fused.item.best_price > 0
+                                )
+                                or is_longer_upgrade
+                                or (not det_fused.is_low_confidence and det_fused.confidence > cur.confidence)
+                            )
+                        ):
+                            best_rec = det_fused
+                        elif not cur_is_valid and cur.matched_via not in (
+                            "slot_blocked",
+                            "ambiguous_twin",
+                            "ctc_ambiguous",
+                        ):
+                            # 仅在原本未确认时才回落纯视觉，绝不允许 Wave 2 覆盖已确认的有效 Wave 1 命中
+                            best_rec = self._fallback_visual_decision(
+                                cell=cell,
+                                visual_cands=vc,
+                                ocr_text=det_text or wave1_ocr_cache[idx_i][0],
+                                ocr_conf=det_conf,
+                            )
+                    elif not cur_is_valid and cur.matched_via not in (
+                        "slot_blocked",
+                        "ambiguous_twin",
+                        "ctc_ambiguous",
+                    ):
+                        # Wave 2 DBNet 返回空文本时，绝不放任低置信 Wave 1 噪字误杀清晰视觉命中
+                        w1_t, w1_c, _w1_p = wave1_ocr_cache[idx_i]
+                        best_rec = self._fallback_visual_decision(
+                            cell=cell,
+                            visual_cands=vc,
+                            ocr_text=w1_t if w1_c >= 0.72 else "",
+                            ocr_conf=w1_c if w1_c >= 0.72 else 0.0,
+                        )
+                    results[idx_i] = best_rec
+                    if (
+                        (best_rec.item is None or best_rec.is_low_confidence)
+                        and best_rec.matched_via not in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous")
+                    ):
+                        need_wave3.append(idx_i)
+        stage_ms["wave2"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
+
+        # Wave 2 新发现的可堆叠格补读（复用同格缓存，已在 Wave 2 前读过的格 0ms 跳过）
+        t_stage = time.perf_counter()
+        stack_post_w2 = [
+            idx_i
+            for idx_i, rec in enumerate(results)
+            if rec.item is not None
+            and (not rec.is_low_confidence)
+            and rec.item.stack_max_size > 1
+            and rec.stack_count <= 1
+        ]
+        stack_post_w2.sort(
+            key=lambda i: (
+                0 if results[i].item.stack_max_size >= 1000 else 1,
+                -results[i].item.best_price,
+            )
+        )
+        if stack_post_w2 and self.ocr.enabled:
+            for pos_s, idx_i in enumerate(stack_post_w2):
+                if (time.perf_counter() - t0) * 1000.0 >= budget_ms - 60.0:
+                    circuit_breakers["stack_budget_cut"] = circuit_breakers.get("stack_budget_cut", 0) + (
+                        len(stack_post_w2) - pos_s
+                    )
+                    break
+                rec = results[idx_i]
+                c_box = valid_cells[idx_i][0]
+                s_key = (c_box.x, c_box.y, c_box.w, c_box.h)
+                cached_stk = self._active_stack_cache.get(s_key)
+                if cached_stk is not None and 1 <= cached_stk <= rec.item.stack_max_size:
+                    rec.stack_count = cached_stk
+                else:
+                    stk_crop = self._prepare_stack_crop(
+                        bgr_frame, c_box, valid_cells[idx_i][1], rec.item.stack_max_size
+                    )
+                    stk_val = self.ocr.read_stack_count(
+                        stk_crop, max_stack=rec.item.stack_max_size
+                    )
+                    self._active_stack_cache[s_key] = stk_val
+                    rec.stack_count = stk_val
+        stage_ms["stack"] = round(
+            stage_ms.get("stack", 0.0) + (time.perf_counter() - t_stage) * 1000.0, 2
+        )
+
+        # Wave 3：自适应分块拼图 CLAHE+锐化增强精读（余量 <= 620ms 硬截断，杜绝末块冲破 3.0s SLA！）
         t_stage = time.perf_counter()
         if need_wave3 and self.ocr.enabled:
-            for c_start in range(0, len(need_wave3), w2_chunk_sz):
-                if (time.perf_counter() - t0) * 1000.0 >= budget_ms - 360.0:
+            c_start = 0
+            while c_start < len(need_wave3):
+                rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
+                if rem_ms <= 620.0:
                     circuit_breakers["w3_budget_cut"] = len(need_wave3) - c_start
                     break
-                chunk_idxs = need_wave3[c_start : c_start + w2_chunk_sz]
+                eff_w3_sz = 8 if rem_ms < 950.0 else 12
+                chunk_idxs = need_wave3[c_start : c_start + eff_w3_sz]
+                c_start += eff_w3_sz
                 if hasattr(self.ocr, "read_short_names_batch_precise"):
                     w3_queries = [(valid_cells[i][1], valid_cells[i][0].cols, valid_cells[i][0].rows) for i in chunk_idxs]
-                    w3_texts = self.ocr.read_short_names_batch_precise(w3_queries, enhanced=True, chunk_size=w2_chunk_sz)
+                    w3_texts = self.ocr.read_short_names_batch_precise(w3_queries, enhanced=True, chunk_size=eff_w3_sz)
                 else:
                     w3_texts = [
                         self.ocr.read_short_name_enhanced(
@@ -1117,6 +1238,12 @@ class HybridVisionPipeline:
                     ]
                 for idx_i, (enh_text, enh_conf) in zip(chunk_idxs, w3_texts, strict=True):
                     if not enh_text:
+                        continue
+                    cur = results[idx_i]
+                    if (
+                        cur.matched_via == "ctc_ambiguous"
+                        and normalize_text(enh_text) == normalize_text(cur.ocr_text)
+                    ):
                         continue
                     cell, crop = valid_cells[idx_i]
                     vc = merged_cands[idx_i]
@@ -1131,7 +1258,6 @@ class HybridVisionPipeline:
                         icon_index=icon_index,
                         deep_index=deep_index,
                     )
-                    cur = results[idx_i]
                     if enh_fused is not None and (
                         cur.item is None
                         or (not enh_fused.is_low_confidence and cur.is_low_confidence)
@@ -1148,6 +1274,7 @@ class HybridVisionPipeline:
                 if (cur.item is None or cur.is_low_confidence) and cur.matched_via not in (
                     "slot_blocked",
                     "ambiguous_twin",
+                    "ctc_ambiguous",
                 ):
                     fb = self._fallback_visual_decision(
                         cell=valid_cells[idx_i][0],
@@ -1258,30 +1385,44 @@ class HybridVisionPipeline:
             results.append(r_rec)
             valid_cells.append((r_rec.cell, r_crop))
 
-        # 读取所有已确认可堆叠物品（子弹/现金）的精确堆叠数量（复用同格缓存省去 ~65ms 重复推理）
-        for idx_i, rec in enumerate(results):
+        # 读取所有已确认可堆叠物品（子弹/现金）的精确堆叠数量（复用同格缓存省去 ~65ms 重复推理）：
+        # 现金堆叠（stack_max_size >= 1000，单帧仅 0~3 格，影响可达数百万卢布）最高优先级放行，避免被预算尾差截断为 stack=1 酿成 P0！
+        stack_order = sorted(
+            range(len(results)),
+            key=lambda i: (
+                0
+                if (results[i].item is not None and results[i].item.stack_max_size >= 1000)
+                else 1
+            ),
+        )
+        for idx_i in stack_order:
+            rec = results[idx_i]
             if (
-                rec.item is not None
-                and (not rec.is_low_confidence)
-                and rec.item.stack_max_size > 1
-                and rec.stack_count <= 1
-                and self.ocr.enabled
-                and (time.perf_counter() - t0) * 1000.0 < (budget_ms - 25.0)
+                rec.item is None
+                or rec.is_low_confidence
+                or rec.item.stack_max_size <= 1
+                or rec.stack_count > 1
+                or not self.ocr.enabled
             ):
-                c_box = valid_cells[idx_i][0]
-                s_key = (c_box.x, c_box.y, c_box.w, c_box.h)
-                cached_stk = self._active_stack_cache.get(s_key)
-                if cached_stk is not None and 1 <= cached_stk <= rec.item.stack_max_size:
-                    rec.stack_count = cached_stk
-                else:
-                    stk_crop = self._prepare_stack_crop(
-                        bgr_frame, c_box, valid_cells[idx_i][1], rec.item.stack_max_size
-                    )
-                    stk_val = self.ocr.read_stack_count(
-                        stk_crop, max_stack=rec.item.stack_max_size
-                    )
-                    self._active_stack_cache[s_key] = stk_val
-                    rec.stack_count = stk_val
+                continue
+            is_curr = rec.item.stack_max_size >= 1000
+            stack_deadline_ms = budget_ms if is_curr else (budget_ms - 30.0)
+            if (time.perf_counter() - t0) * 1000.0 >= stack_deadline_ms:
+                continue
+            c_box = valid_cells[idx_i][0]
+            s_key = (c_box.x, c_box.y, c_box.w, c_box.h)
+            cached_stk = self._active_stack_cache.get(s_key)
+            if cached_stk is not None and 1 <= cached_stk <= rec.item.stack_max_size:
+                rec.stack_count = cached_stk
+            else:
+                stk_crop = self._prepare_stack_crop(
+                    bgr_frame, c_box, valid_cells[idx_i][1], rec.item.stack_max_size
+                )
+                stk_val = self.ocr.read_stack_count(
+                    stk_crop, max_stack=rec.item.stack_max_size
+                )
+                self._active_stack_cache[s_key] = stk_val
+                rec.stack_count = stk_val
 
         final_results: list[RecognitionResult] = results
         if inspect_results:
@@ -1299,6 +1440,8 @@ class HybridVisionPipeline:
             )
 
         stage_ms["post_split"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
+        stage_ms["ctc"] = round(self._active_ctc_ms, 2)
+        stage_ms["lab"] = round(self._active_lab_ms, 2)
 
         tags: list[OverlayTag] = []
         for rec in final_results:
@@ -1649,9 +1792,12 @@ class HybridVisionPipeline:
         # 仅当快速路径置信度不足、过短、命中 0₽ 非安全箱克隆或未命中高置信度词库项时，才升级 DBNet det+rec 精读！
         ocr_text = ""
         ocr_conf = 0.0
+        rec_probs: np.ndarray | None = None
         did_ocr = False
         did_det = False
         if allow_ocr and self.ocr.enabled:
+            if hasattr(self.ocr, "pop_last_rec_probs"):
+                self.ocr.pop_last_rec_probs()
             try:
                 ocr_text, ocr_conf = self.ocr.read_short_name(
                     bgr_crop,
@@ -1664,6 +1810,9 @@ class HybridVisionPipeline:
                 ocr_text, ocr_conf = self.ocr.read_short_name(
                     bgr_crop, cols=cell.cols, rows=cell.rows
                 )
+            if hasattr(self.ocr, "pop_last_rec_probs"):
+                rec_probs = self.ocr.pop_last_rec_probs()
+            self._last_cell_rec_probs = rec_probs
             did_ocr = True
             fused: RecognitionResult | None = None
             if ocr_text:
@@ -1676,6 +1825,7 @@ class HybridVisionPipeline:
                     q_embs=q_embs,
                     icon_index=icon_index,
                     deep_index=deep_index,
+                    rec_probs=rec_probs,
                 )
                 norm_ocr = normalize_text(ocr_text)
                 has_cjk_fast = any("\u4e00" <= ch <= "\u9fff" for ch in norm_ocr)
@@ -1706,7 +1856,7 @@ class HybridVisionPipeline:
                         if (
                             fused is not None
                             and (
-                                fused.matched_via in ("slot_blocked", "ambiguous_twin")
+                                fused.matched_via in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous")
                                 or (fused.item is not None and fused.item.best_price < 100_000)
                             )
                         )
@@ -1738,12 +1888,21 @@ class HybridVisionPipeline:
                         icon_index=icon_index,
                         deep_index=deep_index,
                     )
-                    if det_fused is not None and (
-                        det_fused.matched_via in ("slot_blocked", "ambiguous_twin")
-                        or fused is None
-                        or (fused.item is not None and fused.item.best_price == 0 and det_fused.item is not None and det_fused.item.best_price > 0)
-                        or (not det_fused.is_low_confidence and fused.is_low_confidence)
-                        or det_fused.confidence > fused.confidence
+                    allow_ctc_ovr = (
+                        fused is None
+                        or fused.matched_via != "ctc_ambiguous"
+                        or (normalize_text(det_text) != normalize_text(ocr_text) and det_conf >= 0.90)
+                    )
+                    if (
+                        det_fused is not None
+                        and allow_ctc_ovr
+                        and (
+                            det_fused.matched_via in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous")
+                            or fused is None
+                            or (fused.item is not None and fused.item.best_price == 0 and det_fused.item is not None and det_fused.item.best_price > 0)
+                            or (not det_fused.is_low_confidence and fused.is_low_confidence)
+                            or det_fused.confidence > fused.confidence
+                        )
                     ):
                         fused = det_fused
                     if det_conf >= ocr_conf:
@@ -1754,7 +1913,7 @@ class HybridVisionPipeline:
                 allow_enhanced_ocr
                 and (not skip_det_for_dogtag)
                 and (fused is None or fused.is_low_confidence)
-                and (fused is None or fused.matched_via not in ("slot_blocked", "ambiguous_twin"))
+                and (fused is None or fused.matched_via not in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous"))
                 and hasattr(self.ocr, "read_short_name_enhanced")
             ):
                 enh_text, enh_conf = self.ocr.read_short_name_enhanced(
@@ -1905,14 +2064,20 @@ class HybridVisionPipeline:
 
     @staticmethod
     def _sample_crop_bg_lab_raw(bgr_crop: np.ndarray) -> tuple[float, float, float] | None:
-        """从格子左缘与左下缘内缩 2..6px 采样纯净暗部格底，返回未校正的 CIE Lab (L, a, b)。"""
+        """从避开 3px 投保橙框、左上快捷键与左下耐久区的格内暗部采样未校正 CIE Lab (L, a, b)。"""
         if bgr_crop is None or bgr_crop.size == 0:
             return None
         ch, cw = bgr_crop.shape[:2]
         if ch < 16 or cw < 16:
             return None
-        left_strip = bgr_crop[4 : max(5, ch - 4), 2 : min(cw - 2, 6)].reshape(-1, 3)
-        bot_strip = bgr_crop[max(2, ch - 6) : ch - 2, 3 : max(4, cw // 2)].reshape(-1, 3)
+        y_lo = min(ch - 2, max(4, int(round(ch * 0.26))))
+        y_hi = max(y_lo + 1, min(ch - 4, int(round(ch * 0.74))))
+        x_l0 = min(cw - 3, 4)
+        x_l1 = min(cw - 2, max(x_l0 + 1, 8))
+        left_strip = bgr_crop[y_lo:y_hi, x_l0:x_l1].reshape(-1, 3)
+        x_m0 = min(cw - 3, max(4, int(round(cw * 0.44))))
+        x_m1 = min(cw - 2, max(x_m0 + 1, int(round(cw * 0.62))))
+        bot_strip = bgr_crop[max(4, ch - 8) : max(5, ch - 4), x_m0:x_m1].reshape(-1, 3)
         if left_strip.size == 0 and bot_strip.size == 0:
             return None
         pix = (
@@ -1920,12 +2085,12 @@ class HybridVisionPipeline:
             if (left_strip.size > 0 and bot_strip.size > 0)
             else (left_strip if left_strip.size > 0 else bot_strip)
         )
-        if pix.shape[0] < 8:
+        if pix.shape[0] < 6:
             return None
         lum = pix.mean(axis=1)
-        cutoff = float(np.percentile(lum, 60.0))
+        cutoff = float(np.percentile(lum, 55.0))
         dark = pix[lum <= cutoff]
-        if dark.shape[0] < 4:
+        if dark.shape[0] < 3:
             dark = pix
         med_bgr = np.median(dark, axis=0).astype(np.uint8).reshape(1, 1, 3)
         med_lab = cv2.cvtColor(med_bgr, cv2.COLOR_BGR2LAB).reshape(3)
@@ -1935,32 +2100,73 @@ class HybridVisionPipeline:
         self,
         bgr_frame: np.ndarray,
         cells: list[GridCellBox],
-    ) -> tuple[float, float]:
-        """利用帧内低饱和度格底像素估算全局色偏 (da, db)，为 ReShade / 显示器白平衡提供中性锚点（< 0.4ms）。"""
+    ) -> tuple[float, float, float]:
+        """利用帧内真实中性底格与暗底画布交叉核验全局明度与色偏 (dL, da, db)，绝不被大面积蓝/黄底物品劫持！"""
         if bgr_frame is None or bgr_frame.size == 0 or not cells:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
         fh, fw = bgr_frame.shape[:2]
-        neutral_a: list[float] = []
-        neutral_b: list[float] = []
-        step = max(1, len(cells) // 36)
-        for c in cells[::step][:36]:
+        samples: list[tuple[float, float, float]] = []
+        step = max(1, len(cells) // 40)
+        for c in cells[::step][:40]:
             x0, y0 = max(0, c.x), max(0, c.y)
             x1, y1 = min(fw, c.x + c.w), min(fh, c.y + c.h)
             if x1 - x0 < 20 or y1 - y0 < 20:
                 continue
             lab = self._sample_crop_bg_lab_raw(bgr_frame[y0:y1, x0:x1])
-            if lab is None:
-                continue
-            _l, a, b = lab
-            # 仅采集中性灰/默认底色格（距中性点 (127, 127) 较近），避免被大面积黄/紫/蓝底格拉偏
-            if abs(a - 127.0) <= 6.5 and abs(b - 127.0) <= 6.5:
-                neutral_a.append(a)
-                neutral_b.append(b)
-        if len(neutral_a) < 4:
-            return 0.0, 0.0
-        da = float(np.median(neutral_a)) - 127.0
-        db = float(np.median(neutral_b)) - 127.0
-        return float(np.clip(da, -8.0, 8.0)), float(np.clip(db, -8.0, 8.0))
+            if lab is not None:
+                samples.append(lab)
+        if len(samples) < 4:
+            return 0.0, 0.0, 0.0
+        arr = np.asarray(samples, dtype=np.float32)
+
+        # 1) 若帧内本身已有 >=4 个标准中性灰/默认格落在 (127, 127) ± 3.5 内，说明当前帧无明显全局色偏，
+        #    直接仅用中性格估算，严防大面积蓝底配件或黄底弹药把中位数拉偏至 ±8..±14！
+        near_neutral = arr[(np.abs(arr[:, 1] - 127.0) <= 3.5) & (np.abs(arr[:, 2] - 127.0) <= 3.5)]
+        if near_neutral.shape[0] >= 4:
+            da = float(np.clip(float(np.median(near_neutral[:, 1])) - 127.0, -4.0, 4.0))
+            db = float(np.clip(float(np.median(near_neutral[:, 2])) - 127.0, -4.0, 4.0))
+            med_l = float(np.median(near_neutral[:, 0]))
+            dl = (
+                float(np.clip(med_l - 48.0, 0.0, 24.0))
+                if med_l > 56.0
+                else (float(np.clip(med_l - 24.0, -20.0, 0.0)) if med_l < 16.0 else 0.0)
+            )
+            return dl, da, db
+
+        # 2) 当中性点附近不足 4 格时，用整帧暗部 UI 画布像素交叉核验是否真为全局 ReShade/PostFX 色偏：
+        #    若整帧暗部画布仍停留在中性 (127, 127) ± 3.5，说明只是满仓黄/蓝底物品而非全局色偏，返回 (0,0,0)！
+        thumb = cv2.resize(bgr_frame, (96, 54), interpolation=cv2.INTER_AREA)
+        thumb_lab = cv2.cvtColor(thumb, cv2.COLOR_BGR2LAB).astype(np.float32).reshape(-1, 3)
+        dark_canvas = thumb_lab[(thumb_lab[:, 0] >= 6.0) & (thumb_lab[:, 0] <= 78.0)]
+        if dark_canvas.shape[0] >= 32:
+            c_med_a = float(np.median(dark_canvas[:, 1]))
+            c_med_b = float(np.median(dark_canvas[:, 2]))
+            if abs(c_med_a - 127.0) <= 3.5 and abs(c_med_b - 127.0) <= 3.5:
+                return 0.0, 0.0, 0.0
+
+        # 3) 确认全局 PostFX/ReShade 偏移：取距离中性点最近的一半格底聚簇估算全局 (dL, da, db)
+        chroma_dist = np.hypot(arr[:, 1] - 127.0, arr[:, 2] - 127.0)
+        low_c = arr[np.argsort(chroma_dist)[: max(4, len(arr) // 2)]]
+        med_a = float(np.median(low_c[:, 1]))
+        med_b = float(np.median(low_c[:, 2]))
+        inliers = low_c[
+            (np.abs(low_c[:, 1] - med_a) <= 5.5)
+            & (np.abs(low_c[:, 2] - med_b) <= 5.5)
+            & (np.abs(low_c[:, 1] - 127.0) <= 18.0)
+            & (np.abs(low_c[:, 2] - 127.0) <= 18.0)
+        ]
+        if inliers.shape[0] < 4:
+            return 0.0, 0.0, 0.0
+        da = float(np.clip(float(np.median(inliers[:, 1])) - 127.0, -14.0, 14.0))
+        db = float(np.clip(float(np.median(inliers[:, 2])) - 127.0, -14.0, 14.0))
+        med_l = float(np.median(inliers[:, 0]))
+        if med_l > 56.0:
+            dl = float(np.clip(med_l - 48.0, 0.0, 24.0))
+        elif med_l < 16.0:
+            dl = float(np.clip(med_l - 24.0, -20.0, 0.0))
+        else:
+            dl = 0.0
+        return dl, da, db
 
     def _extract_cell_bg_lab(
         self,
@@ -1975,8 +2181,8 @@ class HybridVisionPipeline:
         if raw is None:
             self._active_crop_bg_cache[key] = None
             return None
-        wb_da, wb_db = self._active_frame_wb_lab
-        res = (raw[0], raw[1] - 0.5 * wb_da, raw[2] - 0.5 * wb_db)
+        wb_dl, wb_da, wb_db = self._active_frame_wb_lab
+        res = (raw[0] - 0.5 * wb_dl, raw[1] - 0.65 * wb_da, raw[2] - 0.65 * wb_db)
         self._active_crop_bg_cache[key] = res
         return res
 
@@ -2086,9 +2292,24 @@ class HybridVisionPipeline:
         if not expanded_exact:
             return None
 
-        # 按需计算单格 DINOv2 跨尺寸特征与格底 Lab（仅对极少数贴底截半格触发，< 3ms）
+        # 按需计算单格 DINOv2 跨尺寸特征与格底 Lab（仅对极少数贴底截半格触发；预算紧张时跳过单格同步推理）
         q_vec: np.ndarray | None = q_embs[0] if (q_embs is not None and q_embs[0] is not None) else None
-        if q_vec is None and d_idx is not None and d_idx.enabled and bgr_crop is not None and bgr_crop.size > 0:
+        q_vec_rot: np.ndarray | None = (
+            q_embs[1] if (q_embs is not None and len(q_embs) >= 2 and q_embs[1] is not None) else None
+        )
+        has_embed_budget = (
+            self._active_budget_deadline_ts <= 0.0
+            or (self._active_budget_deadline_ts - time.perf_counter()) >= 0.70
+        )
+        if (
+            q_vec is None
+            and has_embed_budget
+            and (not same_dim_exact)
+            and d_idx is not None
+            and d_idx.enabled
+            and bgr_crop is not None
+            and bgr_crop.size > 0
+        ):
             vecs = d_idx.embed_bgr_crops([bgr_crop])
             if vecs is not None and len(vecs) > 0:
                 q_vec = vecs[0]
@@ -2099,6 +2320,13 @@ class HybridVisionPipeline:
         deep_scores: dict[str, float] = {}
         if q_vec is not None and d_idx is not None and d_idx.enabled:
             deep_scores = d_idx.score_any_uids_from_vec(q_vec, exp_uids + same_uids)
+            if q_vec_rot is not None:
+                rot_uids = [it.uid for it in expanded_exact if it.width > it.height]
+                if rot_uids:
+                    rot_scores = d_idx.score_any_uids_from_vec(q_vec_rot, rot_uids)
+                    for ru, rsc in rot_scores.items():
+                        if rsc > deep_scores.get(ru, -1.0):
+                            deep_scores[ru] = rsc
 
         def _score_cand(it: ItemRecord) -> tuple[float, float, float]:
             d_sc = float(deep_scores.get(it.uid, 0.0))
@@ -2114,18 +2342,27 @@ class HybridVisionPipeline:
         top_it, top_comb, top_deep, _top_bg = exp_scored[0]
         sec_comb = exp_scored[1][1] if len(exp_scored) >= 2 else -1.0
         margin = top_comb - sec_comb
+        min_fused_conf = float(self.cfg.vision.fused_confidence)
 
         if not same_dim_exact:
+            # 若当前格物理未截短且同尺寸视觉已有极强命中，宁可回落常规融合也不误判为滚动截半格！
+            strong_intact_same_vis = (
+                cell.h >= int(round(cell.w * 0.88))
+                and max(visual_score_map.values(), default=0.0) >= 0.72
+            )
+            if strong_intact_same_vis and (q_vec is None or top_deep < 0.45):
+                return None
             # 分支 A：同尺寸无严格精确简称命中 -> 绝不允许落入同尺寸低分前缀误标！
             if len(exp_scored) == 1:
                 if (top_it.best_price < 100_000 or ocr_conf >= 0.90) and (
                     q_vec is None or top_deep >= 0.34
                 ):
+                    conf_a = min(0.90, max(0.76, 0.62 + 0.30 * max(top_deep, 0.55)))
                     return RecognitionResult(
                         cell=cell,
                         item=top_it,
-                        confidence=min(0.90, max(0.76, 0.62 + 0.30 * max(top_deep, 0.55))),
-                        is_low_confidence=False,
+                        confidence=conf_a,
+                        is_low_confidence=conf_a < min_fused_conf,
                         matched_via="icon+ocr",
                         ocr_text=ocr_text,
                         ocr_conf=ocr_conf,
@@ -2138,11 +2375,12 @@ class HybridVisionPipeline:
                 if (q_vec is not None and top_deep >= 0.48 and margin >= 0.06) or (
                     price_tight and (q_vec is None or top_deep >= 0.40)
                 ):
+                    conf_m = min(0.89, max(0.75, 0.58 + 0.34 * max(top_deep, 0.50)))
                     return RecognitionResult(
                         cell=cell,
                         item=top_it,
-                        confidence=min(0.89, max(0.75, 0.58 + 0.34 * max(top_deep, 0.50))),
-                        is_low_confidence=False,
+                        confidence=conf_m,
+                        is_low_confidence=conf_m < min_fused_conf,
                         matched_via="icon+ocr",
                         ocr_text=ocr_text,
                         ocr_conf=ocr_conf,
@@ -2169,16 +2407,90 @@ class HybridVisionPipeline:
             and top_comb >= same_best_comb + 0.14
             and (len(exp_scored) == 1 or margin >= 0.06)
         ):
+            conf_b = min(0.88, max(0.76, 0.56 + 0.35 * top_deep))
             return RecognitionResult(
                 cell=cell,
                 item=top_it,
-                confidence=min(0.88, max(0.76, 0.56 + 0.35 * top_deep)),
-                is_low_confidence=False,
+                confidence=conf_b,
+                is_low_confidence=conf_b < min_fused_conf,
                 matched_via="icon+ocr",
                 ocr_text=ocr_text,
                 ocr_conf=ocr_conf,
             )
         return None
+
+    def _get_ctc_scorer(self) -> HybridCtcScorer | None:
+        """懒加载混合闭集 CTC 似然打分器（绑定 DB 快照 ID，模式切换或物价热更新后自动重建）。"""
+        if not self.enable_ctc:
+            return None
+        cur_snap_id = id(getattr(self.db, "_snap", self.db))
+        if self._ctc_scorer is not None and (
+            self._ctc_db_snap_id == cur_snap_id or self._ctc_db_snap_id == -1
+        ):
+            self._ctc_db_snap_id = cur_snap_id
+            return self._ctc_scorer
+        if not self.ocr.enabled:
+            return None
+        if self._ctc_init_attempted and self._ctc_db_snap_id == cur_snap_id:
+            return None
+        self._ctc_db_snap_id = cur_snap_id
+        self._ctc_init_attempted = True
+        if not hasattr(self.ocr, "get_rec_vocab"):
+            return None
+        vocab = self.ocr.get_rec_vocab()
+        if not vocab:
+            return None
+        try:
+            self._ctc_scorer = HybridCtcScorer(db=self.db, ocr_vocab=vocab)
+            logger.info(
+                "混合闭集 CTC 打分器初始化完成 (sliced_vocab=%d/%d)",
+                self._ctc_scorer.vocab_slice_size,
+                len(vocab),
+            )
+        except Exception as exc:
+            logger.warning("混合闭集 CTC 打分器初始化失败，跳过闭集打分: %s", exc)
+            self._ctc_scorer = None
+        return self._ctc_scorer
+
+    def _should_run_ctc_scoring(
+        self,
+        cell: GridCellBox,
+        visual_cands: list[VisualCandidate],
+        ocr_text: str,
+        ocr_conf: float,
+        matches: list[tuple[ItemRecord, float]] | None = None,
+    ) -> bool:
+        """精准触发闭集 CTC 打分：覆盖低置信、视觉孪生、钥匙/弹药、非精确模糊匹配及近分歧义格，跳过高置信明确配件节省算力。"""
+        if ocr_conf < 0.92:
+            return True
+        if not visual_cands:
+            return True
+        top1 = visual_cands[0]
+        if top1.has_visual_twin or top1.score < 0.72:
+            return True
+        if len(visual_cands) >= 2 and (top1.score - visual_cands[1].score) < 0.05:
+            return True
+        for vc_i in visual_cands[:3]:
+            it_v = self.db.get(vc_i.uid)
+            if it_v is not None and any(t in ("keys", "ammo", "ammoBox") for t in it_v.tags):
+                return True
+        if matches:
+            if matches[0][1] < 98.0:
+                return True
+            top_sc = matches[0][1]
+            distinct_sns = {
+                normalize_text(it.short_name)
+                for it, sc in matches[:6]
+                if sc >= top_sc - 18.0
+            }
+            if len(distinct_sns) >= 2:
+                return True
+            if any(
+                any(t in ("keys", "ammo", "ammoBox") for t in it.tags)
+                for it, _sc in matches[:4]
+            ):
+                return True
+        return False
 
     def _fuse_visual_and_shortname(
         self,
@@ -2190,6 +2502,7 @@ class HybridVisionPipeline:
         q_embs: tuple[np.ndarray, np.ndarray | None, np.ndarray | None] | None = None,
         icon_index: IconIndex | None = None,
         deep_index: DeepVisualIndex | None = None,
+        rec_probs: np.ndarray | None = None,
     ) -> RecognitionResult | None:
         vcfg = self.cfg.vision
         i_idx = icon_index if icon_index is not None else self.icon_index
@@ -2845,6 +3158,84 @@ class HybridVisionPipeline:
                     ocr_conf=ocr_conf,
                 )
 
+        # Step 4B-3A：混合闭集 CTC 全格似然打分（复用单次前向 `(T, 18710)` 矩阵，零额外推理，覆盖孪生/编号钥匙/弹药/模糊读数格）
+        ctc_res: CtcScoreResult | None = None
+        ctc_boosted_uids: set[str] = set()
+        if (
+            self.enable_ctc
+            and rec_probs is not None
+            and self._should_run_ctc_scoring(cell, visual_cands, ocr_text, ocr_conf, matches)
+        ):
+            ctc_scorer = self._get_ctc_scorer()
+            if ctc_scorer is not None:
+                t_ctc = time.perf_counter()
+                ctc_res = ctc_scorer.score_cell(
+                    rec_probs,
+                    cell.cols,
+                    cell.rows,
+                    extra_candidate_uids=[c.uid for c in visual_cands[:10]],
+                    extra_shortnames=[clean_ocr, raw_stripped],
+                    beam_width=10,
+                    trie_top_k=10,
+                )
+                self._active_ctc_ms += (time.perf_counter() - t_ctc) * 1000.0
+                # 当 CTC 闭集前向似然以绝对优势（has_runner_up 且 margin >= 2.2）指向与贪心解码不同的词库简称，
+                # 且获得视觉前排/孪生支持、同时长度不显著短于原读数（杜绝短前缀如 'G17 9x19' / 'RIS II 9.5' 劫持长后缀真品！）时，安全提权/注入 matches！
+                ctc_best_norm = normalize_text(ctc_res.best_short_name) if ctc_res is not None else ""
+                if (
+                    ctc_res is not None
+                    and ctc_res.has_runner_up
+                    and ctc_best_norm
+                    and ctc_res.margin >= 2.2
+                    and ctc_res.best_logp > -6.5
+                    and ctc_best_norm != norm_ocr_raw
+                    and len(ctc_best_norm) >= max(2, len(norm_ocr_raw) - 1)
+                ):
+                    top_vis_set = {c.uid for c in visual_cands[:6]}
+                    if visual_cands and visual_cands[0].has_visual_twin:
+                        top_vis_set.update(visual_cands[0].twin_uids)
+                    top_v_best = visual_cands[0].score if visual_cands else 0.0
+                    ctc_top_uids = [
+                        u for u, lp in ctc_res.uid_logp.items() if lp >= ctc_res.best_logp - 0.5
+                    ]
+                    ctc_vis_backed = any(
+                        (u in top_vis_set) or (visual_score_map.get(u, 0.0) >= top_v_best - 0.08)
+                        for u in ctc_top_uids
+                    )
+                    if ctc_vis_backed:
+                        uid_to_idx = {it.uid: idx_m for idx_m, (it, _) in enumerate(matches)}
+                        newly_injected_uids: list[str] = []
+                        changed_matches = False
+                        for u in ctc_top_uids:
+                            if u in uid_to_idx:
+                                idx_m = uid_to_idx[u]
+                                it_e, old_sc = matches[idx_m]
+                                if it_e.best_price > 0 and old_sc < 99.2:
+                                    matches[idx_m] = (it_e, 99.2)
+                                    ctc_boosted_uids.add(u)
+                                    changed_matches = True
+                                continue
+                            it_c = self.db.get(u)
+                            if it_c is not None and it_c.best_price > 0:
+                                matches.append((it_c, 99.2))
+                                uid_to_idx[u] = len(matches) - 1
+                                ctc_boosted_uids.add(u)
+                                newly_injected_uids.append(u)
+                                changed_matches = True
+                        if newly_injected_uids and hasattr(i_idx, "score_specific_uids_detailed"):
+                            inj_vis = i_idx.score_specific_uids_detailed(
+                                bgr_crop,
+                                cols=cell.cols,
+                                rows=cell.rows,
+                                uids=newly_injected_uids,
+                                any_bucket=(cell.cols == 2 and cell.rows == 2),
+                            )
+                            for u_inj, (comb_inj, _, _) in inj_vis.items():
+                                if comb_inj > visual_score_map.get(u_inj, -1.0):
+                                    visual_score_map[u_inj] = comb_inj
+                        if changed_matches:
+                            matches.sort(key=lambda p: p[1], reverse=True)
+
         if not matches:
             return None
 
@@ -2991,6 +3382,78 @@ class HybridVisionPipeline:
                             np.clip((sim_b - mean_bg_sim) * 0.032, -0.025, 0.025)
                         )
 
+        # Step 4B-3A：闭集精确 CTC 对数似然软特征（仅在候选池存在多个不同简称且均被 CTC 打分时激活）
+        ctc_bonus_map: dict[str, float] = {}
+        if ctc_res is not None and ctc_res.uid_logp:
+            scored_in_m = [
+                (it.uid, normalize_text(it.short_name), ctc_res.uid_logp[it.uid])
+                for it, _ in matches[:12]
+                if it.uid in ctc_res.uid_logp
+            ]
+            if len({sn_k for _, sn_k, _ in scored_in_m}) >= 2:
+                max_lp_m = max(lp for _, _, lp in scored_in_m)
+                for u_c, _sn_k, lp_c in scored_in_m:
+                    ctc_bonus_map[u_c] = float(np.clip((lp_c - max_lp_m) * 0.025, -0.10, 0.0))
+
+        # Step 4B-3B：零训练对齐 CIE Lab 像素残差重排（专攻同简称/近分同模异色变体与弹药口径细分，< 0.5ms/格）
+        # 遍历完整 matches 并包含 promoted_prefix_uids，按视觉相关性预筛 Top-8 且仅当候选间存在真实价差 (>12%) 且预算充裕时执行
+        lab_res_map: dict[str, LabResidualScore] = {}
+        lab_bonus_map: dict[str, float] = {}
+        has_lab_budget = (
+            self._active_budget_deadline_ts <= 0.0
+            or (self._active_budget_deadline_ts - time.perf_counter()) >= 0.22
+        )
+        if (
+            self.enable_lab_reranker
+            and has_lab_budget
+            and len(matches) >= 2
+            and bgr_crop is not None
+            and bgr_crop.size > 0
+        ):
+            top_m_sc = matches[0][1]
+            lab_pool: list[tuple[float, int, str, int, int]] = []
+            seen_lab_u: set[str] = set()
+            for it, sc in matches:
+                eff_sc = 99.5 if it.uid in promoted_prefix_uids else sc
+                if eff_sc < top_m_sc - 4.0 or it.best_price <= 0 or it.uid in seen_lab_u:
+                    continue
+                if observed_ammo_stack > 1 and "ammoBox" in it.tags:
+                    continue
+                if observed_ammo_stack > 1 and "ammo" in it.tags and it.stack_max_size < observed_ammo_stack:
+                    continue
+                if (it.width == cell.cols and it.height == cell.rows) or (
+                    it.width == cell.rows and it.height == cell.cols
+                ):
+                    seen_lab_u.add(it.uid)
+                    prio = visual_score_map.get(it.uid, 0.0) + (0.05 if it.uid in promoted_prefix_uids else 0.0)
+                    lab_pool.append((prio, it.best_price, it.uid, it.width, it.height))
+            if len(lab_pool) >= 2:
+                lab_pool.sort(key=lambda t: t[0], reverse=True)
+                max_prio = lab_pool[0][0]
+                # 放宽暗色变体预筛窗口 (0.38) 避免低 ZNCC 黑/暗色变体在进入 Lab 前被误淘汰
+                pruned_lab = [t for t in lab_pool if t[0] >= max_prio - 0.38][:8]
+                if len(pruned_lab) < 2:
+                    pruned_lab = lab_pool[:2]
+                prices_l = [t[1] for t in pruned_lab if t[1] > 0]
+                has_price_spread = bool(prices_l) and (max(prices_l) / float(max(1, min(prices_l))) > 1.12)
+                if len(pruned_lab) >= 2 and has_price_spread:
+                    lab_cands = [(u, iw, ih) for _pr, _p, u, iw, ih in pruned_lab]
+                    t_lab = time.perf_counter()
+                    lab_res_map = self.lab_reranker.score_candidates(
+                        bgr_crop,
+                        cell.cols,
+                        cell.rows,
+                        lab_cands,
+                        wb_lab_offset=self._active_frame_wb_lab,
+                    )
+                    self._active_lab_ms += (time.perf_counter() - t_lab) * 1000.0
+                    if len(lab_res_map) >= 2 and max(r.similarity for r in lab_res_map.values()) >= 0.42:
+                        mean_lab_s = sum(r.similarity for r in lab_res_map.values()) / float(len(lab_res_map))
+                        for u_l, lr in lab_res_map.items():
+                            lab_bonus_map[u_l] = float(
+                                np.clip((lr.similarity - mean_lab_s) * 0.14, -0.06, 0.06)
+                            )
+
         for item, text_score in matches:
             v_score = visual_score_map.get(item.uid, 0.0)
             det_comb, det_c, det_g = det_vis_map.get(item.uid, (v_score, 0.5, max(0.0, v_score)))
@@ -3079,6 +3542,7 @@ class HybridVisionPipeline:
             exact_short = distinctive_text and (
                 (eff_text_score >= 99.0 and ocr_conf >= (0.68 if is_numbered_key else 0.60))
                 or (eff_text_score >= 96.0 and ocr_conf >= 0.70)
+                or (item.uid in ctc_boosted_uids and eff_text_score >= 99.0)
             )
             if exact_short and v_score < 0.38 and "barter" in item.tags and item.width * item.height >= 2:
                 cross_dim_hits = self.db.match_short_name(
@@ -3155,12 +3619,13 @@ class HybridVisionPipeline:
             if ("数字" in ocr_low_full or "数码" in ocr_low_full) and ("数码" not in nm_low and "数字" not in nm_low):
                 var_bonus -= 0.08
 
-            # Step 4B-2：官方 `background_color` 校准软特征（仅在候选池存在不同底色时作轻微软加权，绝不硬过滤）
+            # Step 4B-2 & 4B-3：格底软特征 + 闭集 CTC 精确似然软特征 + 对齐 Lab 像素残差重排
             bg_soft_bonus = bg_bonus_map.get(item.uid, 0.0)
+            ctc_soft_bonus = ctc_bonus_map.get(item.uid, 0.0)
+            lab_soft_bonus = lab_bonus_map.get(item.uid, 0.0) if exact_tie_count >= 2 else 0.0
+            lab_entry = lab_res_map.get(item.uid)
 
-            # 同名碰撞内融合 DINOv2+像素结构 + 色度 + 边缘 + 前景绝对明暗/色相：
-            # 1×1 中文品类全名并列碰撞（如 2K scale_02 '手榴弹' 无精确简称匹配但多个手榴弹并列同分，且 DINOv2 已锁中 M67>=0.55）
-            # 以 DINOv2 语义权重主导防 IconIndex 越权覆盖成 V40；其余精确简称（如 extra_15 USEC 臂带、beg_03 6L23）维持 max(v_score, det_comb)。
+            # 同名碰撞内融合 DINOv2+像素结构 + 色度 + 边缘 + 前景绝对明暗/色相 + 对齐 Lab 像素残差：
             is_generic_category_tie = (
                 exact_tie_count == 0
                 and area_cells == 1
@@ -3173,7 +3638,15 @@ class HybridVisionPipeline:
                 vis_base = 0.60 * v_score + 0.40 * det_comb
             else:
                 vis_base = max(v_score, det_comb)
-            if abs_col_map and item.uid in abs_col_map:
+            if lab_entry is not None and len(lab_bonus_map) >= 2:
+                tie_vis = (
+                    0.26 * vis_base
+                    + 0.14 * det_c
+                    + 0.10 * max(0.0, det_g)
+                    + 0.12 * abs_c
+                    + 0.38 * lab_entry.similarity
+                )
+            elif abs_col_map and item.uid in abs_col_map:
                 tie_vis = (
                     0.34 * vis_base
                     + 0.24 * det_c
@@ -3207,8 +3680,8 @@ class HybridVisionPipeline:
                 raw_fused = 0.48 * v_score + 0.52 * t_norm
                 fused = raw_fused
 
-            fused = fused + var_bonus + bg_soft_bonus - num_penalty
-            raw_fused = raw_fused + var_bonus + bg_soft_bonus - num_penalty
+            fused = fused + var_bonus + bg_soft_bonus + ctc_soft_bonus + lab_soft_bonus - num_penalty
+            raw_fused = raw_fused + var_bonus + bg_soft_bonus + ctc_soft_bonus + lab_soft_bonus - num_penalty
             # 重罚 0₽ noFlea 任务/活动克隆体（如「文件」0₽ vs 「文件包」13.1万），不影响 0₽ 安全箱
             if item.best_price == 0 and "noFlea" in item.tags and "安全箱" not in item.name:
                 fused -= 0.35
@@ -3284,7 +3757,14 @@ class HybridVisionPipeline:
                 or c_abs_c is None
                 or abs(best_abs_c - c_abs_c) <= 0.02
             )
-            if vis_indist and abs_c_indist:
+            best_lab = lab_res_map.get(best_item.uid)
+            c_lab = lab_res_map.get(c_item.uid)
+            lab_indist = (
+                best_lab is None
+                or c_lab is None
+                or abs(best_lab.similarity - c_lab.similarity) <= 0.05
+            )
+            if vis_indist and abs_c_indist and lab_indist:
                 return RecognitionResult(
                     cell=cell,
                     item=None,
@@ -3303,6 +3783,67 @@ class HybridVisionPipeline:
             and any(ch.isdigit() for ch in best_item.short_name)
             and ocr_conf < 0.68
         )
+        # Step 4B-3A：闭集 CTC 单字符低似然差与强分歧护栏（使用独立 matched_via="ctc_ambiguous"，防止下游无 probs 复融合覆写！）
+        ctc_guard_triggered = False
+        if not force_low_conf and ctc_res is not None and ctc_res.has_runner_up:
+            rival_sns: list[str] = []
+            ctc_best_norm = normalize_text(ctc_res.best_short_name)
+            best_lp_for_best = ctc_res.uid_logp.get(best_item.uid)
+            # 情形 1：CTC 自身前两名 margin < 0.95（单字符真歧义，如 东306 vs 东308）
+            if ctc_res.margin < 0.95 and ctc_res.second_short_name:
+                if normalize_text(ctc_res.second_short_name) != best_norm_sn:
+                    rival_sns.append(ctc_res.second_short_name)
+                if ctc_best_norm and ctc_best_norm != best_norm_sn:
+                    rival_sns.append(ctc_res.best_short_name)
+            # 情形 2：CTC 强偏向另一简称（高于当前 best_item >= 0.85 logp），绝不允许盲贴高价差旧贪心读数！
+            elif (
+                ctc_best_norm
+                and ctc_best_norm != best_norm_sn
+                and (best_lp_for_best is None or (ctc_res.best_logp - best_lp_for_best) >= 0.85)
+            ):
+                rival_sns.append(ctc_res.best_short_name)
+
+            twin_uid_set = set(visual_cands[0].twin_uids) if (visual_cands and visual_cands[0].has_visual_twin) else set()
+            for rival_sn in rival_sns:
+                if ctc_guard_triggered:
+                    break
+                sec_hits = self.db.match_short_name(
+                    rival_sn, candidate_uids=dim_uids, limit=4, min_score=98.0
+                )
+                for s_it, _ in sec_hits:
+                    if s_it.uid == best_item.uid or s_it.best_price <= 0:
+                        continue
+                    p_hi_c = max(best_item.best_price, s_it.best_price)
+                    p_lo_c = max(1, min(best_item.best_price, s_it.best_price))
+                    is_key_pair = ("keys" in best_item.tags or "keys" in s_it.tags) and (
+                        any(ch.isdigit() for ch in best_item.short_name)
+                        or any(ch.isdigit() for ch in s_it.short_name)
+                    )
+                    min_ratio_c = 2.0 if is_key_pair else 2.5
+                    if (is_key_pair or p_hi_c >= 50_000) and p_hi_c >= 25_000 and (p_hi_c / float(p_lo_c)) >= min_ratio_c:
+                        s_vis = visual_score_map.get(s_it.uid, -1.0)
+                        if s_vis < 0.0 and s_it.uid in twin_uid_set:
+                            s_vis = best_v_score
+                        b_lab_c = lab_res_map.get(best_item.uid)
+                        s_lab_c = lab_res_map.get(s_it.uid)
+                        lab_close = (
+                            b_lab_c is None
+                            or s_lab_c is None
+                            or abs(b_lab_c.similarity - s_lab_c.similarity) < 0.06
+                        )
+                        if (s_vis < 0.0 or abs(best_v_score - s_vis) < 0.05) and lab_close:
+                            ctc_guard_triggered = True
+                            break
+        if ctc_guard_triggered:
+            return RecognitionResult(
+                cell=cell,
+                item=None,
+                confidence=0.0,
+                is_low_confidence=True,
+                matched_via="ctc_ambiguous",
+                ocr_text=ocr_text,
+                ocr_conf=ocr_conf,
+            )
         if len(scored_cands) >= 2:
             sec_fused, _sec_raw, sec_tie_vis, sec_v_score, sec_text_sc, sec_item = scored_cands[1]
             sec_base_sn = sec_item.short_name.replace(" 默认", "").replace(" Default", "").strip()

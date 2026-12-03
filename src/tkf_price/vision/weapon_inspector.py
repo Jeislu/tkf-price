@@ -639,13 +639,18 @@ class WeaponInspector:
         if tx1 - tx0 < 40 or ty1 - ty0 < 10:
             return None, []
         title_crop = bgr_frame[ty0:ty1, tx0:tx1]
+        # 经典红 [X] 候选极速前置筛查（< 0.1ms）：塔科夫原生检视窗标题栏恒为纯黑灰单色底，若超过 35% 像素呈高饱和彩色（实为彩色物品格底），立即秒拒省去 600ms 三路 DBNet！
+        if win.source == "classical":
+            tc_hsv = cv2.cvtColor(title_crop, cv2.COLOR_BGR2HSV)
+            if float(np.mean(tc_hsv[:, :, 1] > 55)) > 0.35:
+                return None, []
         raw_title, title_conf = self.ocr.read_inspect_title(title_crop)
         if not raw_title or title_conf < 0.45:
             return None, []
 
         title_stripped = raw_title.strip()
         low_title = title_stripped.lower()
-        # 剔除维修/投保/改装等非物品检视对话框（如 ho_1080_33 的 "修复: Cult Termite防弹插板"）
+        # 剔除维修/投保/改装等非物品检视对话框
         if any(low_title.startswith(p) for p in _SKIP_DIALOG_PREFIXES):
             return None, []
 
@@ -1460,7 +1465,11 @@ class WeaponInspector:
             if len(caps_present) >= 2:
                 mag_cap = self.ocr.read_mag_capacity(crop)
 
-        exact_short_count = sum(1 for _it, sc in shortlist if sc >= 96.0)
+        exact_short_count = sum(
+            1
+            for _it, sc in shortlist
+            if sc >= 98.0 and (_it.best_price > 0 or "ammo" in _it.tags)
+        )
         scored: list[tuple[float, float, float, ItemRecord]] = []
         for it, text_sc in shortlist:
             if it.best_price <= 0 and "ammo" not in it.tags:

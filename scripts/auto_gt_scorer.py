@@ -161,18 +161,29 @@ def _evaluate_tag_price(
     t_lo, t_hi = gt.get("acceptable_total_price_range") or [int(gt_total * 0.9), int(gt_total * 1.1)]
 
     uid_ok = bool(pred_uid) and (pred_uid in acc_uids)
-    unit_ok = uid_ok or (u_lo <= pred_unit <= u_hi)
+    unit_ok = u_lo <= pred_unit <= u_hi
     total_ok = t_lo <= pred_total <= t_hi
     tier_ok = (pred_tier == gt_tier) if (pred_tier and gt_tier) else True
 
     stack_error = False
     if gt_stack > 1:
-        # 堆叠物品：单价决定了左下角显示文本，总价/堆叠决定了价值稀有度颜色
-        if unit_ok and not total_ok:
+        # 堆叠物品：单价与总价必须同时准确；单价对而总价错（如 stack_budget_cut 掉回 stack=1）严格计入 stack_error 且判错，绝不被 tier_ok 洗白！
+        if (unit_ok or uid_ok) and not total_ok:
             stack_error = True
-        is_correct = unit_ok and (total_ok or tier_ok)
+        is_correct = unit_ok and total_ok
     else:
-        is_correct = (uid_ok and (total_ok or pred_stack == 1)) or total_ok
+        # 非堆叠物品：即使 uid 命中也必须检验 total_ok（防止 noFlea 拆包/跳蚤手续费/价格计算 bug 被 uid_ok 放行！）
+        is_correct = total_ok
+
+    # 检查基础武器估值 `>` 前缀格式一致性
+    gt_is_wb = bool(gt.get("is_weapon_base", False))
+    pred_is_wb = bool(pred.get("is_weapon_base", False))
+    pred_ptext = str(pred.get("price_text", "") or "")
+    weapon_prefix_err = False
+    if gt_is_wb and pred_ptext and not (pred_is_wb or pred_ptext.startswith(">")):
+        weapon_prefix_err = True
+    elif (not gt_is_wb) and pred_ptext.startswith(">") and str(pred.get("via", "")) != "inspect_weapon":
+        weapon_prefix_err = True
 
     # P0 灾难错价：>= 10万档位且倍率误差 >= 5×
     hi_v = max(pred_total, gt_total)
@@ -186,6 +197,7 @@ def _evaluate_tag_price(
         "total_ok": bool(total_ok),
         "tier_ok": bool(tier_ok),
         "stack_error": bool(stack_error),
+        "weapon_prefix_err": bool(weapon_prefix_err),
         "is_p0": bool(is_p0),
         "ratio_err": round(ratio_err, 3),
         "weight_rub": max(1, hi_v),
@@ -299,6 +311,7 @@ def score_report(
     ambig_gt_correct = 0
     ambig_gt_wrong = 0
     stack_errors_total = 0
+    weapon_prefix_errors_total = 0
     high_val_ghosts = 0
     partial_box_hits = 0
     ignored_unlabeled_tags = 0
@@ -317,6 +330,7 @@ def score_report(
     conf_err_pairs: list[tuple[float, bool]] = []
     confusion_counter: Counter[tuple[str, int, str, int]] = Counter()
     error_examples: list[dict[str, Any]] = []
+    ghost_examples: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
     stage_sums: dict[str, float] = defaultdict(float)
     stage_counts: dict[str, int] = defaultdict(int)
@@ -356,7 +370,10 @@ def score_report(
         pos_state_gate_pass_act += int(bool(sd_act))
         pos_e2e_open += int(bool(pred_case.get("e2e_inventory_open", sd_new)))
 
-        el_ms = float(pred_case.get("elapsed_ms", 0.0) or 0.0)
+        if use_e2e_predictions and float(pred_case.get("e2e_elapsed_ms", 0.0) or 0.0) > 0.0:
+            el_ms = float(pred_case.get("e2e_elapsed_ms", 0.0) or 0.0)
+        else:
+            el_ms = float(pred_case.get("elapsed_ms", 0.0) or 0.0)
         if el_ms > 0.0:
             latencies_ms.append(el_ms)
         for st_k, st_v in (pred_case.get("stage_ms") or {}).items():
@@ -396,7 +413,9 @@ def score_report(
         for gi, g in enumerate(vis_gts):
             tier_k = str(g.get("tier") or "white")
             sz_k = size_bucket_label(int(g.get("cols", 1)), int(g.get("rows", 1)))
-            clip_k = "clipped" if str(g.get("clipped_edge", "none")) != "none" else "unclipped"
+            raw_clip = str(g.get("clipped_edge", "none") or "none").lower()
+            clip_k = "clipped" if raw_clip != "none" else "unclipped"
+            clip_sub_k = f"clipped_{raw_clip}" if raw_clip in ("top", "bottom") else ""
             is_ambig = bool(g.get("is_ambiguous_twin", False))
             was_det = gi in detected_gt_idxs
 
@@ -406,7 +425,7 @@ def score_report(
                     ambig_gt_suppressed += 1
                     continue
                 # 若对真双胞胎贴了标，仍严格检验其所贴价格是否正确！
-                pi, _iou = matched_gt_map[gi]
+                pi, iou = matched_gt_map[gi]
                 p = displayed_preds[pi]
                 ev = _evaluate_tag_price(p, g)
                 if ev["is_correct"]:
@@ -431,10 +450,44 @@ def score_report(
                         overall["p0_errors"] += 1
                         by_scenario[scenario]["p0_errors"] += 1
                         by_resolution[res_key]["p0_errors"] += 1
+                    if len(error_examples) < 80:
+                        error_examples.append(
+                            {
+                                "case": case_name,
+                                "scenario": scenario,
+                                "gt_name": g.get("name", ""),
+                                "gt_short": str(g.get("short_name") or g.get("name") or ""),
+                                "gt_total": ev["gt_total"],
+                                "gt_stack": g.get("stack", 1),
+                                "gt_dims": f"{g.get('cols', 1)}x{g.get('rows', 1)}",
+                                "clipped": raw_clip,
+                                "is_ambiguous_twin": True,
+                                "pred_name": p.get("name", ""),
+                                "pred_short": str(p.get("short_name") or p.get("name") or ""),
+                                "pred_total": ev["pred_total"],
+                                "pred_stack": p.get("stack", 1),
+                                "pred_conf": p.get("conf", 0.0),
+                                "pred_via": p.get("via", ""),
+                                "pred_ocr": p.get("ocr", ""),
+                                "is_p0": ev["is_p0"],
+                                "ratio_err": ev["ratio_err"],
+                                "iou": round(iou, 3),
+                            }
+                        )
                 continue
 
-            # 非歧义常规 GT：计入主覆盖率与所有分层桶
-            buckets = (overall, by_tier[tier_k], by_scenario[scenario], by_resolution[res_key], by_size[sz_k], by_clipped[clip_k])
+            # 非歧义常规 GT：计入主覆盖率与所有分层桶（同时拆分 clipped_top / clipped_bottom）
+            buckets_list = [
+                overall,
+                by_tier[tier_k],
+                by_scenario[scenario],
+                by_resolution[res_key],
+                by_size[sz_k],
+                by_clipped[clip_k],
+            ]
+            if clip_sub_k:
+                buckets_list.append(by_clipped[clip_sub_k])
+            buckets = tuple(buckets_list)
             for bk in buckets:
                 bk["gt_evaluable"] += 1
                 if was_det:
@@ -448,6 +501,8 @@ def score_report(
             ev = _evaluate_tag_price(p, g)
             if ev["stack_error"]:
                 stack_errors_total += 1
+            if ev["weapon_prefix_err"]:
+                weapon_prefix_errors_total += 1
 
             conf_err_pairs.append((float(p.get("conf", 0.0)), not ev["is_correct"]))
             for bk in buckets:
@@ -511,6 +566,21 @@ def score_report(
             is_hi_ghost = p_tot >= 50_000
             if is_hi_ghost:
                 high_val_ghosts += 1
+            if len(ghost_examples) < 80:
+                ghost_examples.append(
+                    {
+                        "case": case_name,
+                        "bbox": pb,
+                        "dims": f"{p.get('cols', 1)}x{p.get('rows', 1)}",
+                        "pred_name": p.get("name", ""),
+                        "pred_short": p.get("short_name", ""),
+                        "pred_total": p_tot,
+                        "pred_conf": p.get("conf", 0.0),
+                        "pred_via": p.get("via", ""),
+                        "pred_ocr": p.get("ocr", ""),
+                        "is_p0": is_hi_ghost,
+                    }
+                )
 
             conf_err_pairs.append((float(p.get("conf", 0.0)), True))
             for bk in (overall, by_scenario[scenario], by_resolution[res_key]):
@@ -522,10 +592,10 @@ def score_report(
                 if is_hi_ghost:
                     bk["p0_errors"] += 1
 
-    # 负样本误报同样计入总 P0 灾难错误
+    # 负样本误报同样计入总 P0 灾难错误（按当前评分模式严格对齐 e2e / skip）
     neg_fp_active = neg_fp_tags_e2e if use_e2e_predictions else neg_fp_tags_skip
     overall_final = _finalize_bucket(overall)
-    total_p0 = int(overall["p0_errors"]) + int(neg_fp_tags_e2e)
+    total_p0 = int(overall["p0_errors"]) + int(neg_fp_active)
 
     top_confusions = [
         {
@@ -575,6 +645,7 @@ def score_report(
             "gt_evaluable": overall_final["gt_evaluable"],
             "price_errors": overall_final["price_errors"],
             "stack_errors": stack_errors_total,
+            "weapon_floor_prefix_errors": weapon_prefix_errors_total,
             "partial_box_hits": partial_box_hits,
             "ignored_unlabeled_tags": ignored_unlabeled_tags,
         },
@@ -605,6 +676,11 @@ def score_report(
             "circuit_breakers_total": dict(cb_totals),
         },
         "top_confusions": top_confusions,
+        "ghost_examples": sorted(
+            ghost_examples,
+            key=lambda g: (int(g["is_p0"]), int(g["pred_total"])),
+            reverse=True,
+        )[:40],
         "error_examples": sorted(
             error_examples,
             key=lambda e: (int(e["is_p0"]), abs(int(e["pred_total"]) - int(e["gt_total"]))),
@@ -620,12 +696,28 @@ def compare_reports(
     max_err_delta: float = 0.005,
     max_vw_delta: float = 0.010,
     max_cov_drop: float = 0.010,
+    max_stack_err_delta: int = 2,
     sla_max_ms: float = 3000.0,
+    allow_dataset_mismatch: bool = False,
 ) -> dict[str, Any]:
-    """自动化零退化 CI 门禁：对比候选版本与基线报告。"""
+    """自动化零退化 CI 门禁：对比候选版本与基线报告（强制校验数据集与评分模式一致性）。"""
     bp = baseline["primary"]
     cp = candidate["primary"]
     reasons: list[str] = []
+
+    if not allow_dataset_mismatch:
+        if baseline.get("eval_mode") != candidate.get("eval_mode"):
+            reasons.append(
+                f"Eval mode mismatch: baseline={baseline.get('eval_mode')} vs candidate={candidate.get('eval_mode')}"
+            )
+        if int(baseline.get("positive_frames", 0)) != int(candidate.get("positive_frames", 0)):
+            reasons.append(
+                f"Positive frame count mismatch: baseline={baseline.get('positive_frames')} vs candidate={candidate.get('positive_frames')}"
+            )
+        if int(bp.get("gt_evaluable", 0)) != int(cp.get("gt_evaluable", 0)):
+            reasons.append(
+                f"GT evaluable count mismatch: baseline={bp.get('gt_evaluable')} vs candidate={cp.get('gt_evaluable')}"
+            )
 
     if cp["p0_error_count"] > max(0, int(bp["p0_error_count"])):
         reasons.append(f"P0 errors regressed: {bp['p0_error_count']} -> {cp['p0_error_count']}")
@@ -643,6 +735,10 @@ def compare_reports(
         )
     if cp["coverage"] < bp["coverage"] - max_cov_drop:
         reasons.append(f"Coverage dropped: {bp['coverage']:.4f} -> {cp['coverage']:.4f}")
+    if int(cp.get("stack_errors", 0)) > int(bp.get("stack_errors", 0)) + max_stack_err_delta:
+        reasons.append(
+            f"Stack errors regressed: {bp.get('stack_errors', 0)} -> {cp.get('stack_errors', 0)}"
+        )
     if float(candidate["latency"]["max_ms"]) > sla_max_ms:
         reasons.append(f"Max latency exceeded {sla_max_ms:.0f}ms SLA: {candidate['latency']['max_ms']:.1f}ms")
 
@@ -654,6 +750,7 @@ def compare_reports(
             "value_weighted_error_rate": round(cp["value_weighted_error_rate"] - bp["value_weighted_error_rate"], 5),
             "coverage": round(cp["coverage"] - bp["coverage"], 5),
             "p0_errors": int(cp["p0_error_count"]) - int(bp["p0_error_count"]),
+            "stack_errors": int(cp.get("stack_errors", 0)) - int(bp.get("stack_errors", 0)),
             "p50_ms": round(float(candidate["latency"]["p50_ms"]) - float(baseline["latency"]["p50_ms"]), 2),
             "max_ms": round(float(candidate["latency"]["max_ms"]) - float(baseline["latency"]["max_ms"]), 2),
         },

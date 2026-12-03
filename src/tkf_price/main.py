@@ -462,6 +462,14 @@ class VisionWorker(QObject):
                                     still_inv = self.pipeline.state_detector.detect_raw(
                                         chk.frame_bgr, already_active=True
                                     )
+                                    if (
+                                        (not still_inv)
+                                        and self.pipeline.ocr.enabled
+                                        and hasattr(self.pipeline.ocr, "is_active_gear_screen")
+                                    ):
+                                        still_inv = self.pipeline.ocr.is_active_gear_screen(
+                                            chk.frame_bgr
+                                        )
                                     if still_inv:
                                         locked_close_streak = 0
                                         if locked_snapshot is not None:
@@ -678,6 +686,7 @@ class TarkovPriceApp(QObject):
         # 后台静默预热 OCR、DINOv2 与 YOLO11n ONNX 模型（若缺失 YOLO11n 则自动补拉校验并热加载）
         def _warm_models() -> None:
             self.pipeline.ocr.warm_up()
+            self.pipeline._get_ctc_scorer()
             if self.deep_index is not None:
                 self.deep_index.warm_up()
             if self.pipeline.yolo_detector is None:

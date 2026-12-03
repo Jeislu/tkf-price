@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -101,6 +102,15 @@ def main() -> int:
     )
     parser.add_argument("--gt-dir", type=Path, default=None, help="可选：外部 gt/*.json 目录（若 manifest 未含 gt_path）")
     parser.add_argument("--baseline", type=Path, default=None, help="可选：基线评分 JSON，启用 CI 零退化门禁")
+    parser.add_argument(
+        "--rec-model-type",
+        choices=["tiny", "small", "medium"],
+        default="small",
+        help="PP-OCRv6 识别模型档位（用于 Step 4B-3 零训练帕累托 A/B，默认 small）",
+    )
+    parser.add_argument("--disable-ctc", action="store_true", help="消融开关：禁用 Step 4B-3A 混合闭集 CTC 打分")
+    parser.add_argument("--disable-lab", action="store_true", help="消融开关：禁用 Step 4B-3B 对齐 Lab 重排")
+    parser.add_argument("--cold-start-check", action="store_true", help="额外记录全新冷启动首帧耗时（不缓存 CTC/Lab）")
     parser.add_argument("--no-renders", action="store_true", help="不写出调试框渲染图（加速纯回归评测）")
     args = parser.parse_args()
 
@@ -143,9 +153,11 @@ def main() -> int:
         data_dir / "deep_index.npz",
         data_dir / "models" / DINOV2_MODEL_FILENAME,
     )
-    ocr = OcrEngine(enabled=True)
+    ocr = OcrEngine(enabled=True, rec_model_type=args.rec_model_type)
     ocr.warm_up()
 
+    enable_ctc = not args.disable_ctc
+    enable_lab = not args.disable_lab
     pipeline_e2e = HybridVisionPipeline(
         cfg=cfg,
         db=db,
@@ -153,6 +165,8 @@ def main() -> int:
         deep_index=deep_idx,
         ocr=ocr,
         skip_state_gate=False,
+        enable_ctc=enable_ctc,
+        enable_lab_reranker=enable_lab,
     )
     pipeline_skip = HybridVisionPipeline(
         cfg=cfg,
@@ -161,6 +175,8 @@ def main() -> int:
         deep_index=deep_idx,
         ocr=ocr,
         skip_state_gate=True,
+        enable_ctc=enable_ctc,
+        enable_lab_reranker=enable_lab,
     )
     # 共享已加载的 YOLO 检测器避免重复占内存与重复预热
     if pipeline_e2e.yolo_detector is not None:
@@ -168,10 +184,30 @@ def main() -> int:
         pipeline_skip.yolo_detector = pipeline_e2e.yolo_detector
     sd = InventoryStateDetector()
 
-    # 预热 ONNX 运行时，避免第一张图承担冷启动开销
+    # 可选冷启动首帧评测（在预热 CTC Trie 与 Lab 缓存前实测全新进程首帧耗时）
+    cold_start_report: dict[str, Any] = {}
     warmup_entry = next((e for e in manifest if not e.get("is_negative")), manifest[0])
     first_im = cv2.imread(warmup_entry["path"])
+    if args.cold_start_check and first_im is not None:
+        t_cold = time.perf_counter()
+        out_cold = pipeline_e2e.scan_snapshot_high_precision(first_im, max_budget_sec=args.budget_sec)
+        cold_ms = round((time.perf_counter() - t_cold) * 1000.0, 1)
+        cold_start_report = {
+            "case": warmup_entry["name"],
+            "elapsed_ms": cold_ms,
+            "stage_ms": dict(out_cold.stage_ms),
+            "circuit_breakers": dict(out_cold.circuit_breakers),
+        }
+        print(f"COLD_START {warmup_entry['name']}: {cold_ms:.1f}ms stages={out_cold.stage_ms}", flush=True)
+
+    # 预热 ONNX 运行时与 CTC Trie（双管线均预热，模拟 main.py 后台 _warm_models 完成后的稳态）
+    if enable_ctc:
+        pipeline_e2e._get_ctc_scorer()
+        pipeline_skip._ctc_scorer = pipeline_e2e._ctc_scorer
+        pipeline_skip._ctc_db_snap_id = pipeline_e2e._ctc_db_snap_id
+        pipeline_skip._ctc_init_attempted = True
     if first_im is not None:
+        pipeline_e2e.scan_snapshot_high_precision(first_im, max_budget_sec=args.budget_sec)
         pipeline_skip.scan_snapshot_high_precision(first_im, max_budget_sec=args.budget_sec)
 
     report: dict[str, dict[str, Any]] = {}
@@ -279,18 +315,23 @@ def main() -> int:
             flush=True,
         )
 
-    # 2. 密集满仓与多弹窗弹药箱 3 次重复确定性压力测试
+    # 2. 自动选取当前 manifest 中最密集的 3 张正样本执行 3 次重复确定性与稳态延迟校验
     repeat_report: dict[str, dict[str, Any]] = {}
-    for target_name in (
-        "cn_01_1920x1080.png",
-        "extra_17_1920x1080.png",
-        "beg_11_multi_ammo_popup_1728x1080.png",
-    ):
-        if target_name not in report:
-            continue
+    neg_names = {e["name"] for e in manifest if e.get("is_negative")}
+    dense_candidates = sorted(
+        (
+            (name, info)
+            for name, info in report.items()
+            if name not in neg_names and info.get("detected_cells", 0) > 0
+        ),
+        key=lambda kv: (int(kv[1].get("detected_cells", 0)), float(kv[1].get("elapsed_ms", 0.0))),
+        reverse=True,
+    )
+    for target_name, _info in dense_candidates[:3]:
         im = cv2.imread(report[target_name]["raw_path"])
         runs = []
         for _ in range(3):
+            pipeline_e2e.state_detector.reset()
             t0 = time.perf_counter()
             out = pipeline_e2e.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
             ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -303,10 +344,12 @@ def main() -> int:
         tags_seq = [r["tag"] for r in runs]
         stk_seq = [r["stk_gt1"] for r in runs]
         ms_seq = [r["ms"] for r in runs]
+        ms_sorted = sorted(ms_seq)
         repeat_report[target_name] = {
             "runs": runs,
             "tag_spread": max(tags_seq) - min(tags_seq),
             "stk_spread": max(stk_seq) - min(stk_seq),
+            "median_ms": ms_sorted[len(ms_sorted) // 2],
             "max_ms": max(ms_seq),
         }
         print(
@@ -315,10 +358,33 @@ def main() -> int:
             flush=True,
         )
 
+    git_commit = ""
+    try:
+        git_commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except Exception:
+        git_commit = ""
+    manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()[:16]
+
     summary = {
+        "provenance": {
+            "git_commit": git_commit,
+            "db_mode": args.mode,
+            "requested_rec_model_type": args.rec_model_type,
+            "active_rec_model_type": getattr(ocr, "active_rec_model", ""),
+            "enable_ctc": enable_ctc,
+            "enable_lab_reranker": enable_lab,
+            "manifest_path": str(manifest_path),
+            "manifest_sha256": manifest_sha256,
+        },
         "budget_sec": args.budget_sec,
         "state_gate_mode": args.state_gate_mode,
         "total_cases": len(manifest),
+        "cold_start": cold_start_report,
         "tier_stats": tier_stats,
         "repeatability": repeat_report,
         "cases": report,
