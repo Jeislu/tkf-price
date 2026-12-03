@@ -1421,12 +1421,26 @@ class WeaponInspector:
                 if any(pt in nm_low for pt in shared_plat):
                     cand_text[it.uid] = (it, 62.0)
 
+        # D) 原厂默认预设配件兜底召回：当旧译名/改版简称未在词库精确命中（< 95）且具备 DINOv2 向量时，
+        #    将该武器 `defaultPreset` 合法原厂件（每把枪仅 6~18 件）纳入候选由视觉与原厂先验协同核验，绝不覆盖高改件强匹配。
+        if default_mod_set and q_vec is not None and top_sc_so_far < 95.0:
+            for it in mod_items_all:
+                if it.uid in default_mod_set and it.uid not in cand_text:
+                    cand_text[it.uid] = (it, 60.0)
+
         if not cand_text:
             return None, False
 
-        # 取文本前列 + 平台候选计算跨尺寸 DINOv2 视觉相似度（0.01ms/条）
+        # 取文本前列 + 平台/原厂候选计算跨尺寸 DINOv2 视觉相似度（0.01ms/条）
         eff_deep = deep_index if deep_index is not None else self.deep_index
         shortlist = sorted(cand_text.values(), key=lambda p: p[1], reverse=True)[:32]
+        # 确保原厂默认件在弱文本碰撞时不被截断出 Top-32
+        if default_mod_set and top_sc_so_far < 95.0:
+            in_sl = {it.uid for it, _ in shortlist}
+            for uid_d in default_mod_set:
+                if uid_d not in in_sl and uid_d in cand_text:
+                    shortlist.append(cand_text[uid_d])
+                    in_sl.add(uid_d)
         shortlist_uids = [it.uid for it, _ in shortlist]
         vis_map = (
             eff_deep.score_any_uids_from_vec(q_vec, shortlist_uids)
@@ -1446,6 +1460,7 @@ class WeaponInspector:
             if len(caps_present) >= 2:
                 mag_cap = self.ocr.read_mag_capacity(crop)
 
+        exact_short_count = sum(1 for _it, sc in shortlist if sc >= 96.0)
         scored: list[tuple[float, float, float, ItemRecord]] = []
         for it, text_sc in shortlist:
             if it.best_price <= 0 and "ammo" not in it.tags:
@@ -1453,18 +1468,22 @@ class WeaponInspector:
             v_sc = vis_map.get(it.uid, 0.0)
             t_norm = (text_sc / 100.0) * max(0.72, min(1.0, ocr_conf))
 
-            # 文本 + DINOv2 跨尺寸融合：精确简称允许低一点的信箱视觉分；无 DINOv2 时优雅降级为纯文本+口径匹配
+            # 文本 + DINOv2 跨尺寸融合：精确简称允许低一点的信箱视觉分；无 DINOv2 时优雅降级为纯文本+口径匹配；
+            # 当多个合法配件共享完全相同的简称时（exact_short_count >= 2），放开原始视觉分由 DINOv2 决胜避免撞车！
             has_deep_vis = bool(vis_map)
             if not has_deep_vis:
                 if text_sc < 82.0:
                     continue
                 fused = 0.85 * t_norm
             elif text_sc >= 96.0:
-                fused = 0.62 * t_norm + 0.38 * max(v_sc, 0.40)
+                if exact_short_count >= 2:
+                    fused = 0.48 * t_norm + 0.52 * v_sc
+                else:
+                    fused = 0.62 * t_norm + 0.38 * max(v_sc, 0.40)
             elif text_sc >= 82.0:
                 fused = 0.50 * t_norm + 0.50 * v_sc
             else:
-                # 弱文本匹配（如旧译名 SPEAR 330 -> SPEAR 13" 枪管）必须由高 DINOv2 视觉分主导证实
+                # 弱文本/旧译名匹配（含原厂默认件兜底召回）必须由高 DINOv2 视觉分主导证实
                 if v_sc < 0.54:
                     continue
                 fused = 0.30 * t_norm + 0.70 * v_sc
@@ -1507,7 +1526,9 @@ class WeaponInspector:
                         if ".300" in eff_weapon_cals:
                             eff_weapon_cals.add("5.56x45")
                     if eff_weapon_cals & it_cals:
-                        fused += 0.12
+                        # 同简称碰撞下（含口径的枪口 vs 无口径的护木/枪托/握把）适度收紧口径正向加分，
+                        # 防止低价口径枪口凭 +0.12 碾压 DINOv2 视觉明显领先的同简称护木/握把；口径冲突仍严惩 -0.22！
+                        fused += 0.04 if exact_short_count >= 2 else 0.12
                     else:
                         fused -= 0.22
 

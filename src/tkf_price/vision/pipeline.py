@@ -37,6 +37,19 @@ logger = logging.getLogger(__name__)
 _NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
 _CONFUSABLE_TRANS = str.maketrans({"0": "o", "1": "l", "i": "l", "5": "s", "8": "b", "2": "z"})
 
+# 塔科夫官方 9 种 backgroundColor 实机校准 CIE Lab 原型 (L, a, b)（仅作融合层轻微软特征与白平衡参照，绝不硬过滤）
+_BG_COLOR_LAB_PROTOTYPES: dict[str, tuple[float, float, float]] = {
+    "default": (42.0, 127.0, 127.0),
+    "grey": (26.0, 126.5, 126.0),
+    "black": (16.0, 127.5, 127.5),
+    "blue": (32.0, 125.0, 121.5),
+    "violet": (27.5, 137.0, 120.0),
+    "green": (33.0, 119.5, 134.0),
+    "yellow": (45.5, 124.0, 139.0),
+    "orange": (27.0, 131.5, 134.5),
+    "red": (32.0, 141.5, 132.5),
+}
+
 
 @dataclass
 class FrameOutput:
@@ -105,9 +118,12 @@ class HybridVisionPipeline:
         self._active_frame_h: int = 1080
         self._active_frame: np.ndarray | None = None
         self._active_cell_px: float = 0.0
+        self._active_grid_regions: list[tuple[int, int, int, int, int, int]] = []
+        self._active_frame_wb_lab: tuple[float, float] = (0.0, 0.0)
         self._active_slot_hdr_cache: dict[tuple[int, int, int], str] = {}
         self._active_stack_cache: dict[tuple[int, int, int, int], int] = {}
         self._active_crop_fg_cache: dict[tuple[int, int, int, int], tuple[float, float, float, float, float, float] | None] = {}
+        self._active_crop_bg_cache: dict[tuple[int, int, int, int], tuple[float, float, float] | None] = {}
 
     def _is_strong_sprite_twin_skip_deep(
         self,
@@ -158,6 +174,9 @@ class HybridVisionPipeline:
             )
         finally:
             self._active_frame = None
+            self._active_grid_regions = []
+            self._active_frame_wb_lab = (0.0, 0.0)
+            self._active_crop_bg_cache = {}
 
     def _process_frame_impl(
         self,
@@ -299,9 +318,14 @@ class HybridVisionPipeline:
         self._active_frame_h = fh
         self._active_frame = bgr_frame
         self._active_cell_px = float(grid_out.cell_px)
+        self._active_grid_regions = [
+            (r.x, r.y, r.w, r.h, r.cols, r.rows) for r in grid_out.regions
+        ]
+        self._active_frame_wb_lab = self._estimate_frame_bg_wb(bgr_frame, grid_out.items)
         self._active_slot_hdr_cache = {}
         self._active_stack_cache = {}
         self._active_crop_fg_cache = {}
+        self._active_crop_bg_cache = {}
 
         for cell in grid_out.items:
             x0 = max(0, cell.x)
@@ -535,6 +559,9 @@ class HybridVisionPipeline:
             )
         finally:
             self._active_frame = None
+            self._active_grid_regions = []
+            self._active_frame_wb_lab = (0.0, 0.0)
+            self._active_crop_bg_cache = {}
 
     def _scan_snapshot_high_precision_impl(
         self,
@@ -557,9 +584,12 @@ class HybridVisionPipeline:
         self._active_frame_h = fh
         self._active_frame = bgr_frame
         self._active_cell_px = 0.0
+        self._active_grid_regions = []
+        self._active_frame_wb_lab = (0.0, 0.0)
         self._active_slot_hdr_cache = {}
         self._active_stack_cache = {}
         self._active_crop_fg_cache = {}
+        self._active_crop_bg_cache = {}
         self._last_yolo_out = None
 
         stage_ms: dict[str, float] = {}
@@ -621,6 +651,10 @@ class HybridVisionPipeline:
             grid_out = self.grid_detector.fuse_with_yolo(bgr_frame, grid_out, yolo_out)
             stage_ms["grid_fuse"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
         self._active_cell_px = float(grid_out.cell_px)
+        self._active_grid_regions = [
+            (r.x, r.y, r.w, r.h, r.cols, r.rows) for r in grid_out.regions
+        ]
+        self._active_frame_wb_lab = self._estimate_frame_bg_wb(bgr_frame, grid_out.items)
 
         # Phase 3：先执行检视窗混合定位与标题核验（YOLO + 经典红 [X] 双通道，无检视窗时仅 ~1.5ms）；
         # 仅用通过真实标题核验的检视窗（+ YOLO 高置信检视窗）屏蔽跨骑/内部普通网格格，绝不因随机红斑误删仓库物品！
@@ -1869,6 +1903,283 @@ class HybridVisionPipeline:
             out[u] = float(np.exp(-1.15 * dist))
         return out
 
+    @staticmethod
+    def _sample_crop_bg_lab_raw(bgr_crop: np.ndarray) -> tuple[float, float, float] | None:
+        """从格子左缘与左下缘内缩 2..6px 采样纯净暗部格底，返回未校正的 CIE Lab (L, a, b)。"""
+        if bgr_crop is None or bgr_crop.size == 0:
+            return None
+        ch, cw = bgr_crop.shape[:2]
+        if ch < 16 or cw < 16:
+            return None
+        left_strip = bgr_crop[4 : max(5, ch - 4), 2 : min(cw - 2, 6)].reshape(-1, 3)
+        bot_strip = bgr_crop[max(2, ch - 6) : ch - 2, 3 : max(4, cw // 2)].reshape(-1, 3)
+        if left_strip.size == 0 and bot_strip.size == 0:
+            return None
+        pix = (
+            np.vstack((left_strip, bot_strip))
+            if (left_strip.size > 0 and bot_strip.size > 0)
+            else (left_strip if left_strip.size > 0 else bot_strip)
+        )
+        if pix.shape[0] < 8:
+            return None
+        lum = pix.mean(axis=1)
+        cutoff = float(np.percentile(lum, 60.0))
+        dark = pix[lum <= cutoff]
+        if dark.shape[0] < 4:
+            dark = pix
+        med_bgr = np.median(dark, axis=0).astype(np.uint8).reshape(1, 1, 3)
+        med_lab = cv2.cvtColor(med_bgr, cv2.COLOR_BGR2LAB).reshape(3)
+        return float(med_lab[0]), float(med_lab[1]), float(med_lab[2])
+
+    def _estimate_frame_bg_wb(
+        self,
+        bgr_frame: np.ndarray,
+        cells: list[GridCellBox],
+    ) -> tuple[float, float]:
+        """利用帧内低饱和度格底像素估算全局色偏 (da, db)，为 ReShade / 显示器白平衡提供中性锚点（< 0.4ms）。"""
+        if bgr_frame is None or bgr_frame.size == 0 or not cells:
+            return 0.0, 0.0
+        fh, fw = bgr_frame.shape[:2]
+        neutral_a: list[float] = []
+        neutral_b: list[float] = []
+        step = max(1, len(cells) // 36)
+        for c in cells[::step][:36]:
+            x0, y0 = max(0, c.x), max(0, c.y)
+            x1, y1 = min(fw, c.x + c.w), min(fh, c.y + c.h)
+            if x1 - x0 < 20 or y1 - y0 < 20:
+                continue
+            lab = self._sample_crop_bg_lab_raw(bgr_frame[y0:y1, x0:x1])
+            if lab is None:
+                continue
+            _l, a, b = lab
+            # 仅采集中性灰/默认底色格（距中性点 (127, 127) 较近），避免被大面积黄/紫/蓝底格拉偏
+            if abs(a - 127.0) <= 6.5 and abs(b - 127.0) <= 6.5:
+                neutral_a.append(a)
+                neutral_b.append(b)
+        if len(neutral_a) < 4:
+            return 0.0, 0.0
+        da = float(np.median(neutral_a)) - 127.0
+        db = float(np.median(neutral_b)) - 127.0
+        return float(np.clip(da, -8.0, 8.0)), float(np.clip(db, -8.0, 8.0))
+
+    def _extract_cell_bg_lab(
+        self,
+        cell: GridCellBox,
+        bgr_crop: np.ndarray,
+    ) -> tuple[float, float, float] | None:
+        """提取单格经帧内中性白平衡阻尼校正后的格底 Lab 向量（帧内按格缓存）。"""
+        key = (cell.x, cell.y, cell.w, cell.h)
+        if key in self._active_crop_bg_cache:
+            return self._active_crop_bg_cache[key]
+        raw = self._sample_crop_bg_lab_raw(bgr_crop)
+        if raw is None:
+            self._active_crop_bg_cache[key] = None
+            return None
+        wb_da, wb_db = self._active_frame_wb_lab
+        res = (raw[0], raw[1] - 0.5 * wb_da, raw[2] - 0.5 * wb_db)
+        self._active_crop_bg_cache[key] = res
+        return res
+
+    @staticmethod
+    def _bg_color_soft_similarity(
+        obs_lab: tuple[float, float, float] | None,
+        bg_color: str,
+    ) -> float:
+        """计算实测格底 Lab 与物品官方 `background_color` 原型的软相似度 ∈ (0, 1]（绝不做硬过滤）。"""
+        if obs_lab is None:
+            return 0.5
+        key = (bg_color or "default").strip().lower()
+        proto = _BG_COLOR_LAB_PROTOTYPES.get(key)
+        if proto is None:
+            return 0.5
+        dl = obs_lab[0] - proto[0]
+        da = obs_lab[1] - proto[1]
+        db = obs_lab[2] - proto[2]
+        dist = float(np.sqrt(1.6 * (da * da + db * db) + 0.12 * dl * dl))
+        return float(np.exp(-dist / 12.0))
+
+    def _is_scroll_clipped_bottom(self, cell: GridCellBox) -> bool:
+        """判断当前格是否贴近可滚动容器/视口下边界（或高度被物理截短），用于滚动截半格受控恢复。"""
+        if cell.cols == 1 and cell.rows == 1 and cell.h < int(round(cell.w * 0.82)):
+            return True
+        if cell.cols > 2 or cell.rows > 2 or not self._active_grid_regions:
+            return False
+        cpx = self._active_cell_px if self._active_cell_px > 20.0 else float(max(cell.w, cell.h))
+        tol = max(14, int(round(cpx * 0.60)))
+        cx = cell.x + cell.w * 0.5
+        cy = cell.y + cell.h * 0.5
+        for rx, ry, rw, rh, _rcols, rrows in self._active_grid_regions:
+            if rrows < 6 and rh < int(round(cpx * 5.5)):
+                continue
+            if rx - 8 <= cx <= rx + rw + 8 and ry - 8 <= cy <= ry + rh + 8:
+                dist_bot = (ry + rh) - (cell.y + cell.h)
+                if -10 <= dist_bot <= tol:
+                    return True
+        return False
+
+    def _try_recover_scroll_clipped_cell(
+        self,
+        *,
+        cell: GridCellBox,
+        bgr_crop: np.ndarray,
+        clean_ocr: str,
+        norm_ocr_raw: str,
+        ocr_text: str,
+        ocr_conf: float,
+        has_cjk: bool,
+        matches: list[tuple[ItemRecord, float]],
+        visual_score_map: dict[str, float],
+        q_embs: tuple[np.ndarray, np.ndarray | None, np.ndarray | None] | None,
+        d_idx: DeepVisualIndex | None,
+    ) -> RecognitionResult | None:
+        """滚动下边界截半格恢复：仅在贴近容器下界、高置信 OCR 精确命中纵向扩展尺寸时放宽尺寸门控。
+
+        设计原则：
+        1) 仅允许纵向高度 +1 / +2（及其 90° 旋转等价尺寸），绝不放宽宽度；
+        2) 若当前观测尺寸下无精确简称匹配（例如截半 1×1 仅前缀撞上低价制退器），而纵向扩展尺寸有精确简称命中，
+           用跨尺寸视觉相似度 + `background_color` 软特征择优恢复，若扩展池内部仍高价差难分则主动抑制防 P0；
+        3) 若当前观测尺寸与纵向扩展尺寸均有精确简称命中，仅在观测格同尺寸视觉较弱且扩展候选在跨尺寸视觉+格底色上
+           呈现决定性优势时才切换恢复，避免误伤底行完好的真 1×1 物品。
+        """
+        if not self._is_scroll_clipped_bottom(cell):
+            return None
+        if ocr_conf < 0.82 or not ((has_cjk and len(norm_ocr_raw) >= 2) or len(norm_ocr_raw) >= 3):
+            return None
+
+        # 检查当前观测尺寸是否存在“严格相等”的简称命中（排除仅靠前缀拿 100 分的伪命中）
+        same_dim_exact: list[ItemRecord] = []
+        for it, _sc in matches:
+            if it.best_price <= 0:
+                continue
+            if (
+                normalize_text(it.short_name) == norm_ocr_raw
+                or normalize_text(it.en_short_name) == norm_ocr_raw
+            ):
+                same_dim_exact.append(it)
+
+        # 仅检索与观测宽度一致、高度纵向延伸 +1 或 +2 格（含旋转态）的精确简称物品
+        allowed_dims = {
+            (cell.cols, cell.rows + 1),
+            (cell.rows + 1, cell.cols),
+            (cell.cols, cell.rows + 2),
+            (cell.rows + 2, cell.cols),
+        }
+        all_exact_hits = self.db.match_short_name(
+            clean_ocr, candidate_uids=None, limit=20, min_score=99.0
+        )
+        expanded_exact: list[ItemRecord] = []
+        seen_uids: set[str] = set()
+        for it, _sc in all_exact_hits:
+            if it.uid in seen_uids or it.best_price <= 0:
+                continue
+            if "noFlea" in it.tags and it.best_price <= 1000 and "ammoBox" not in it.tags:
+                continue
+            if (it.width, it.height) not in allowed_dims:
+                continue
+            if (
+                normalize_text(it.short_name) == norm_ocr_raw
+                or normalize_text(it.en_short_name) == norm_ocr_raw
+            ):
+                seen_uids.add(it.uid)
+                expanded_exact.append(it)
+
+        if not expanded_exact:
+            return None
+
+        # 按需计算单格 DINOv2 跨尺寸特征与格底 Lab（仅对极少数贴底截半格触发，< 3ms）
+        q_vec: np.ndarray | None = q_embs[0] if (q_embs is not None and q_embs[0] is not None) else None
+        if q_vec is None and d_idx is not None and d_idx.enabled and bgr_crop is not None and bgr_crop.size > 0:
+            vecs = d_idx.embed_bgr_crops([bgr_crop])
+            if vecs is not None and len(vecs) > 0:
+                q_vec = vecs[0]
+
+        obs_bg_lab = self._extract_cell_bg_lab(cell, bgr_crop)
+        exp_uids = [it.uid for it in expanded_exact]
+        same_uids = [it.uid for it in same_dim_exact]
+        deep_scores: dict[str, float] = {}
+        if q_vec is not None and d_idx is not None and d_idx.enabled:
+            deep_scores = d_idx.score_any_uids_from_vec(q_vec, exp_uids + same_uids)
+
+        def _score_cand(it: ItemRecord) -> tuple[float, float, float]:
+            d_sc = float(deep_scores.get(it.uid, 0.0))
+            bg_sc = self._bg_color_soft_similarity(obs_bg_lab, it.background_color)
+            comb = d_sc + 0.18 * bg_sc
+            return comb, d_sc, bg_sc
+
+        exp_scored = sorted(
+            [(it, *_score_cand(it)) for it in expanded_exact],
+            key=lambda t: (round(t[1], 4), round(t[2], 4), 0 if "noFlea" in t[0].tags else 1),
+            reverse=True,
+        )
+        top_it, top_comb, top_deep, _top_bg = exp_scored[0]
+        sec_comb = exp_scored[1][1] if len(exp_scored) >= 2 else -1.0
+        margin = top_comb - sec_comb
+
+        if not same_dim_exact:
+            # 分支 A：同尺寸无严格精确简称命中 -> 绝不允许落入同尺寸低分前缀误标！
+            if len(exp_scored) == 1:
+                if (top_it.best_price < 100_000 or ocr_conf >= 0.90) and (
+                    q_vec is None or top_deep >= 0.34
+                ):
+                    return RecognitionResult(
+                        cell=cell,
+                        item=top_it,
+                        confidence=min(0.90, max(0.76, 0.62 + 0.30 * max(top_deep, 0.55))),
+                        is_low_confidence=False,
+                        matched_via="icon+ocr",
+                        ocr_text=ocr_text,
+                        ocr_conf=ocr_conf,
+                    )
+            else:
+                # 多候选均与截半精确简称匹配：若高分候选价格一致（±15%）或视觉+格底明显胜出，安全恢复；否则宁缺毋滥抑制！
+                plausible = [t[0] for t in exp_scored if t[1] >= top_comb - 0.06]
+                prices = [p.best_price for p in plausible if p.best_price > 0]
+                price_tight = bool(prices) and (max(prices) / float(max(1, min(prices))) <= 1.15)
+                if (q_vec is not None and top_deep >= 0.48 and margin >= 0.06) or (
+                    price_tight and (q_vec is None or top_deep >= 0.40)
+                ):
+                    return RecognitionResult(
+                        cell=cell,
+                        item=top_it,
+                        confidence=min(0.89, max(0.75, 0.58 + 0.34 * max(top_deep, 0.50))),
+                        is_low_confidence=False,
+                        matched_via="icon+ocr",
+                        ocr_text=ocr_text,
+                        ocr_conf=ocr_conf,
+                    )
+            return RecognitionResult(
+                cell=cell,
+                item=None,
+                confidence=0.0,
+                is_low_confidence=True,
+                matched_via="ambiguous_clipped",
+                ocr_text=ocr_text,
+                ocr_conf=ocr_conf,
+            )
+
+        # 分支 B：同尺寸与扩展尺寸均有精确简称命中（如 1×1 消焰器/护木蓝底 vs 1×2 弹匣黄底）：
+        # 仅当同尺寸视觉弱且扩展候选在跨尺寸视觉 + 格底色上占据决定性优势时恢复
+        if q_vec is None:
+            return None
+        same_best_vis = max((visual_score_map.get(it.uid, 0.0) for it in same_dim_exact), default=0.0)
+        same_best_comb = max((_score_cand(it)[0] for it in same_dim_exact), default=0.0)
+        if (
+            same_best_vis < 0.54
+            and top_deep >= 0.52
+            and top_comb >= same_best_comb + 0.14
+            and (len(exp_scored) == 1 or margin >= 0.06)
+        ):
+            return RecognitionResult(
+                cell=cell,
+                item=top_it,
+                confidence=min(0.88, max(0.76, 0.56 + 0.35 * top_deep)),
+                is_low_confidence=False,
+                matched_via="icon+ocr",
+                ocr_text=ocr_text,
+                ocr_conf=ocr_conf,
+            )
+        return None
+
     def _fuse_visual_and_shortname(
         self,
         cell: GridCellBox,
@@ -2259,6 +2570,23 @@ class HybridVisionPipeline:
                     ocr_text=ocr_text,
                 )
 
+        # Step 4B-2：滚动下边界截半格受控恢复（先于同尺寸前缀模糊匹配执行，避免截半多格被同前缀 1×1 配件误标）
+        clipped_res = self._try_recover_scroll_clipped_cell(
+            cell=cell,
+            bgr_crop=bgr_crop,
+            clean_ocr=clean_ocr,
+            norm_ocr_raw=norm_ocr_raw,
+            ocr_text=ocr_text,
+            ocr_conf=ocr_conf,
+            has_cjk=has_cjk,
+            matches=matches,
+            visual_score_map=visual_score_map,
+            q_embs=q_embs,
+            d_idx=d_idx,
+        )
+        if clipped_res is not None:
+            return clipped_res
+
         # 滚动底边/局部裁切/轻微单排错并兜底（仅限单排/单列 1×N / N×1 且 <=3 格！
         # 绝不触碰 >=2×2 穿戴槽，彻底杜绝 2×2 穿戴 SV-98/AKS-74U 误落入 2×1 脚架/枪托，同时保留 3×1 黄卡与 1×3 炼乳！）
         _major_gear_tags = ("rig", "backpack", "helmet", "armor", "gun", "preset", "container")
@@ -2641,6 +2969,28 @@ class HybridVisionPipeline:
             if it.best_price > 1000 and it.en_short_name
         }
 
+        # Step 4B-2：仅当候选池存在不同官方 `background_color` 时计算帧白平衡校正后的格底软加权（绝不硬过滤）
+        bg_bonus_map: dict[str, float] = {}
+        top_bg_pool = matches[:10]
+        distinct_bgs = {
+            (it.background_color or "default").strip().lower()
+            for it, _ in top_bg_pool
+            if (it.background_color or "default").strip().lower() in _BG_COLOR_LAB_PROTOTYPES
+        }
+        if len(distinct_bgs) >= 2 and bgr_crop is not None and bgr_crop.size > 0:
+            obs_bg_lab = self._extract_cell_bg_lab(cell, bgr_crop)
+            if obs_bg_lab is not None:
+                raw_bg_sims = {
+                    it.uid: self._bg_color_soft_similarity(obs_bg_lab, it.background_color)
+                    for it, _ in top_bg_pool
+                }
+                if raw_bg_sims:
+                    mean_bg_sim = sum(raw_bg_sims.values()) / float(len(raw_bg_sims))
+                    for uid_b, sim_b in raw_bg_sims.items():
+                        bg_bonus_map[uid_b] = float(
+                            np.clip((sim_b - mean_bg_sim) * 0.032, -0.025, 0.025)
+                        )
+
         for item, text_score in matches:
             v_score = visual_score_map.get(item.uid, 0.0)
             det_comb, det_c, det_g = det_vis_map.get(item.uid, (v_score, 0.5, max(0.0, v_score)))
@@ -2805,6 +3155,9 @@ class HybridVisionPipeline:
             if ("数字" in ocr_low_full or "数码" in ocr_low_full) and ("数码" not in nm_low and "数字" not in nm_low):
                 var_bonus -= 0.08
 
+            # Step 4B-2：官方 `background_color` 校准软特征（仅在候选池存在不同底色时作轻微软加权，绝不硬过滤）
+            bg_soft_bonus = bg_bonus_map.get(item.uid, 0.0)
+
             # 同名碰撞内融合 DINOv2+像素结构 + 色度 + 边缘 + 前景绝对明暗/色相：
             # 1×1 中文品类全名并列碰撞（如 2K scale_02 '手榴弹' 无精确简称匹配但多个手榴弹并列同分，且 DINOv2 已锁中 M67>=0.55）
             # 以 DINOv2 语义权重主导防 IconIndex 越权覆盖成 V40；其余精确简称（如 extra_15 USEC 臂带、beg_03 6L23）维持 max(v_score, det_comb)。
@@ -2854,8 +3207,8 @@ class HybridVisionPipeline:
                 raw_fused = 0.48 * v_score + 0.52 * t_norm
                 fused = raw_fused
 
-            fused = fused + var_bonus - num_penalty
-            raw_fused = raw_fused + var_bonus - num_penalty
+            fused = fused + var_bonus + bg_soft_bonus - num_penalty
+            raw_fused = raw_fused + var_bonus + bg_soft_bonus - num_penalty
             # 重罚 0₽ noFlea 任务/活动克隆体（如「文件」0₽ vs 「文件包」13.1万），不影响 0₽ 安全箱
             if item.best_price == 0 and "noFlea" in item.tags and "安全箱" not in item.name:
                 fused -= 0.35

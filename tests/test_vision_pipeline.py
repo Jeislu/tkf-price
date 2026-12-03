@@ -3064,6 +3064,247 @@ def test_step4b1_noflea_ammobox_still_prefers_flea_sibling(tmp_path: Path) -> No
     assert pipe._prefer_weapon_preset(bs_only_noflea, cell).best_price == 70_320
 
 
+def test_step4b2_scroll_clipped_bottom_edge_recovery(tmp_path: Path) -> None:
+    """Step 4B-2：贴近可滚动容器下边界的截半格在同尺寸无严格精确简称时，恢复纵向扩展精确命中或主动抑制防 P0 错价。"""
+    from tkf_price.data.icon_index import IconIndex
+    from tkf_price.models import GridCellBox
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "clipped_4b2.db", mode="pve")
+    items = [
+        ItemRecord(
+            uid="rpk_mb_1x1",
+            name="RPK-16 5.45x39 膛口制退器",
+            short_name="RPK-16 MB",
+            tags=["mods"],
+            width=1,
+            height=1,
+            best_price=427,
+            best_source=PriceSource.TRADER,
+            background_color="blue",
+        ),
+        ItemRecord(
+            uid="rpk_hg_2x1",
+            name="RPK-16 护木",
+            short_name="RPK-16",
+            tags=["mods"],
+            width=2,
+            height=1,
+            best_price=200_000,
+            best_source=PriceSource.FLEA,
+            background_color="blue",
+        ),
+    ]
+    db.save_sync_payload(
+        SyncPayload(
+            items=items,
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-03",
+        ),
+        mode="pve",
+    )
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
+    pipe._active_cell_px = 63.0
+    # 10×13 仓库滚动区域：y ∈ [77, 896]
+    pipe._active_grid_regions = [(1262, 77, 631, 820, 10, 13)]
+
+    crop = np.full((63, 63, 3), (41, 34, 23), dtype=np.uint8)
+    # 1) 位于仓库底行（y+h=870，距下边界 27px <= 37px）：精确恢复 2×1 RPK-16 护木，绝不落入 1×1 前缀 RPK-16 MB！
+    bot_cell = GridCellBox(1640, 807, 63, 63, 1, 1)
+    res_bot = pipe._fuse_visual_and_shortname(
+        cell=bot_cell,
+        bgr_crop=crop,
+        visual_cands=[],
+        ocr_text="RPK-16",
+        ocr_conf=0.99,
+    )
+    assert res_bot is not None and res_bot.item is not None
+    assert res_bot.item.uid == "rpk_hg_2x1"
+    assert not res_bot.is_low_confidence
+
+    # 2) 非底行中间格：严禁触发滚动截半跨尺寸恢复
+    mid_cell = GridCellBox(1640, 400, 63, 63, 1, 1)
+    assert pipe._is_scroll_clipped_bottom(mid_cell) is False
+
+
+def test_step4b2_bg_color_soft_feature_never_hard_filters(tmp_path: Path) -> None:
+    """Step 4B-2：`background_color` 仅作融合层轻微软加权（打破平局），绝不硬过滤压过强视觉优势。"""
+    from tkf_price.data.icon_index import IconIndex, VisualCandidate
+    from tkf_price.models import GridCellBox
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "bg_soft_4b2.db", mode="pve")
+    items = [
+        ItemRecord(
+            uid="item_violet",
+            name="测试组件（紫底）",
+            short_name="TCOMP",
+            tags=["mods"],
+            width=1,
+            height=1,
+            best_price=80_000,
+            best_source=PriceSource.FLEA,
+            background_color="violet",
+        ),
+        ItemRecord(
+            uid="item_blue",
+            name="测试组件（蓝底）",
+            short_name="TCOMP",
+            tags=["mods"],
+            width=1,
+            height=1,
+            best_price=75_000,
+            best_source=PriceSource.FLEA,
+            background_color="blue",
+        ),
+    ]
+    db.save_sync_payload(
+        SyncPayload(
+            items=items,
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-03",
+        ),
+        mode="pve",
+    )
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
+    # 实机紫底 BGR=(40, 25, 36)
+    violet_crop = np.full((63, 63, 3), (40, 25, 36), dtype=np.uint8)
+    cell = GridCellBox(100, 100, 63, 63, 1, 1)
+
+    # 1) 视觉与文本全平局 -> 紫底软加权打破平局选中 item_violet
+    res_tie = pipe._fuse_visual_and_shortname(
+        cell=cell,
+        bgr_crop=violet_crop,
+        visual_cands=[
+            VisualCandidate("item_blue", 0.72, 0.70, 0.70, False, False, ()),
+            VisualCandidate("item_violet", 0.72, 0.70, 0.70, False, False, ()),
+        ],
+        ocr_text="TCOMP",
+        ocr_conf=0.96,
+    )
+    assert res_tie is not None and res_tie.item is not None
+    assert res_tie.item.uid == "item_violet"
+
+    # 2) 当蓝底物品视觉显著领先（0.92 vs 0.45）-> 绝不硬过滤，仍正确选择 item_blue！
+    res_vis = pipe._fuse_visual_and_shortname(
+        cell=cell,
+        bgr_crop=violet_crop,
+        visual_cands=[
+            VisualCandidate("item_blue", 0.92, 0.90, 0.90, False, False, ()),
+            VisualCandidate("item_violet", 0.45, 0.45, 0.45, False, False, ()),
+        ],
+        ocr_text="TCOMP",
+        ocr_conf=0.96,
+    )
+    assert res_vis is not None and res_vis.item is not None
+    assert res_vis.item.uid == "item_blue"
+
+
+def test_step4b2_weapon_inspect_default_preset_alias_and_shared_shortname(tmp_path: Path) -> None:
+    """Step 4B-2：检视窗针对旧译名碰撞通过 `defaultPreset` 召回原厂合法配件，且同简称碰撞由 DINOv2 原始视觉分决胜。"""
+    from tkf_price.vision.weapon_inspector import WeaponInspector
+
+    db = PriceDatabase(tmp_path / "inspect_4b2.db", mode="pve")
+    sig_lsha = ItemRecord(
+        uid="sig_lsha",
+        name="SIG Sauer 枪托锁定铰链套件",
+        short_name="SIG LSHA",
+        en_name="SIG Sauer Stock Locking Hinge Assembly",
+        en_short_name="SIG LSHA",
+        tags=["mods"],
+        width=1,
+        height=1,
+        best_price=30_000,
+        best_source=PriceSource.FLEA,
+    )
+    mpx_grip = ItemRecord(
+        uid="mpx_grip",
+        name="SIG MPX手枪式握把",
+        short_name="MPX手枪式握把",
+        en_name="SIG MPX pistol grip",
+        en_short_name="MPX grip",
+        tags=["mods"],
+        width=1,
+        height=1,
+        best_price=12_000,
+        best_source=PriceSource.FLEA,
+    )
+    svds_mb = ItemRecord(
+        uid="svds_mb",
+        name="SVDS 7.62x54R膛口制退器",
+        short_name="SVDS",
+        tags=["mods"],
+        width=1,
+        height=1,
+        best_price=270,
+        best_source=PriceSource.TRADER,
+    )
+    svds_hg = ItemRecord(
+        uid="svds_hg",
+        name="SVDS聚合物护木",
+        short_name="SVDS",
+        tags=["mods"],
+        width=1,
+        height=1,
+        best_price=20_000,
+        best_source=PriceSource.FLEA,
+    )
+    db.save_sync_payload(
+        SyncPayload(
+            items=[sig_lsha, mpx_grip, svds_mb, svds_hg],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-03",
+        ),
+        mode="pve",
+    )
+
+    class _FakeDeep:
+        enabled = True
+
+        def __init__(self, scores: dict[str, float]) -> None:
+            self._scores = scores
+
+        def score_any_uids_from_vec(self, q_vec: np.ndarray, uids: list[str]) -> dict[str, float]:
+            return {u: self._scores.get(u, 0.15) for u in uids}
+
+    wi = WeaponInspector(db=db, ocr=OcrEngine(enabled=False))
+    crop = np.full((63, 63, 3), 80, dtype=np.uint8)
+    q_vec = np.ones((16,), dtype=np.float32)
+
+    # 1) 旧译名 "MCX/MPX" -> 通过 default_mod_set 召回 SIG LSHA 并由 DINOv2 (0.84) 核验胜出
+    entry1, is_ammo1 = wi._match_single_mod_slot_ex(
+        sx=0, sy=0, sw=63, sh=63, crop=crop,
+        ocr_text="MCX/MPX", ocr_conf=0.95, q_vec=q_vec,
+        mod_uids=("sig_lsha", "mpx_grip"),
+        mod_items_all=[sig_lsha, mpx_grip],
+        weapon_calibers={"9x19"},
+        weapon_tokens={"mpx", "sig"},
+        deep_index=_FakeDeep({"sig_lsha": 0.84, "mpx_grip": 0.20}),  # type: ignore[arg-type]
+        default_mod_set=frozenset({"sig_lsha"}),
+    )
+    assert not is_ammo1 and entry1 is not None and entry1.item.uid == "sig_lsha"
+
+    # 2) 同简称 "SVDS" 碰撞：即使两个配件视觉分都不高（0.38 vs 0.18），不钳制 0.40 下限确保正确选中 svds_hg
+    entry2, is_ammo2 = wi._match_single_mod_slot_ex(
+        sx=0, sy=0, sw=63, sh=63, crop=crop,
+        ocr_text="SVDS", ocr_conf=0.98, q_vec=q_vec,
+        mod_uids=("svds_mb", "svds_hg"),
+        mod_items_all=[svds_mb, svds_hg],
+        weapon_calibers={"7.62x54"},
+        weapon_tokens={"svds"},
+        deep_index=_FakeDeep({"svds_mb": 0.18, "svds_hg": 0.38}),  # type: ignore[arg-type]
+        default_mod_set=frozenset({"svds_mb", "svds_hg"}),
+    )
+    assert not is_ammo2 and entry2 is not None and entry2.item.uid == "svds_hg"
+
+
+
 
 
 
