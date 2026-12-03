@@ -160,6 +160,8 @@ def main() -> int:
             "cell_px": round(float(out.cell_px), 2),
             "state_det": [sd_new, sd_act],
             "elapsed_ms": elapsed_ms,
+            "stage_ms": dict(out.stage_ms),
+            "circuit_breakers": dict(out.circuit_breakers),
             "detected_cells": det_n,
             "tagged_count": tag_n,
             "untagged_detected_cells": unt_n,

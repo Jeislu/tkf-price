@@ -48,6 +48,8 @@ class DataConfig:
     icon_download_concurrency: int = 12
     request_timeout_sec: int = 25
     flea_price_strategy: str = "avg24h"  # "avg24h" | "last_low"
+    flea_deduct_fee: bool = False
+    intel_center_level: int = 0
     fallback_usd_to_rub: float = 150.0
     fallback_eur_to_rub: float = 165.0
 

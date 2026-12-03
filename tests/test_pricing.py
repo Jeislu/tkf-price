@@ -5,6 +5,7 @@ from tkf_price.data.pricing import (
     build_overlay_tag,
     classify_tier,
     compute_best_price,
+    estimate_flea_fee,
     format_price_zh,
 )
 from tkf_price.models import GridCellBox, ItemRecord, PriceSource, RecognitionResult, ValueTier
@@ -358,6 +359,35 @@ def test_compute_best_price_low_liquidity_mod_guard() -> None:
         is_mod=False,
     )
     assert best_key == 3_000_000 and src_key == PriceSource.FLEA
+
+
+def test_estimate_flea_fee_and_optional_net_price_deduction() -> None:
+    """Step 4B-1 回归：跳蚤手续费估算、情报中心 3 级减免及可选净价防倒挂比价。"""
+    assert estimate_flea_fee(0, 10_000) == 0
+    assert estimate_flea_fee(10_000, 0) == 0
+
+    fee_lv0 = estimate_flea_fee(10_000, 10_000, intel_center_level=0)
+    fee_lv3 = estimate_flea_fee(10_000, 10_000, intel_center_level=3)
+    assert fee_lv0 == 600
+    assert fee_lv3 == 420
+
+    # 1) 默认 deduct_fee=False 维持毛价：跳蚤 10,000 > 商人 9,500 -> 市
+    flea_g, best_g, src_g = compute_best_price(
+        10_000, 10_000, 9_500, base_price=10_000, deduct_fee=False
+    )
+    assert (flea_g, best_g, src_g) == (10_000, 10_000, PriceSource.FLEA)
+
+    # 2) 开启 deduct_fee=True（无情报中心 3 级）：净价 9,400 < 商人 9,500 -> 自动切为商 9,500
+    flea_n0, best_n0, src_n0 = compute_best_price(
+        10_000, 10_000, 9_500, base_price=10_000, deduct_fee=True, intel_center_level=0
+    )
+    assert (flea_n0, best_n0, src_n0) == (10_000, 9_500, PriceSource.TRADER)
+
+    # 3) 情报中心 3 级减免 30% 手续费：净价 9,580 > 商人 9,500 -> 保持市并输出净价 9,580
+    flea_n3, best_n3, src_n3 = compute_best_price(
+        10_000, 10_000, 9_500, base_price=10_000, deduct_fee=True, intel_center_level=3
+    )
+    assert (flea_n3, best_n3, src_n3) == (10_000, 9_580, PriceSource.FLEA)
 
 
 

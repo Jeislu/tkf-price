@@ -29,6 +29,10 @@ data:
   request_timeout_sec: 25
   # 跳蚤价格取值策略: "avg24h" (优先24小时均价，抗毛刺) | "last_low" (优先实时最低价)
   flea_price_strategy: "avg24h"
+  # 是否在跳蚤与商人比价时扣除预估跳蚤上架手续费（默认 false 显示毛价；设为 true 可避免把扣费后低于商人的物品标成「市」）
+  flea_deduct_fee: false
+  # 藏身处情报中心等级（0~3；3 级享受跳蚤手续费 -30% 减免，仅在 flea_deduct_fee=true 时生效）
+  intel_center_level: 0
   # 货币默认汇率兜底（仅降级路径使用，主接口已由服务端统一折算 priceRUB）
   fallback_usd_to_rub: 150.0
   fallback_eur_to_rub: 165.0

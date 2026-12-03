@@ -19,7 +19,7 @@ import httpx
 
 from tkf_price.config import DataConfig
 from tkf_price.data.pricing import compute_best_price
-from tkf_price.models import ItemRecord
+from tkf_price.models import ItemRecord, PriceSource
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,12 @@ query ItemsQuery($lang: LanguageCode!, $gameMode: GameMode!) {
         name
       }
     }
+    containsItems {
+      count
+      item {
+        id
+      }
+    }
   }
 }
 """
@@ -89,6 +95,7 @@ class SyncPayload:
     not_modified: bool = False
     # weapon_or_preset_uid -> (recursive_legal_mod_uids, default_preset_mod_uids)
     weapon_legal_mods: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
+    ammo_box_unpacked: bool = False
 
 
 class TarkovApiClient:
@@ -248,6 +255,7 @@ class TarkovApiClient:
             etag=effective_etag,
             not_modified=False,
             weapon_legal_mods=weapon_legal_mods,
+            ammo_box_unpacked=True,
         )
 
     @staticmethod
@@ -322,6 +330,44 @@ class TarkovApiClient:
 
         return graph
 
+    @staticmethod
+    def _apply_unpacked_ammobox_prices(
+        records: list[ItemRecord],
+        contains_map: dict[str, list[tuple[str, int]]],
+    ) -> int:
+        """利用 containsItems 为禁售 (noFlea) 弹药包计算“包内发数 × 单发价”真实价值（替代 450₽ 纸盒商人价）。"""
+        if not records or not contains_map:
+            return 0
+        by_uid = {r.uid: r for r in records}
+        updated = 0
+        for rec in records:
+            if "ammoBox" not in rec.tags or "noFlea" not in rec.tags:
+                continue
+            children = contains_map.get(rec.uid)
+            if not children:
+                continue
+            unpacked_best = 0
+            unpacked_trader = 0
+            unpacked_flea = 0
+            for child_uid, qty in children:
+                if qty <= 0:
+                    continue
+                child = by_uid.get(child_uid)
+                if child is None or child.best_price <= 0:
+                    continue
+                unpacked_best += qty * child.best_price
+                unpacked_trader += qty * child.trader_price_rub
+                if child.best_source == PriceSource.FLEA:
+                    unpacked_flea += qty * child.best_price
+            if unpacked_best > rec.best_price:
+                rec.best_price = unpacked_best
+                rec.trader_price_rub = max(rec.trader_price_rub, unpacked_trader)
+                rec.best_source = (
+                    PriceSource.FLEA if unpacked_flea > unpacked_trader else PriceSource.TRADER
+                )
+                updated += 1
+        return updated
+
     def _parse_json_cdn_items(
         self,
         raw_items_dict: dict[str, dict[str, Any]],
@@ -332,6 +378,7 @@ class TarkovApiClient:
         en_dict = en_map or {}
         is_en_lang = lang.lower() == "en"
         records: list[ItemRecord] = []
+        contains_map: dict[str, list[tuple[str, int]]] = {}
         for uid_key, raw in raw_items_dict.items():
             uid = str(raw.get("id") or uid_key)
             if not uid:
@@ -346,6 +393,15 @@ class TarkovApiClient:
 
             types = [str(t) for t in (raw.get("types") or [])]
             flea_allowed = "noFlea" not in types
+            if "ammoBox" in types and "noFlea" in types:
+                raw_ci = raw.get("containsItems") or []
+                parsed_ci = [
+                    (str(ci.get("item") or ""), int(ci.get("count") or 0))
+                    for ci in raw_ci
+                    if ci.get("item") and int(ci.get("count") or 0) > 0
+                ]
+                if parsed_ci:
+                    contains_map[uid] = parsed_ci
 
             best_trader_rub = 0
             best_trader_name = ""
@@ -373,6 +429,8 @@ class TarkovApiClient:
                 base_price=base_price,
                 last_offer_count=last_offer_count,
                 is_mod=("mods" in types),
+                deduct_fee=self.cfg.flea_deduct_fee,
+                intel_center_level=self.cfg.intel_center_level,
             )
 
             w = max(1, int(raw.get("width") or 1))
@@ -411,6 +469,7 @@ class TarkovApiClient:
                     last_offer_count=last_offer_count,
                 )
             )
+        self._apply_unpacked_ammobox_prices(records, contains_map)
         return records
 
     def _fetch_via_graphql(
@@ -448,10 +507,22 @@ class TarkovApiClient:
 
         raw_items: list[dict[str, Any]] = body.get("data", {}).get("items", [])
         records: list[ItemRecord] = []
+        contains_map: dict[str, list[tuple[str, int]]] = {}
         for raw in raw_items:
             uid = str(raw.get("id") or "")
             if not uid:
                 continue
+            types = [str(t) for t in (raw.get("types") or [])]
+            if "ammoBox" in types and "noFlea" in types:
+                parsed_ci = [
+                    (str((ci.get("item") or {}).get("id") or ""), int(ci.get("count") or 0))
+                    for ci in (raw.get("containsItems") or [])
+                    if isinstance(ci, dict)
+                    and (ci.get("item") or {}).get("id")
+                    and int(ci.get("count") or 0) > 0
+                ]
+                if parsed_ci:
+                    contains_map[uid] = parsed_ci
             sell_for = raw.get("sellFor") or []
             flea_allowed = False
             best_trader_rub = 0
@@ -477,6 +548,10 @@ class TarkovApiClient:
                 flea_last_low=last_low,
                 trader_price_rub=best_trader_rub,
                 strategy=self.cfg.flea_price_strategy,
+                base_price=base_price,
+                is_mod=("mods" in types),
+                deduct_fee=self.cfg.flea_deduct_fee,
+                intel_center_level=self.cfg.intel_center_level,
             )
 
             w = max(1, int(raw.get("width") or 1))
@@ -487,7 +562,7 @@ class TarkovApiClient:
                     uid=uid,
                     name=str(raw.get("name") or "").strip(),
                     short_name=str(raw.get("shortName") or "").strip(),
-                    tags=[str(t) for t in (raw.get("types") or [])],
+                    tags=types,
                     slots=w * h,
                     width=w,
                     height=h,
@@ -510,4 +585,5 @@ class TarkovApiClient:
                     updated_at=str(raw.get("updated") or ""),
                 )
             )
+        self._apply_unpacked_ammobox_prices(records, contains_map)
         return records

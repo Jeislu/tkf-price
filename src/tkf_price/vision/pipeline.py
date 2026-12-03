@@ -12,7 +12,7 @@ import numpy as np
 
 from tkf_price.config import AppConfig
 from tkf_price.data.deep_embedder import DeepVisualIndex
-from tkf_price.data.icon_index import IconIndex, VisualCandidate
+from tkf_price.data.icon_index import IconIndex, VisualCandidate, extract_fg_color_stats
 from tkf_price.data.price_db import PriceDatabase, normalize_text
 from tkf_price.data.pricing import build_overlay_tag
 from tkf_price.models import (
@@ -46,6 +46,8 @@ class FrameOutput:
     results: list[RecognitionResult]
     elapsed_ms: float
     inspect_summaries: list[InspectWindowSummary] = field(default_factory=list)
+    stage_ms: dict[str, float] = field(default_factory=dict)
+    circuit_breakers: dict[str, int] = field(default_factory=dict)
 
 
 class HybridVisionPipeline:
@@ -84,6 +86,7 @@ class HybridVisionPipeline:
             db=self.db,
             ocr=self.ocr,
             deep_index=self.deep_index,
+            fused_confidence=cfg.vision.fused_confidence,
         )
         self.cache = CellFrameCache(
             stable_frames_required=cfg.vision.stable_frames_required,
@@ -559,26 +562,34 @@ class HybridVisionPipeline:
         self._active_crop_fg_cache = {}
         self._last_yolo_out = None
 
+        stage_ms: dict[str, float] = {}
+        circuit_breakers: dict[str, int] = {}
+
         # 非背包界面极速守卫：
         # 1) ~1.5ms 纯几何状态检测直接秒拒 3D 跑图/跳蚤列表/改枪界面；
         #    若 Canny 因暗夜/双检视弹窗覆盖率过高返回 False，仅再花 ~0.3~6ms 校验顶栏是否正处于激活态『装备』页；
         # 2) ~10ms 单行 rec-only 顶栏标签检查拦截商人交易/跳蚤市场/武器构建界面；
         #    仅对低分辨率合成单测帧（fh < 640）跳过实机全屏门控。
+        t_stage = time.perf_counter()
         if fh >= 640 and fw >= 1000:
             sd_ok = self.state_detector.detect_raw(bgr_frame, already_active=False)
             if not sd_ok:
                 sd_ok = bool(self.ocr.enabled and self.ocr.is_active_gear_screen(bgr_frame))
             if not sd_ok:
+                stage_ms["state_gate"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
                 return FrameOutput(
                     inventory_open=False,
                     cell_px=0.0,
                     tags=[],
                     results=[],
                     elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    stage_ms=stage_ms,
+                    circuit_breakers=circuit_breakers,
                 )
             if self.ocr.enabled:
                 neg_ui = self.ocr.detect_negative_ui_screen(bgr_frame)
                 if neg_ui is not None:
+                    stage_ms["state_gate"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
                     logger.info("F2 快照跳过非背包界面: %s", neg_ui)
                     return FrameOutput(
                         inventory_open=False,
@@ -586,9 +597,14 @@ class HybridVisionPipeline:
                         tags=[],
                         results=[],
                         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        stage_ms=stage_ms,
+                        circuit_breakers=circuit_breakers,
                     )
+        stage_ms["state_gate"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
+        t_stage = time.perf_counter()
         grid_out = self.grid_detector.detect(bgr_frame)
+        stage_ms["grid_classic"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
         # Phase 2：纯 ONNX 合成训练 YOLO11n（~38ms）与经典亚像素网格混合融合（拆并框 / 修切框 / 补漏框 / 屏蔽检视窗）
         yolo_out: YoloDetectionResult | None = None
         if (
@@ -597,13 +613,18 @@ class HybridVisionPipeline:
             and fh >= 640
             and fw >= 1000
         ):
+            t_stage = time.perf_counter()
             yolo_out = self.yolo_detector.detect(bgr_frame)
+            stage_ms["yolo"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
             self._last_yolo_out = yolo_out
+            t_stage = time.perf_counter()
             grid_out = self.grid_detector.fuse_with_yolo(bgr_frame, grid_out, yolo_out)
+            stage_ms["grid_fuse"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
         self._active_cell_px = float(grid_out.cell_px)
 
         # Phase 3：先执行检视窗混合定位与标题核验（YOLO + 经典红 [X] 双通道，无检视窗时仅 ~1.5ms）；
         # 仅用通过真实标题核验的检视窗（+ YOLO 高置信检视窗）屏蔽跨骑/内部普通网格格，绝不因随机红斑误删仓库物品！
+        t_stage = time.perf_counter()
         inspect_summaries: list[InspectWindowSummary] = []
         inspect_results: list[RecognitionResult] = []
         confirmed_inspect_boxes: list[tuple[int, int, int, int]] = []
@@ -644,6 +665,7 @@ class HybridVisionPipeline:
                 for ib in yolo_out.inspects:
                     if ib.conf >= 0.55 and ib.w >= int(round(cpx_chk * 5.0)) and ib.h >= int(round(cpx_chk * 4.5)):
                         confirmed_inspect_boxes.append((ib.x, ib.y, ib.w, ib.h))
+        stage_ms["inspect"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
         valid_cells: list[tuple[GridCellBox, np.ndarray]] = []
         for cell in grid_out.items:
@@ -670,6 +692,8 @@ class HybridVisionPipeline:
                 tags=[],
                 results=[],
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                stage_ms=stage_ms,
+                circuit_breakers=circuit_breakers,
             )
 
         icon_index = self.icon_index
@@ -677,6 +701,7 @@ class HybridVisionPipeline:
         equip_x_limit = int(round(fw * 0.62))
 
         # 1) 全量平移容错像素匹配（~60~100ms，无普通网格格但有检视窗时直接跳过）
+        t_stage = time.perf_counter()
         batch_visual = (
             icon_index.match_batch(
                 [(crop, cell.cols, cell.rows) for cell, crop in valid_cells],
@@ -686,9 +711,11 @@ class HybridVisionPipeline:
             if valid_cells
             else []
         )
+        stage_ms["icon_match"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
         # 2) Wave 1（像素 + 极速 rec-only 先行）：在 ~0.5s 内直接锁定 80%~88% 清晰物品，
         #    把 DINOv2 与拼图 DBNet 算力 100% 集中到真正疑难/穿戴/高价未决格（107 格满仓耗时从 3.8s 暴降至 ~1.9s！）
+        t_stage = time.perf_counter()
         results: list[RecognitionResult] = []
         wave1_ocr_cache: list[tuple[str, float]] = [("", 0.0)] * len(valid_cells)
         merged_cands: list[list[VisualCandidate]] = list(batch_visual)
@@ -698,12 +725,18 @@ class HybridVisionPipeline:
         need_deep_indices: list[int] = []
 
         dense_frame = len(valid_cells) > 75
+        w1_ocr_cut = 0
+        w1_inv_cut = 0
         for idx_i, ((cell, crop), vc) in enumerate(zip(valid_cells, batch_visual, strict=True)):
             elapsed_w1_ms = (time.perf_counter() - t0) * 1000.0
             is_char_2x2 = cell.cols == 2 and cell.rows == 2 and cell.x < equip_x_limit
             # 极端慢机/满负载 CPU 争用下 Wave 1 硬预算保护（78% 预算后余格直接走零延迟视觉决策，严守 < 3s 硬上限）
             allow_ocr_w1 = elapsed_w1_ms < budget_ms * 0.78
             allow_inv_w1 = allow_ocr_w1 and ((not dense_frame) or (elapsed_w1_ms < budget_ms * 0.45))
+            if not allow_ocr_w1:
+                w1_ocr_cut += 1
+            elif dense_frame and not allow_inv_w1:
+                w1_inv_cut += 1
             rec, _, _, defer = self._finalize_cell_recognition(
                 cell=cell,
                 bgr_crop=crop,
@@ -767,61 +800,67 @@ class HybridVisionPipeline:
             )
             if not locked_in_wave1:
                 need_deep_indices.append(idx_i)
+        stage_ms["wave1"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
+        if w1_ocr_cut:
+            circuit_breakers["w1_ocr_cut"] = w1_ocr_cut
+        if w1_inv_cut:
+            circuit_breakers["w1_inv_cut"] = w1_inv_cut
 
         # 3) 对未决格与左侧 2×2 穿戴槽集中执行一次批量 DINOv2-Small 深度视觉推理（高负载慢机按预算自适应限流/熔断保 <3s！）
         # Tier S-2 优化：对像素强命中且属于同模钥匙/弹药孪生家族的 1×1 格跳过 DINOv2（DINOv2 无法区分像素全同的钥匙编号，
         # 跳过后立省 300-450ms 并把预算全部留给 Wave 2/3 OCR 精读！）
+        t_stage = time.perf_counter()
         elapsed_pre_deep = (time.perf_counter() - t0) * 1000.0
         deep_run_indices = [
             idx_i
             for idx_i in need_deep_indices
             if not self._is_strong_sprite_twin_skip_deep(valid_cells[idx_i][0], batch_visual[idx_i])
         ]
-        if (
-            deep_run_indices
-            and deep_index is not None
-            and deep_index.enabled
-            and elapsed_pre_deep < budget_ms * 0.70
-        ):
-            if elapsed_pre_deep > budget_ms * 0.48 and len(deep_run_indices) > 20:
-                deep_run_indices = sorted(
-                    deep_run_indices,
-                    key=lambda i: (
-                        0 if (valid_cells[i][0].cols == 2 and valid_cells[i][0].rows == 2 and valid_cells[i][0].x < equip_x_limit) else 1,
-                        0 if (batch_visual[i] and batch_visual[i][0].has_visual_twin) else 1,
-                        -(batch_visual[i][0].score if batch_visual[i] else 0.0),
-                    ),
-                )[:20]
-            deep_queries = [
-                (valid_cells[i][1], valid_cells[i][0].cols, valid_cells[i][0].rows)
-                for i in deep_run_indices
-            ]
-            deep_equip_flags = [
-                (
-                    valid_cells[i][0].cols == 2
-                    and valid_cells[i][0].rows == 2
-                    and valid_cells[i][0].x < equip_x_limit
-                )
-                for i in deep_run_indices
-            ]
-            batch_deep, batch_embs = deep_index.match_batch_with_embeddings(
-                deep_queries,
-                top_k=10,
-                check_rotation=True,
-                allow_equip_flags=deep_equip_flags,
-            )
-            for idx_i, dmap, qemb in zip(deep_run_indices, batch_deep, batch_embs, strict=True):
-                q_embs_list[idx_i] = qemb
-                if dmap:
-                    merged_cands[idx_i] = self._merge_pixel_and_deep_candidates(
-                        cell=valid_cells[idx_i][0],
-                        bgr_crop=valid_cells[idx_i][1],
-                        pixel_cands=batch_visual[idx_i],
-                        deep_map=dmap,
-                        q_embs=qemb,
-                        icon_index=icon_index,
-                        deep_index=deep_index,
+        if deep_run_indices and deep_index is not None and deep_index.enabled:
+            if elapsed_pre_deep >= budget_ms * 0.70:
+                circuit_breakers["deep_budget_skip"] = len(deep_run_indices)
+            else:
+                if elapsed_pre_deep > budget_ms * 0.48 and len(deep_run_indices) > 20:
+                    circuit_breakers["deep_capped"] = len(deep_run_indices) - 20
+                    deep_run_indices = sorted(
+                        deep_run_indices,
+                        key=lambda i: (
+                            0 if (valid_cells[i][0].cols == 2 and valid_cells[i][0].rows == 2 and valid_cells[i][0].x < equip_x_limit) else 1,
+                            0 if (batch_visual[i] and batch_visual[i][0].has_visual_twin) else 1,
+                            -(batch_visual[i][0].score if batch_visual[i] else 0.0),
+                        ),
+                    )[:20]
+                deep_queries = [
+                    (valid_cells[i][1], valid_cells[i][0].cols, valid_cells[i][0].rows)
+                    for i in deep_run_indices
+                ]
+                deep_equip_flags = [
+                    (
+                        valid_cells[i][0].cols == 2
+                        and valid_cells[i][0].rows == 2
+                        and valid_cells[i][0].x < equip_x_limit
                     )
+                    for i in deep_run_indices
+                ]
+                batch_deep, batch_embs = deep_index.match_batch_with_embeddings(
+                    deep_queries,
+                    top_k=10,
+                    check_rotation=True,
+                    allow_equip_flags=deep_equip_flags,
+                )
+                for idx_i, dmap, qemb in zip(deep_run_indices, batch_deep, batch_embs, strict=True):
+                    q_embs_list[idx_i] = qemb
+                    if dmap:
+                        merged_cands[idx_i] = self._merge_pixel_and_deep_candidates(
+                            cell=valid_cells[idx_i][0],
+                            bgr_crop=valid_cells[idx_i][1],
+                            pixel_cands=batch_visual[idx_i],
+                            deep_map=dmap,
+                            q_embs=qemb,
+                            icon_index=icon_index,
+                            deep_index=deep_index,
+                        )
+        stage_ms["deep"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
         # 用刚融合好的 DINOv2+像素向量重新核验 Wave 1 文本（0.01ms/格），已确凿的直接锁定不进 Wave 2！
         need_wave2: list[int] = []
@@ -886,6 +925,7 @@ class HybridVisionPipeline:
             need_wave2.append(idx_i)
 
         # Wave 2：每块 24 格拼图批量 DBNet det+rec（低余量时自适应缩块并严守 380ms 堆叠预算红线，杜绝 2.0× 慢机超 3s！）
+        t_stage = time.perf_counter()
         need_wave2.sort(
             key=lambda i: (
                 0 if (merged_cands[i] and merged_cands[i][0].has_visual_twin) else 1,
@@ -900,6 +940,7 @@ class HybridVisionPipeline:
             while c_start < len(need_wave2):
                 rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
                 if rem_ms <= 380.0:
+                    circuit_breakers["w2_budget_cut"] = len(need_wave2) - c_start
                     break
                 eff_sz = 12 if rem_ms < 580.0 else w2_chunk_sz
                 chunk_idxs = need_wave2[c_start : c_start + eff_sz]
@@ -979,8 +1020,10 @@ class HybridVisionPipeline:
                         and best_rec.matched_via not in ("slot_blocked", "ambiguous_twin")
                     ):
                         need_wave3.append(idx_i)
+        stage_ms["wave2"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
         # 显式预留 ~240ms 给堆叠数量读取（优先于 Wave 3 执行，彻底消除 beg_11 24 格弹药被预算截断成 stk=1！）
+        t_stage = time.perf_counter()
         stack_priority_indices = [
             idx_i
             for idx_i, rec in enumerate(results)
@@ -997,8 +1040,9 @@ class HybridVisionPipeline:
             )
         )
         if stack_priority_indices and self.ocr.enabled:
-            for idx_i in stack_priority_indices:
+            for pos_s, idx_i in enumerate(stack_priority_indices):
                 if (time.perf_counter() - t0) * 1000.0 >= budget_ms - 60.0:
+                    circuit_breakers["stack_budget_cut"] = len(stack_priority_indices) - pos_s
                     break
                 rec = results[idx_i]
                 c_box = valid_cells[idx_i][0]
@@ -1015,11 +1059,14 @@ class HybridVisionPipeline:
                     )
                     self._active_stack_cache[s_key] = stk_val
                     rec.stack_count = stk_val
+        stage_ms["stack"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
         # Wave 3：分块拼图 CLAHE+锐化+宽格最右角增强精读（严守 360ms 余量防止单块 ~270ms 压线超预算！）
+        t_stage = time.perf_counter()
         if need_wave3 and self.ocr.enabled:
             for c_start in range(0, len(need_wave3), w2_chunk_sz):
                 if (time.perf_counter() - t0) * 1000.0 >= budget_ms - 360.0:
+                    circuit_breakers["w3_budget_cut"] = len(need_wave3) - c_start
                     break
                 chunk_idxs = need_wave3[c_start : c_start + w2_chunk_sz]
                 if hasattr(self.ocr, "read_short_names_batch_precise"):
@@ -1057,8 +1104,10 @@ class HybridVisionPipeline:
                         or enh_fused.confidence > cur.confidence
                     ):
                         results[idx_i] = enh_fused
+        stage_ms["wave3"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
         # 对 Wave 2 因超密满仓超时未及 DBNet 的残留格，做一次严格纯视觉兜底（绝不卡在 defer 空态）
+        t_stage = time.perf_counter()
         for idx_i in need_wave2:
             if idx_i not in wave2_processed:
                 cur = results[idx_i]
@@ -1215,6 +1264,8 @@ class HybridVisionPipeline:
                 now=time.monotonic(),
             )
 
+        stage_ms["post_split"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
+
         tags: list[OverlayTag] = []
         for rec in final_results:
             tag = build_overlay_tag(rec, self.cfg.display)
@@ -1228,6 +1279,8 @@ class HybridVisionPipeline:
             results=final_results,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             inspect_summaries=inspect_summaries,
+            stage_ms=stage_ms,
+            circuit_breakers=circuit_breakers,
         )
 
     def refine_locked_output_on_hover(
@@ -1738,58 +1791,23 @@ class HybridVisionPipeline:
         bgr: np.ndarray,
         alpha: np.ndarray | None = None,
     ) -> tuple[float, float, float, float, float, float] | None:
-        """提取中心前景的绝对 (L, a, b, S, V_p90, fg_w_ratio) 统计量（下采样 <=48px，单次 <0.08ms）。"""
-        if bgr is None or bgr.size == 0:
-            return None
-        h, w = bgr.shape[:2]
-        if h < 12 or w < 12:
-            return None
-        max_side = max(h, w)
-        if max_side > 48:
-            sc = 48.0 / float(max_side)
-            nw = max(12, int(round(w * sc)))
-            nh = max(12, int(round(h * sc)))
-            bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
-            if alpha is not None:
-                alpha = cv2.resize(alpha, (nw, nh), interpolation=cv2.INTER_AREA)
-            h, w = nh, nw
-        y0, y1 = int(round(h * 0.18)), max(int(round(h * 0.18)) + 4, int(round(h * 0.85)))
-        x0, x1 = int(round(w * 0.10)), max(int(round(w * 0.10)) + 4, int(round(w * 0.88)))
-        roi = bgr[y0:y1, x0:x1]
-        if roi.size == 0:
-            return None
-        if alpha is not None:
-            mask = alpha[y0:y1, x0:x1] > 40
-        else:
-            bg = np.array([36.0, 39.0, 42.0], dtype=np.float32)
-            diff = np.linalg.norm(roi.astype(np.float32) - bg, axis=2)
-            mask = diff > 14.0
-        if int(np.count_nonzero(mask)) < 8:
-            mask = np.ones(roi.shape[:2], dtype=bool)
-        lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV).astype(np.float32)
-        fg_lab = lab[mask]
-        fg_hsv = hsv[mask]
-        _, xs = np.where(mask)
-        fg_w_ratio = float(xs.max() - xs.min() + 1) / float(max(1, roi.shape[1])) if len(xs) else 1.0
-        return (
-            float(fg_lab[:, 0].mean()),
-            float(fg_lab[:, 1].mean()),
-            float(fg_lab[:, 2].mean()),
-            float(fg_hsv[:, 1].mean()),
-            float(np.percentile(fg_hsv[:, 2], 90)),
-            fg_w_ratio,
-        )
+        """提取中心前景的绝对 (L, a, b, S, V_p90, fg_w_ratio) 统计量（复用 icon_index 共享实现）。"""
+        return extract_fg_color_stats(bgr, alpha)
 
     def _get_icon_fg_stats(
         self,
         uid: str,
         portrait: bool,
     ) -> tuple[float, float, float, float, float, float] | None:
-        """懒加载并永久缓存官方图标的前景绝对色度/亮度统计（使用 np.fromfile 100% 兼容 Windows 中文路径！）。"""
+        """优先 O(1) 读取 icon_index.npz 预计算前景色度统计，缺失时平滑降级为磁盘懒加载（兼容旧索引）。"""
         key = (uid, portrait)
         if key in self._icon_fg_cache:
             return self._icon_fg_cache[key]
+        if hasattr(self.icon_index, "get_fg_color_stats"):
+            precomputed = self.icon_index.get_fg_color_stats(uid, portrait)
+            if precomputed is not None:
+                self._icon_fg_cache[key] = precomputed
+                return precomputed
         stats = None
         for ext in (".webp", ".png"):
             p = self._icons_dir / f"{uid}{ext}"
@@ -2631,12 +2649,12 @@ class HybridVisionPipeline:
             # 淘汰存在同名带标签主体的无标签重复克隆（如 加密U盘 tags=[] 10万）
             if not item.tags and item.name in tagged_canonical_names:
                 continue
-            # 淘汰存在同名可交易本体的 0₽/450₽ 禁售克隆体（杜绝 0₽ 文件压死 13.1万文件包、450₽ BT盒触发 force_low_conf！）
+            # 淘汰存在同名可交易本体的 0₽/禁售克隆体（含禁售弹药包拆包后仍应优先同名可上跳蚤弹药包！）
             if (
                 "noFlea" in item.tags
                 and "安全箱" not in item.name
                 and (
-                    (item.best_price <= 1000 and item.name in tradable_names)
+                    ((item.best_price <= 1000 or "ammoBox" in item.tags) and item.name in tradable_names)
                     or (item.best_price == 0 and normalize_text(item.en_short_name) in tradable_en_shorts)
                 )
             ):
@@ -2877,7 +2895,7 @@ class HybridVisionPipeline:
                 "noFlea" in c_item.tags
                 and "安全箱" not in c_item.name
                 and (
-                    (c_item.best_price <= 1000 and c_item.name in tradable_names)
+                    ((c_item.best_price <= 1000 or "ammoBox" in c_item.tags) and c_item.name in tradable_names)
                     or (c_item.best_price == 0 and normalize_text(c_item.en_short_name) in tradable_en_shorts)
                 )
             ):
@@ -2978,7 +2996,7 @@ class HybridVisionPipeline:
         """
         if item is None:
             return None
-        if "ammoBox" in item.tags and "noFlea" in item.tags and item.best_price <= 1000:
+        if "ammoBox" in item.tags and "noFlea" in item.tags:
             same_name_hits = self.db.match_full_name(item.name, limit=4, min_score=99.0)
             for cand, _ in same_name_hits:
                 if (

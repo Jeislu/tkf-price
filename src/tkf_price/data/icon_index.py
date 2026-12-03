@@ -103,6 +103,73 @@ def extract_query_features(
     return l_vec, ab_vec, grad_vec
 
 
+def extract_fg_color_stats(
+    bgr: np.ndarray,
+    alpha: np.ndarray | None = None,
+) -> tuple[float, float, float, float, float, float] | None:
+    """提取中心前景的绝对 (L, a, b, S, V_p90, fg_w_ratio) 统计量（下采样 <=48px，单次 <0.08ms）。"""
+    if bgr is None or bgr.size == 0:
+        return None
+    h, w = bgr.shape[:2]
+    if h < 12 or w < 12:
+        return None
+    max_side = max(h, w)
+    if max_side > 48:
+        sc = 48.0 / float(max_side)
+        nw = max(12, int(round(w * sc)))
+        nh = max(12, int(round(h * sc)))
+        bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+        if alpha is not None:
+            alpha = cv2.resize(alpha, (nw, nh), interpolation=cv2.INTER_AREA)
+        h, w = nh, nw
+    y0, y1 = int(round(h * 0.18)), max(int(round(h * 0.18)) + 4, int(round(h * 0.85)))
+    x0, x1 = int(round(w * 0.10)), max(int(round(w * 0.10)) + 4, int(round(w * 0.88)))
+    roi = bgr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None
+    if alpha is not None:
+        mask = alpha[y0:y1, x0:x1] > 40
+    else:
+        bg = np.array([36.0, 39.0, 42.0], dtype=np.float32)
+        diff = np.linalg.norm(roi.astype(np.float32) - bg, axis=2)
+        mask = diff > 14.0
+    if int(np.count_nonzero(mask)) < 8:
+        mask = np.ones(roi.shape[:2], dtype=bool)
+    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV).astype(np.float32)
+    fg_lab = lab[mask]
+    fg_hsv = hsv[mask]
+    _, xs = np.where(mask)
+    fg_w_ratio = float(xs.max() - xs.min() + 1) / float(max(1, roi.shape[1])) if len(xs) else 1.0
+    return (
+        float(fg_lab[:, 0].mean()),
+        float(fg_lab[:, 1].mean()),
+        float(fg_lab[:, 2].mean()),
+        float(fg_hsv[:, 1].mean()),
+        float(np.percentile(fg_hsv[:, 2], 90)),
+        fg_w_ratio,
+    )
+
+
+def _extract_icon_fg_stats_pair(rgba: np.ndarray) -> np.ndarray:
+    """从透明 RGBA 官方图标预计算 (portrait=False, portrait=True) 两态前景绝对色度统计 (2, 6)。"""
+    out = np.full((2, 6), np.nan, dtype=np.float32)
+    if rgba is None or rgba.size == 0 or rgba.ndim != 3 or rgba.shape[2] < 4:
+        return out
+    ibgr = np.ascontiguousarray(rgba[:, :, :3][:, :, ::-1])
+    ialpha = np.ascontiguousarray(rgba[:, :, 3])
+    is_native_portrait = ibgr.shape[1] < ibgr.shape[0]
+    for p_idx, portrait in enumerate((False, True)):
+        cur_bgr, cur_alpha = ibgr, ialpha
+        if portrait != is_native_portrait:
+            cur_bgr = cv2.rotate(cur_bgr, cv2.ROTATE_90_CLOCKWISE)
+            cur_alpha = cv2.rotate(cur_alpha, cv2.ROTATE_90_CLOCKWISE)
+        st = extract_fg_color_stats(cur_bgr, cur_alpha)
+        if st is not None:
+            out[p_idx] = np.array(st, dtype=np.float32)
+    return out
+
+
 def _composite_rgba_on_tarkov_bg(rgba: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """将透明 RGBA 物品图标合成到塔科夫暗灰格底色上，返回 (bgr_uint8, alpha_f32)。"""
     bgr_fg = rgba[:, :, :3][:, :, ::-1].astype(np.float32)
@@ -189,6 +256,7 @@ class BucketData:
     p_g: np.ndarray  # (N, D)
     has_twin: np.ndarray  # (N,) bool
     twin_map: dict[str, list[str]]
+    fg_stats: np.ndarray | None = None  # 可选预计算前景绝对色度统计 (N, 2, 6) float32，向下兼容旧 .npz
 
 
 class IconIndex:
@@ -196,10 +264,42 @@ class IconIndex:
 
     def __init__(self, buckets: dict[tuple[int, int], BucketData]) -> None:
         self.buckets = buckets
+        self._fg_stats_by_uid: dict[str, np.ndarray] = {}
+        for bucket in buckets.values():
+            if bucket.fg_stats is None or bucket.fg_stats.shape[0] != len(bucket.uids):
+                continue
+            for idx, uid in enumerate(bucket.uids):
+                if uid not in self._fg_stats_by_uid:
+                    self._fg_stats_by_uid[uid] = bucket.fg_stats[idx]
 
     @property
     def total_indexed(self) -> int:
         return sum(len(b.uids) for b in self.buckets.values())
+
+    @property
+    def has_fg_color_stats(self) -> bool:
+        return bool(self._fg_stats_by_uid)
+
+    def get_fg_color_stats(
+        self,
+        uid: str,
+        portrait: bool,
+    ) -> tuple[float, float, float, float, float, float] | None:
+        """O(1) 内存查询预计算前景绝对色度统计（零磁盘读 PNG/WebP，旧索引缺失时返回 None 由调用方平滑回退）。"""
+        arr = self._fg_stats_by_uid.get(uid)
+        if arr is None or arr.shape != (2, 6):
+            return None
+        row = arr[1 if portrait else 0]
+        if not np.all(np.isfinite(row)):
+            return None
+        return (
+            float(row[0]),
+            float(row[1]),
+            float(row[2]),
+            float(row[3]),
+            float(row[4]),
+            float(row[5]),
+        )
 
     @classmethod
     def load(cls, index_path: Path) -> IconIndex:
@@ -226,6 +326,12 @@ class IconIndex:
                     th = int(meta["th"])
                     uids = list(meta["uids"])
                     twin_map = {str(k): list(v) for k, v in meta.get("twin_map", {}).items()}
+                    fg_key = f"{key_str}_fg_stats"
+                    fg_stats_arr = (
+                        np.array(data[fg_key], dtype=np.float32, copy=True)
+                        if fg_key in data.files
+                        else None
+                    )
                     buckets[(cols, rows)] = BucketData(
                         cols=cols,
                         rows=rows,
@@ -240,6 +346,7 @@ class IconIndex:
                         p_g=np.array(data[f"{key_str}_p_g"], dtype=np.float32, copy=True),
                         has_twin=np.array(data[f"{key_str}_has_twin"], dtype=bool, copy=True),
                         twin_map=twin_map,
+                        fg_stats=fg_stats_arr,
                     )
                 return cls(buckets)
         except Exception as exc:
@@ -706,8 +813,9 @@ class IconIndexBuilder:
             a_l, p_l, w_ab, a_g, p_g, ab_n2, raw_l, raw_ab, raw_g = _extract_template_from_rgba(
                 rgba, tw, th
             )
+            fg_st_pair = _extract_icon_fg_stats_pair(rgba)
             grouped[(cols, rows)].append(
-                (it.uid, a_l, p_l, w_ab, ab_n2, a_g, p_g, raw_l, raw_ab, raw_g)
+                (it.uid, a_l, p_l, w_ab, ab_n2, a_g, p_g, raw_l, raw_ab, raw_g, fg_st_pair)
             )
 
         save_dict: dict[str, np.ndarray] = {}
@@ -727,6 +835,7 @@ class IconIndexBuilder:
             raw_l = np.stack([e[7] for e in entries], axis=0).astype(np.float32)
             raw_ab = np.stack([e[8] for e in entries], axis=0).astype(np.float32)
             raw_g = np.stack([e[9] for e in entries], axis=0).astype(np.float32)
+            fg_stats = np.stack([e[10] for e in entries], axis=0).astype(np.float32)
 
             has_twin, twin_map = self._detect_visual_twins(
                 uids, a_l, p_l, w_ab, ab_norm2, a_g, p_g, raw_l, raw_ab, raw_g
@@ -739,6 +848,7 @@ class IconIndexBuilder:
             save_dict[f"{key_str}_a_g"] = a_g.astype(np.float16)
             save_dict[f"{key_str}_p_g"] = p_g.astype(np.float16)
             save_dict[f"{key_str}_has_twin"] = has_twin
+            save_dict[f"{key_str}_fg_stats"] = fg_stats
 
             manifest_buckets[key_str] = {
                 "cols": cols,
@@ -762,6 +872,7 @@ class IconIndexBuilder:
                 p_g=p_g,
                 has_twin=has_twin,
                 twin_map=twin_map,
+                fg_stats=fg_stats,
             )
 
         save_dict["manifest_json"] = np.array(

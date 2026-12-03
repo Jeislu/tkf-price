@@ -496,5 +496,129 @@ def test_db_left_truncated_cjk_short_name_beats_generic_fullname_substring(tmp_p
     assert hits[0][1] > hits[1][1] + 5.0
 
 
+def test_noflea_ammobox_unpacked_valuation_and_net_fee_reload(tmp_path: Path) -> None:
+    """Step 4B-1 回归：禁售弹药包利用 containsItems 按发数×单发价估值，且开启净价扣费可实时重载生效。"""
+    from tkf_price.config import DataConfig
+    from tkf_price.data.tarkov_api import TarkovApiClient
+
+    api = TarkovApiClient(DataConfig())
+    raw_items = {
+        "round_bs": {
+            "id": "round_bs",
+            "name": "round_bs_name",
+            "shortName": "round_bs_sn",
+            "types": ["ammo", "noFlea"],
+            "width": 1,
+            "height": 1,
+            "stackMaxSize": 60,
+            "basePrice": 1000,
+            "sellToTrader": [{"trader": "5a7c2eca46aef81a7ca2145d", "priceRUB": 586}],
+        },
+        "box_bs_120": {
+            "id": "box_bs_120",
+            "name": "box_bs_name",
+            "shortName": "box_bs_sn",
+            "types": ["ammoBox", "noFlea"],
+            "width": 2,
+            "height": 1,
+            "basePrice": 1000,
+            "containsItems": [{"item": "round_bs", "count": 120}],
+            "sellToTrader": [{"trader": "5a7c2eca46aef81a7ca2145d", "priceRUB": 450}],
+        },
+        "borderline_item": {
+            "id": "borderline_item",
+            "name": "borderline_name",
+            "shortName": "borderline_sn",
+            "types": ["barter"],
+            "width": 1,
+            "height": 1,
+            "basePrice": 10_000,
+            "avg24hPrice": 10_000,
+            "lastLowPrice": 10_000,
+            "sellToTrader": [{"trader": "54cb57776803fa99248b456e", "priceRUB": 9_500}],
+        },
+    }
+    zh_map = {
+        "round_bs_name": "5.45x39毫米 BS",
+        "round_bs_sn": "BS",
+        "box_bs_name": "5.45x39mm BS弹药包（120发装）",
+        "box_bs_sn": "BS",
+        "borderline_name": "测试物品",
+        "borderline_sn": "测试",
+    }
+    recs = api._parse_json_cdn_items(raw_items, zh_map, en_map={}, lang="zh")
+    by_id = {r.uid: r for r in recs}
+    assert by_id["box_bs_120"].best_price == 120 * 586
+    assert by_id["box_bs_120"].trader_price_rub == 120 * 586
+    assert by_id["box_bs_120"].best_source == PriceSource.TRADER
+    assert by_id["borderline_item"].best_price == 10_000
+    assert by_id["borderline_item"].best_source == PriceSource.FLEA
+
+    db = PriceDatabase(tmp_path / "ammobox.db", mode="pve")
+    assert db.has_unpacked_ammo_boxes("pve") is False
+    db.save_sync_payload(
+        SyncPayload(
+            items=recs,
+            source_endpoint="json_cdn:pve",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-03T00:00:00Z",
+            ammo_box_unpacked=True,
+        ),
+        mode="pve",
+    )
+    assert db.has_unpacked_ammo_boxes("pve") is True
+    assert db.get("box_bs_120").best_price == 70_320
+
+    # 在线切换 flea_deduct_fee=True，立即重载并把扣费倒挂项翻为商人价
+    assert db.configure_pricing(flea_deduct_fee=True, intel_center_level=0) is True
+    assert db.get("borderline_item").best_price == 9_500
+    assert db.get("borderline_item").best_source == PriceSource.TRADER
+    assert db.configure_pricing(intel_center_level=3) is True
+    assert db.get("borderline_item").best_price == 9_580
+    assert db.get("borderline_item").best_source == PriceSource.FLEA
+
+
+def test_match_short_name_bucket_and_dynamic_pool_cache_equivalence(tmp_path: Path) -> None:
+    """Step 4B-1 回归：整桶全分数缓存与单 query UID 分数缓存对任意动态子集/阈值/limit 100% 行为等价。"""
+    db = PriceDatabase(tmp_path / "cache_eq.db", mode="pve")
+    items = [
+        ItemRecord(uid="k306", name="疗养院东楼306钥匙", short_name="东306", en_short_name="E306", width=1, height=1, best_price=42_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="k308", name="疗养院东楼308钥匙", short_name="东308", en_short_name="E308", width=1, height=1, best_price=95_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="k222", name="疗养院东楼222钥匙", short_name="东222", en_short_name="E222", width=1, height=1, best_price=180_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="bt_loose", name="5.45x39毫米 BT", short_name="BT", en_short_name="BT", width=1, height=1, best_price=243, best_source=PriceSource.TRADER),
+        ItemRecord(uid="gpu", name="显卡", short_name="显卡", en_short_name="GPU", width=2, height=1, best_price=420_000, best_source=PriceSource.FLEA),
+    ]
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-03"),
+        mode="pve",
+    )
+    dim11 = db.dim_candidate_uids(1, 1)
+
+    # 先以大范围 min_score=60 触发整桶缓存，再以更高阈值 / 更小 limit / 动态 list 子集查询
+    r_full = db.match_short_name("东306", candidate_uids=dim11, limit=10, min_score=60.0)
+    assert r_full and r_full[0][0].uid == "k306" and r_full[0][1] == 100.0
+    assert len(db._snap.dim_full_score_cache) == 1
+    assert ("东306", False) in db._snap.short_uid_score_cache
+
+    r_strict = db.match_short_name("东306", candidate_uids=dim11, limit=1, min_score=95.0)
+    assert r_strict == [r_full[0]]
+
+    # 动态 list pool_uids（含跨尺寸项 gpu）直接复用已缓存的 k306/k308 并仅补算 gpu
+    pool_list = ["k308", "k306", "gpu"]
+    r_pool = db.match_short_name("东306", candidate_uids=pool_list, limit=3, min_score=60.0)
+    assert [it.uid for it, _ in r_pool][:2] == ["k306", "k308"]
+
+    # 校验与清空缓存后的全新结果完全一致（含 min_score < 55.0 路径）
+    db._snap.dim_full_score_cache.clear()
+    db._snap.short_uid_score_cache.clear()
+    r_pool_fresh = db.match_short_name("东306", candidate_uids=pool_list, limit=3, min_score=60.0)
+    assert [(it.uid, sc) for it, sc in r_pool] == [(it.uid, sc) for it, sc in r_pool_fresh]
+
+    r_low_a = db.match_short_name("东306", candidate_uids=dim11, limit=10, min_score=10.0)
+    r_low_b = db.match_short_name("东306", candidate_uids=dim11, limit=10, min_score=10.0)
+    assert [(it.uid, sc) for it, sc in r_low_a] == [(it.uid, sc) for it, sc in r_low_b]
+
+
 
 

@@ -73,12 +73,20 @@ def main(argv: list[str] | None = None) -> int:
 
     api = TarkovApiClient(cfg.data)
     modes = ["pve", "pvp"] if args.mode == "both" else [args.mode]
-    db = PriceDatabase(db_path=db_path, mode=modes[0])
+    db = PriceDatabase(
+        db_path=db_path,
+        mode=modes[0],
+        flea_price_strategy=cfg.data.flea_price_strategy,
+        flea_deduct_fee=cfg.data.flea_deduct_fee,
+        intel_center_level=cfg.data.intel_center_level,
+    )
 
     for mode in modes:
         db.reload(mode)
         needs_meta_backfill = db.item_count > 0 and (
-            (not db.has_bilingual_names()) or (not db.has_weapon_mod_graph())
+            (not db.has_bilingual_names())
+            or (not db.has_weapon_mod_graph())
+            or (not db.has_unpacked_ammo_boxes(mode))
         )
         if (
             not args.force

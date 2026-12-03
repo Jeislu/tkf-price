@@ -149,8 +149,13 @@ class WindowsCaptureBackend(CaptureBackend):
             self._dxcam_retry_after = 0.0
             logger.info("Windows 截屏驱动已启用: DXGI (dxcam, %s)", self._dxcam_size)
         except Exception as exc:
-            logger.info("DXGI (dxcam) 暂不可用，回退至 mss: %s", exc)
-            self._dxcam_retry_after = time.monotonic() + _DXGI_RETRY_COOLDOWN_SEC
+            winerr = getattr(exc, "winerror", None)
+            if winerr == -2147417850:  # RPC_E_CHANGED_MODE: QThread STA 套间下不可切换 MTA，永久使用 mss 不再每 5 秒重试刷屏
+                logger.info("当前线程 COM 模式与 DXGI 冲突 (RPC_E_CHANGED_MODE)，已稳定使用 mss 截屏")
+                self._dxcam_retry_after = 0.0
+            else:
+                logger.info("DXGI (dxcam) 暂不可用，回退至 mss: %s", exc)
+                self._dxcam_retry_after = time.monotonic() + _DXGI_RETRY_COOLDOWN_SEC
             self._ensure_mss()
 
     def _release_dxcam(self) -> None:

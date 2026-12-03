@@ -93,12 +93,12 @@ class TrayController:
         trigger_menu.addAction(self._auto_mode_action)
 
         refresh_action = QAction("立即更新物价库", menu)
-        refresh_action.triggered.connect(on_refresh_prices)
+        refresh_action.triggered.connect(lambda _checked=False: on_refresh_prices())
         menu.addAction(refresh_action)
 
         self._update_action = QAction("检查并热更新程序", menu)
         if on_check_update is not None:
-            self._update_action.triggered.connect(on_check_update)
+            self._update_action.triggered.connect(lambda _checked=False: on_check_update())
         else:
             self._update_action.setEnabled(False)
         menu.addAction(self._update_action)
@@ -110,7 +110,8 @@ class TrayController:
 
         menu.addSeparator()
         quit_action = QAction("退出", menu)
-        quit_action.triggered.connect(on_quit)
+        # QAction.triggered(bool checked) 会传入 False；显式吞掉参数防止误绑到 shutdown(quit_app=...) 导致无法退出！
+        quit_action.triggered.connect(lambda _checked=False: on_quit())
         menu.addAction(quit_action)
 
         # 强引用挂载到 self，防止 Python GC 提前销毁 QMenu 导致 Windows 右键托盘菜单空白或崩溃
@@ -131,3 +132,7 @@ class TrayController:
 
     def show_message(self, title: str, message: str, duration_ms: int = 3500) -> None:
         self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, duration_ms)
+
+    def hide(self) -> None:
+        """退出时立即隐藏系统托盘图标，避免 Windows 任务栏残留幽灵图标。"""
+        self.tray.hide()

@@ -2721,6 +2721,349 @@ def test_phase3_weapon_inspector_pricing_caliber_mag_and_rendering(tmp_path: Pat
     assert m_mcx is None
 
 
+def test_step4b1_locked_snapshot_invalidation_and_tray_quit_signature() -> None:
+    """Step 4B-1 P0 回归：F2 锁屏在滚动/移物/下格收走时立即失效，悬停高亮不误清；托盘退出信号不误覆 quit_app。"""
+    import inspect
+
+    from tkf_price.main import (
+        TarkovPriceApp,
+        build_locked_snapshot,
+        has_locked_frame_changed,
+    )
+    from tkf_price.models import GridCellBox, OverlayTag, RecognitionResult, ValueTier
+    from tkf_price.vision.pipeline import FrameOutput
+
+    # 1) 托盘退出 P0 回归：shutdown 的 quit_app 必须为 keyword-only，防止 QAction.triggered(False) 误关 quit_app
+    sig = inspect.signature(TarkovPriceApp.shutdown)
+    assert sig.parameters["quit_app"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert sig.parameters["quit_app"].default is True
+
+    # 2) 构造含多个物品格的 1080p 仓库帧
+    canvas = Image.new("RGB", (1920, 1080), (18, 20, 23))
+    draw = ImageDraw.Draw(canvas)
+    pitch = 63
+    gx, gy = 1100, 160
+    cols, rows = 8, 10
+    draw.rectangle(
+        [gx, gy, gx + cols * pitch, gy + rows * pitch],
+        fill=(22, 25, 28),
+        outline=(78, 86, 90),
+        width=1,
+    )
+    sp_gpu = _make_sprite(2, 1, "gpu")
+    sp_med = _make_sprite(1, 1, "medkit")
+    sp_bolt = _make_sprite(1, 1, "bolt")
+    sp_fuel = _make_sprite(2, 2, "fuel")
+    boxes = [
+        _paste_item(canvas, gx, gy, 0, 0, sp_gpu),
+        _paste_item(canvas, gx, gy, 3, 0, sp_med),
+        _paste_item(canvas, gx, gy, 5, 2, sp_bolt),
+        _paste_item(canvas, gx, gy, 1, 4, sp_fuel),
+    ]
+    frame_base = cv2.cvtColor(np.array(canvas), cv2.COLOR_RGB2BGR)
+
+    tags = [
+        OverlayTag(
+            x=bx,
+            y=by,
+            w=bw,
+            h=bh,
+            price=50_000,
+            price_text="5万",
+            tier=ValueTier.BLUE,
+            source=PriceSource.FLEA,
+            badge_text="市",
+            is_low_confidence=False,
+        )
+        for bx, by, bw, bh in boxes
+    ]
+    results = [
+        RecognitionResult(
+            cell=GridCellBox(x=bx, y=by, w=bw, h=bh, cols=max(1, bw // pitch), rows=max(1, bh // pitch)),
+            item=None,
+            confidence=0.9,
+            is_low_confidence=False,
+            matched_via="icon",
+        )
+        for bx, by, bw, bh in boxes
+    ]
+    out = FrameOutput(inventory_open=True, cell_px=63.0, tags=tags, results=results, elapsed_ms=100.0)
+    snap = build_locked_snapshot(frame_base, out)
+
+    # 2a) 完全静止帧 -> 保持锁屏
+    changed, _ = has_locked_frame_changed(snap, frame_base.copy(), cursor_pos=(400, 400))
+    assert changed is False
+
+    # 2b) 悬停高亮（单格均匀提亮 +9 灰度）+ 邻近区域出现 Tooltip -> 仍保持锁屏不误清
+    frame_hover = frame_base.copy()
+    bx0, by0, bw0, bh0 = boxes[0]
+    frame_hover[by0 : by0 + bh0, bx0 : bx0 + bw0] = np.clip(
+        frame_hover[by0 : by0 + bh0, bx0 : bx0 + bw0].astype(np.int16) + 9, 0, 255
+    ).astype(np.uint8)
+    # 在鼠标右侧画一个模拟 Tooltip 框
+    cx, cy = bx0 + 20, by0 + 20
+    cv2.rectangle(frame_hover, (cx + 16, cy + 10), (cx + 220, cy + 80), (15, 16, 18), -1)
+    changed_hover, _ = has_locked_frame_changed(snap, frame_hover, cursor_pos=(cx, cy))
+    assert changed_hover is False
+
+    # 2c) 仓库垂直滚动 1 行 -> 必须立即失效
+    frame_scroll = frame_base.copy()
+    frame_scroll[gy : gy + rows * pitch - pitch, gx : gx + cols * pitch] = frame_base[
+        gy + pitch : gy + rows * pitch, gx : gx + cols * pitch
+    ]
+    changed_scroll, reason_scroll = has_locked_frame_changed(snap, frame_scroll, cursor_pos=(400, 400))
+    assert changed_scroll is True and reason_scroll
+
+    # 2d) 单个已标物品被挪走（光标已离开）-> 必须立即失效
+    frame_moved = frame_base.copy()
+    mx, my, mw, mh = boxes[2]
+    frame_moved[my + 1 : my + mh - 1, mx + 1 : mx + mw - 1] = (28, 25, 22)
+    changed_move, reason_move = has_locked_frame_changed(snap, frame_moved, cursor_pos=(200, 200))
+    assert changed_move is True and "item_moved" in reason_move
+
+    # 2e) 光标正下方物品被 Ctrl+点击收走变为空格 -> 即使在光标框内也必须立即失效
+    changed_under, reason_under = has_locked_frame_changed(
+        snap, frame_moved, cursor_pos=(mx + mw // 2, my + mh // 2)
+    )
+    assert changed_under is True and "item_removed_under_cursor" in reason_under
+
+
+def test_step4b1_icon_index_precomputed_fg_stats_and_legacy_compat(tmp_path: Path) -> None:
+    """Step 4B-1 热点回归：fg_color_stats 预计算入 icon_index.npz（零磁盘读图），且向下兼容不含该键的旧 .npz。"""
+    from tkf_price.data.icon_index import IconIndex
+
+    icons_dir = tmp_path / "icons"
+    icons_dir.mkdir()
+    index_path = tmp_path / "icon_index.npz"
+    items = [
+        ItemRecord(uid="gpu", name="显卡", short_name="显卡", slots=2, width=2, height=1, best_price=420_000, best_source=PriceSource.FLEA),
+        ItemRecord(uid="medkit", name="大血包", short_name="大血包", slots=1, width=1, height=1, best_price=36_000, best_source=PriceSource.FLEA),
+    ]
+    _make_sprite(2, 1, "gpu").save(icons_dir / "gpu.webp", format="WEBP", lossless=True)
+    _make_sprite(1, 1, "medkit").save(icons_dir / "medkit.webp", format="WEBP", lossless=True)
+
+    builder = IconIndexBuilder(icons_dir=icons_dir, index_path=index_path)
+    built_idx, _ = builder.build_index(items)
+    assert built_idx.has_fg_color_stats is True
+
+    reloaded = IconIndex.load(index_path)
+    assert reloaded.has_fg_color_stats is True
+    st_gpu_land = reloaded.get_fg_color_stats("gpu", portrait=False)
+    st_gpu_port = reloaded.get_fg_color_stats("gpu", portrait=True)
+    assert st_gpu_land is not None and st_gpu_port is not None
+
+    # 删除磁盘图标后，pipeline._get_icon_fg_stats 仍能零磁盘读取直接命中预计算统计
+    (icons_dir / "gpu.webp").unlink()
+    cfg = load_config()
+    cfg.data.data_dir = str(tmp_path)
+    db = PriceDatabase(tmp_path / "p.db", mode="pve")
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=reloaded, ocr=OcrEngine(enabled=False))
+    assert pipe._get_icon_fg_stats("gpu", portrait=False) == st_gpu_land
+    assert pipe._get_icon_fg_stats("gpu", portrait=True) == st_gpu_port
+
+    # 构造剥离 *_fg_stats 键的旧版 v2 .npz，验证 IconIndex.load 100% 向下兼容
+    legacy_path = tmp_path / "legacy_icon_index.npz"
+    with np.load(index_path, allow_pickle=False) as old_npz:
+        legacy_dict = {k: old_npz[k] for k in old_npz.files if not k.endswith("_fg_stats")}
+    np.savez_compressed(legacy_path, **legacy_dict)
+    legacy_idx = IconIndex.load(legacy_path)
+    assert legacy_idx.total_indexed == 2
+    assert legacy_idx.has_fg_color_stats is False
+    assert legacy_idx.get_fg_color_stats("medkit", portrait=False) is None
+
+
+def test_step4b1_weapon_inspect_full_slot_coverage_and_low_conf_gate(tmp_path: Path) -> None:
+    """Step 4B-1 P1 回归：武器检视仅在全部已占用非弹药槽均高置信核实时才去掉 '>'，且不再写死 is_low_confidence=False。"""
+    from tkf_price.data.pricing import build_overlay_tag
+    from tkf_price.vision.weapon_inspector import DetectedInspectWindow, WeaponInspector
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "wi_gate.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(
+            items=[
+                ItemRecord(
+                    uid="m4_gun",
+                    name="柯尔特 M4A1 5.56x45 卡宾枪",
+                    short_name="M4A1",
+                    en_name="Colt M4A1 5.56x45 carbine",
+                    en_short_name="M4A1",
+                    tags=["gun"],
+                    slots=10,
+                    width=5,
+                    height=2,
+                    base_price=50_000,
+                    trader_price_rub=25_000,
+                    best_price=45_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="mod_a",
+                    name="测试护木 Alpha",
+                    short_name="ModAlpha",
+                    en_short_name="ModAlpha",
+                    tags=["mods"],
+                    best_price=30_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="mod_b",
+                    name="测试枪托 Beta",
+                    short_name="ModBeta",
+                    en_short_name="ModBeta",
+                    tags=["mods"],
+                    best_price=40_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="mod_c",
+                    name="测试消音 Gamma",
+                    short_name="ModGamma",
+                    en_short_name="ModGamma",
+                    tags=["mods"],
+                    best_price=60_000,
+                    best_source=PriceSource.FLEA,
+                ),
+                ItemRecord(
+                    uid="ammo_556",
+                    name="5.56x45毫米 M855A1",
+                    short_name="M855A1",
+                    en_short_name="M855A1",
+                    tags=["ammo"],
+                    stack_max_size=60,
+                    best_price=800,
+                    best_source=PriceSource.TRADER,
+                ),
+            ],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-03",
+        ),
+        mode="pve",
+    )
+
+    class _MockInspectOcr(OcrEngine):
+        def __init__(self, slot_txts: list[tuple[str, float]], title_conf: float = 0.96) -> None:
+            super().__init__(enabled=True)
+            self._slot_txts = slot_txts
+            self._title_conf = title_conf
+            self._title_call = 0
+
+        def read_inspect_title(self, bgr_crop: np.ndarray) -> tuple[str, float]:
+            self._title_call += 1
+            if self._title_call == 1:
+                return "柯尔特 M4A1 5.56x45 卡宾枪", self._title_conf
+            if self._title_call == 2:
+                return "武器 > 突击步枪", 0.95
+            return "3.450千克", 0.95
+
+        def read_short_names_batch_precise(
+            self, crops: list[tuple[np.ndarray, int, int]], enhanced: bool = False, chunk_size: int = 24
+        ) -> list[tuple[str, float]]:
+            return list(self._slot_txts[: len(crops)])
+
+    canvas = np.full((1080, 1920, 3), 90, dtype=np.uint8)
+    win = DetectedInspectWindow(100, 100, 660, 720, 26, "classical", 0.9)
+    fake_slots = [(120 + i * 70, 560, 63, 63) for i in range(4)]
+
+    # 场景 1：3 个已占用非弹药槽中仅 2 个识别成功（第 3 个乱码未识别）-> 仍须走 inspect_weapon_base 保留 '>'！
+    wi_partial = WeaponInspector(
+        db=db,
+        ocr=_MockInspectOcr([("ModAlpha", 0.96), ("ModBeta", 0.96), ("UnreadableXYZ", 0.90), ("基座", 0.95)]),
+        deep_index=None,
+        fused_confidence=0.62,
+    )
+    wi_partial._detect_mod_slots = lambda *_a, **_kw: fake_slots  # type: ignore[method-assign]
+    sum_p, recs_p = wi_partial._inspect_single_window(canvas, win, cpx=63.0)
+    assert sum_p is not None and len(sum_p.mods) == 2
+    assert recs_p[0].matched_via == "inspect_weapon_base"
+    tag_p = build_overlay_tag(recs_p[0], cfg.display)
+    assert tag_p is not None and tag_p.price_text.startswith(">")
+
+    # 场景 2：3/3 全部已占用非弹药槽均高置信识别，第 4 槽为膛内单发弹（安静跳过不计漏识）-> 去掉 '>' 输出精确总价！
+    wi_full = WeaponInspector(
+        db=db,
+        ocr=_MockInspectOcr([("ModAlpha", 0.96), ("ModBeta", 0.96), ("ModGamma", 0.96), ("M855A1", 0.96)]),
+        deep_index=None,
+        fused_confidence=0.62,
+    )
+    wi_full._detect_mod_slots = lambda *_a, **_kw: fake_slots  # type: ignore[method-assign]
+    sum_f, recs_f = wi_full._inspect_single_window(canvas, win, cpx=63.0)
+    assert sum_f is not None and len(sum_f.mods) == 3
+    assert recs_f[0].matched_via == "inspect_weapon"
+    assert recs_f[0].is_low_confidence is False
+    assert sum_f.total_price == 25_000 + 30_000 + 40_000 + 60_000
+    tag_f = build_overlay_tag(recs_f[0], cfg.display)
+    assert tag_f is not None and not tag_f.price_text.startswith(">")
+
+    # 场景 3：低置信度标题/配件接入 is_low_confidence 门控，不再写死 False
+    wi_low = WeaponInspector(
+        db=db,
+        ocr=_MockInspectOcr([("ModAlpha", 0.96), ("ModBeta", 0.96)], title_conf=0.80),
+        deep_index=None,
+        fused_confidence=0.85,
+    )
+    wi_low._detect_mod_slots = lambda *_a, **_kw: fake_slots[:2]  # type: ignore[method-assign]
+    _, recs_low = wi_low._inspect_single_window(canvas, win, cpx=63.0)
+    assert recs_low[0].is_low_confidence is True
+    assert recs_low[0].matched_via == "inspect_weapon_base"
+
+
+def test_step4b1_noflea_ammobox_still_prefers_flea_sibling(tmp_path: Path) -> None:
+    """Step 4B-1 回归：禁售弹药包拆包估值 (>1000₽) 后，存在同名可上跳蚤兄弟项时仍优先映射到跳蚤价，无兄弟项保留拆包价。"""
+    from tkf_price.data.icon_index import IconIndex
+    from tkf_price.models import GridCellBox
+
+    cfg = load_config()
+    db = PriceDatabase(tmp_path / "ammosib.db", mode="pve")
+    bt_noflea = ItemRecord(
+        uid="bt_noflea",
+        name="5.45x39mm BT弹药包（120发装）",
+        short_name="BT",
+        tags=["ammoBox", "noFlea"],
+        width=2,
+        height=1,
+        best_price=29_160,
+        best_source=PriceSource.TRADER,
+    )
+    bt_flea = ItemRecord(
+        uid="bt_flea",
+        name="5.45x39mm BT弹药包（120发装）",
+        short_name="BT",
+        tags=["ammoBox"],
+        width=2,
+        height=1,
+        best_price=116_951,
+        best_source=PriceSource.FLEA,
+    )
+    bs_only_noflea = ItemRecord(
+        uid="bs_noflea",
+        name="5.45x39mm BS弹药包（120发装）",
+        short_name="BS",
+        tags=["ammoBox", "noFlea"],
+        width=2,
+        height=1,
+        best_price=70_320,
+        best_source=PriceSource.TRADER,
+    )
+    db.save_sync_payload(
+        SyncPayload(
+            items=[bt_noflea, bt_flea, bs_only_noflea],
+            source_endpoint="test",
+            usd_to_rub=150.0,
+            eur_to_rub=165.0,
+            synced_at="2026-12-03",
+        ),
+        mode="pve",
+    )
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
+    cell = GridCellBox(0, 0, 126, 63, 2, 1)
+    assert pipe._prefer_weapon_preset(bt_noflea, cell).uid == "bt_flea"
+    assert pipe._prefer_weapon_preset(bs_only_noflea, cell).uid == "bs_noflea"
+    assert pipe._prefer_weapon_preset(bs_only_noflea, cell).best_price == 70_320
+
+
 
 
 

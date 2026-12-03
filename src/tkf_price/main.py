@@ -10,9 +10,12 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass, field
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import cv2
+import numpy as np
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
@@ -121,6 +124,156 @@ def _configure_logging(log_dir: Path) -> Path:
     return log_path
 
 
+@dataclass
+class LockedFrameSnapshot:
+    """F2 锁屏展示时的轻量化画面指纹（<1ms 帧差校验，用于滚动/挪动物品时立刻失效旧价签）。"""
+
+    frame_shape: tuple[int, int]  # (height, width)
+    grid_thumb_gray: np.ndarray  # (24, 40) float32
+    grid_mask: np.ndarray  # (24, 40) bool
+    cell_refs: list[tuple[tuple[int, int, int, int], np.ndarray, float]] = field(
+        default_factory=list
+    )  # ((x, y, w, h), inner_12x12_f32, std_f32)
+
+
+def _extract_cell_inner_patch(
+    gray_frame: np.ndarray,
+    box: tuple[int, int, int, int],
+) -> tuple[np.ndarray, float] | None:
+    """提取物品格内缩 14% 区域的 12×12 灰度块与标准差（避开鼠标悬停高亮边框）。"""
+    fh, fw = gray_frame.shape[:2]
+    x, y, w, h = box
+    dx = max(2, int(round(w * 0.14)))
+    dy = max(2, int(round(h * 0.14)))
+    x0 = max(0, x + dx)
+    y0 = max(0, y + dy)
+    x1 = min(fw, x + w - dx)
+    y1 = min(fh, y + h - dy)
+    if x1 - x0 < 6 or y1 - y0 < 6:
+        return None
+    patch = cv2.resize(gray_frame[y0:y1, x0:x1], (12, 12), interpolation=cv2.INTER_AREA).astype(
+        np.float32
+    )
+    return patch, float(np.std(patch))
+
+
+def build_locked_snapshot(
+    bgr_frame: np.ndarray,
+    out: FrameOutput,
+) -> LockedFrameSnapshot:
+    """在 F2 锁屏成功时构建下采样网格指纹与已标格内部缩略块。"""
+    fh, fw = bgr_frame.shape[:2]
+    gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+    thumb = cv2.resize(gray, (40, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    grid_mask = np.zeros((24, 40), dtype=bool)
+    for rec in out.results:
+        c = rec.cell
+        bx0 = max(0, int(c.x * 40 / max(1, fw)))
+        by0 = max(0, int(c.y * 24 / max(1, fh)))
+        bx1 = min(40, int((c.x + c.w) * 40 / max(1, fw)) + 1)
+        by1 = min(24, int((c.y + c.h) * 24 / max(1, fh)) + 1)
+        grid_mask[by0:by1, bx0:bx1] = True
+    if not np.any(grid_mask):
+        for t in out.tags:
+            bx0 = max(0, int(t.x * 40 / max(1, fw)))
+            by0 = max(0, int(t.y * 24 / max(1, fh)))
+            bx1 = min(40, int((t.x + t.w) * 40 / max(1, fw)) + 1)
+            by1 = min(24, int((t.y + t.h) * 24 / max(1, fh)) + 1)
+            grid_mask[by0:by1, bx0:bx1] = True
+
+    cell_refs: list[tuple[tuple[int, int, int, int], np.ndarray, float]] = []
+    seen_boxes: set[tuple[int, int, int, int]] = set()
+    for t in out.tags:
+        box = (t.x, t.y, t.w, t.h)
+        if box in seen_boxes:
+            continue
+        seen_boxes.add(box)
+        extracted = _extract_cell_inner_patch(gray, box)
+        if extracted is not None:
+            cell_refs.append((box, extracted[0], extracted[1]))
+
+    return LockedFrameSnapshot(
+        frame_shape=(fh, fw),
+        grid_thumb_gray=thumb,
+        grid_mask=grid_mask,
+        cell_refs=cell_refs,
+    )
+
+
+def has_locked_frame_changed(
+    snapshot: LockedFrameSnapshot,
+    cur_bgr: np.ndarray,
+    cursor_pos: tuple[int, int] | None = None,
+) -> tuple[bool, str]:
+    """检测锁屏期间背包是否发生滚动、弹窗切换或单个物品挪动/移除（屏蔽鼠标悬停高亮与 Tooltip）。"""
+    if cur_bgr is None or cur_bgr.size == 0:
+        return False, ""
+    fh, fw = cur_bgr.shape[:2]
+    if (fh, fw) != snapshot.frame_shape:
+        return True, "resolution_changed"
+
+    gray = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2GRAY)
+    cur_thumb = cv2.resize(gray, (40, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+    block_diff = np.abs(cur_thumb - snapshot.grid_thumb_gray)
+
+    # 构造鼠标 + 塔科夫悬停 Tooltip 屏蔽框，防止悬停未标格精查或移动指针误清锁屏
+    tip_rect: tuple[int, int, int, int] | None = None
+    unmasked_grid = snapshot.grid_mask.copy()
+    if cursor_pos is not None:
+        cx, cy = cursor_pos
+        scale = max(0.75, fh / 1080.0)
+        tx0 = max(0, int(round(cx - (360 if cx > fw * 0.72 else 80) * scale)))
+        tx1 = min(fw, int(round(cx + (80 if cx > fw * 0.72 else 360) * scale)))
+        ty0 = max(0, int(round(cy - (160 if cy > fh * 0.78 else 60) * scale)))
+        ty1 = min(fh, int(round(cy + (60 if cy > fh * 0.78 else 160) * scale)))
+        tip_rect = (tx0, ty0, tx1, ty1)
+        bx0 = max(0, int(tx0 * 40 / max(1, fw)))
+        by0 = max(0, int(ty0 * 24 / max(1, fh)))
+        bx1 = min(40, int(tx1 * 40 / max(1, fw)) + 1)
+        by1 = min(24, int(ty1 * 24 / max(1, fh)) + 1)
+        unmasked_grid[by0:by1, bx0:bx1] = False
+
+    # 1) 宏观区域变化检测：滚动条上下滚动、打开/关闭容器弹窗、切换页签
+    if int(np.count_nonzero(unmasked_grid)) >= 4:
+        changed_frac = float(np.mean(block_diff[unmasked_grid] > 7.5))
+        if changed_frac >= 0.18:
+            return True, f"grid_scroll_or_layout({changed_frac:.0%})"
+
+    # 2) 单格结构变化检测：零均值结构差抗悬停提亮，精准捕获拖走/Ctrl+点击/替换单个物品
+    for box, ref_patch, ref_std in snapshot.cell_refs:
+        x, y, w, h = box
+        extracted = _extract_cell_inner_patch(gray, box)
+        if extracted is None:
+            continue
+        cur_patch, cur_std = extracted
+        raw_mad = float(np.mean(np.abs(cur_patch - ref_patch)))
+        if raw_mad < 9.0:
+            continue
+        ref_zm = ref_patch - float(np.mean(ref_patch))
+        cur_zm = cur_patch - float(np.mean(cur_patch))
+        struct_mad = float(np.mean(np.abs(cur_zm - ref_zm)))
+        if struct_mad < 9.0:
+            continue
+
+        in_tip = False
+        cursor_inside = False
+        if cursor_pos is not None:
+            cx, cy = cursor_pos
+            cursor_inside = x <= cx <= x + w and y <= cy <= y + h
+        if tip_rect is not None:
+            tx0, ty0, tx1, ty1 = tip_rect
+            in_tip = not (x + w <= tx0 or x >= tx1 or y + h <= ty0 or y >= ty1)
+
+        if not in_tip and struct_mad >= 11.0 and raw_mad >= 11.0:
+            return True, f"item_moved(struct={struct_mad:.1f},raw={raw_mad:.1f})"
+        # 若玩家在光标正下方把物品 Ctrl+点击收走/丢弃，原格内直接变回低方差暗灰空格
+        if cursor_inside and ref_std >= 10.0 and cur_std < 4.5 and struct_mad >= 9.0:
+            return True, f"item_removed_under_cursor(std={ref_std:.1f}->{cur_std:.1f})"
+
+    return False, ""
+
+
 class VisionWorker(QObject):
     """在独立后台线程运行截屏与视觉管线（默认快捷键单次 <3s 高精度锁屏扫描，亦支持切换自动模式）。"""
 
@@ -160,7 +313,9 @@ class VisionWorker(QObject):
         logger.info("视觉识别后台线程已启动 (模式=%s)", self.cfg.vision.trigger_mode)
         locked_active = False
         locked_out: FrameOutput | None = None
+        locked_snapshot: LockedFrameSnapshot | None = None
         locked_close_streak = 0
+        locked_err_streak = 0
         last_close_check_ts = 0.0
         try:
             while not self._stop_event.is_set():
@@ -174,13 +329,17 @@ class VisionWorker(QObject):
                     if locked_active:
                         locked_active = False
                         locked_out = None
+                        locked_snapshot = None
                         locked_close_streak = 0
+                        locked_err_streak = 0
                         self.frame_ready.emit(None, None)
                         self.status_banner.emit(None, "", 0)
 
                 if paused:
                     if locked_active:
                         locked_active = False
+                        locked_out = None
+                        locked_snapshot = None
                     self.frame_ready.emit(None, None)
                     self.status_banner.emit(None, "", 0)
                     self._stop_event.wait(0.20)
@@ -195,7 +354,10 @@ class VisionWorker(QObject):
                     if rect is None or not rect.is_foreground:
                         if locked_active:
                             locked_active = False
+                            locked_out = None
+                            locked_snapshot = None
                             locked_close_streak = 0
+                            locked_err_streak = 0
                             self.frame_ready.emit(rect, None)
                             self.status_banner.emit(None, "", 0)
                         self._stop_event.wait(0.12)
@@ -204,7 +366,9 @@ class VisionWorker(QObject):
                     if clear_pressed:
                         locked_active = False
                         locked_out = None
+                        locked_snapshot = None
                         locked_close_streak = 0
+                        locked_err_streak = 0
                         self.frame_ready.emit(rect, None)
                         self.status_banner.emit(None, "", 0)
                         self._stop_event.wait(0.05)
@@ -242,22 +406,40 @@ class VisionWorker(QObject):
                         if out.tags:
                             locked_active = True
                             locked_out = out
+                            locked_snapshot = build_locked_snapshot(grab.frame_bgr, out)
                             locked_close_streak = 0
+                            locked_err_streak = 0
                             last_close_check_ts = time.monotonic()
                             self.frame_ready.emit(grab.window_rect, out)
                             missed_n = max(0, len(out.results) - len(out.tags))
                             miss_tip = f"，{missed_n}格可悬停精查" if missed_n > 0 else ""
                             hint = f"扫描完成 · {len(out.tags)}/{len(out.results)}格 · {out.elapsed_ms / 1000.0:.1f}s{miss_tip}（{scan_hk}重扫 / {clear_hk}隐藏）"
                             self.status_banner.emit(grab.window_rect, hint, 2600)
+                            stage_summary = ""
+                            if getattr(out, "stage_ms", None):
+                                stage_summary = " | stages=" + " ".join(
+                                    f"{k}:{v:.0f}ms" for k, v in out.stage_ms.items() if v >= 1.0
+                                )
+                            cb_summary = ""
+                            if getattr(out, "circuit_breakers", None):
+                                active_cb = {
+                                    k: v for k, v in out.circuit_breakers.items() if v > 0
+                                }
+                                if active_cb:
+                                    cb_summary = f" | budget_cuts={active_cb}"
                             logger.info(
-                                "快捷键高精度扫描完成: %d/%d 件高置信物品, 耗时 %.0f ms",
+                                "快捷键高精度扫描完成: %d/%d 件高置信物品 (未识别 %d 格), 耗时 %.0f ms%s%s",
                                 len(out.tags),
                                 len(out.results),
+                                missed_n,
                                 out.elapsed_ms,
+                                stage_summary,
+                                cb_summary,
                             )
                         else:
                             locked_active = False
                             locked_out = None
+                            locked_snapshot = None
                             self.frame_ready.emit(grab.window_rect, None)
                             self.status_banner.emit(
                                 grab.window_rect,
@@ -267,7 +449,8 @@ class VisionWorker(QObject):
                         self._stop_event.wait(0.05)
                         continue
 
-                    # 锁屏展示期间：不做全屏重扫，每 0.45s 轻量检测是否已退出背包 + 悬停未标格时按需 Tooltip 精查
+                    # 锁屏展示期间：不做全屏重扫，每 0.45s 轻量检测：
+                    # 1) 是否已退出背包；2) 仓库/背包是否滚动或挪动物品（立即清空避免错贴）；3) 悬停未标格按需 Tooltip 精查
                     if locked_active:
                         now = time.monotonic()
                         if (now - last_close_check_ts) >= 0.45:
@@ -275,17 +458,39 @@ class VisionWorker(QObject):
                             try:
                                 chk = self.capture.grab_single_frame()
                                 if chk is not None and chk.frame_bgr.size > 0:
+                                    locked_err_streak = 0
                                     still_inv = self.pipeline.state_detector.detect_raw(
                                         chk.frame_bgr, already_active=True
                                     )
                                     if still_inv:
                                         locked_close_streak = 0
+                                        if locked_snapshot is not None:
+                                            changed, reason = has_locked_frame_changed(
+                                                locked_snapshot,
+                                                chk.frame_bgr,
+                                                cursor_pos=chk.cursor_rel_pos,
+                                            )
+                                            if changed:
+                                                logger.info(
+                                                    "检测到背包滚动/物品变动 (%s)，已自动清空锁屏旧价签",
+                                                    reason,
+                                                )
+                                                locked_active = False
+                                                locked_out = None
+                                                locked_snapshot = None
+                                                locked_close_streak = 0
+                                                self.frame_ready.emit(chk.window_rect, None)
+                                                self.status_banner.emit(None, "", 0)
+                                                continue
                                         if locked_out is not None and chk.cursor_rel_pos is not None:
                                             if self.pipeline.refine_locked_output_on_hover(
                                                 chk.frame_bgr, locked_out, chk.cursor_rel_pos
                                             ):
                                                 from dataclasses import replace as _dc_replace
 
+                                                locked_snapshot = build_locked_snapshot(
+                                                    chk.frame_bgr, locked_out
+                                                )
                                                 self.frame_ready.emit(
                                                     chk.window_rect,
                                                     _dc_replace(
@@ -299,11 +504,18 @@ class VisionWorker(QObject):
                                         if locked_close_streak >= 2:
                                             locked_active = False
                                             locked_out = None
+                                            locked_snapshot = None
                                             locked_close_streak = 0
                                             self.frame_ready.emit(rect, None)
                                             self.status_banner.emit(None, "", 0)
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                locked_err_streak += 1
+                                if locked_err_streak == 1 or locked_err_streak % 10 == 0:
+                                    logger.warning(
+                                        "锁屏状态巡检异常 (连续 %d 次): %s",
+                                        locked_err_streak,
+                                        exc,
+                                    )
                     self._stop_event.wait(0.05)
                     continue
 
@@ -367,7 +579,13 @@ class TarkovPriceApp(QObject):
         self._hot_reload_ticks = 0
         data_dir = cfg.data.resolved_data_dir()
         _configure_logging(data_dir)
-        self.db = PriceDatabase(data_dir / "tarkov_prices.db", mode=cfg.game.mode)
+        self.db = PriceDatabase(
+            data_dir / "tarkov_prices.db",
+            mode=cfg.game.mode,
+            flea_price_strategy=cfg.data.flea_price_strategy,
+            flea_deduct_fee=cfg.data.flea_deduct_fee,
+            intel_center_level=cfg.data.intel_center_level,
+        )
         self.api = TarkovApiClient(cfg.data)
         idx_path = data_dir / "icon_index.npz"
         self.icon_index = IconIndex.load(idx_path)
@@ -429,7 +647,7 @@ class TarkovPriceApp(QObject):
             on_switch_mode=self._on_switch_mode,
             on_refresh_prices=lambda: self.trigger_background_price_sync(manual=True),
             on_toggle_debug=self._on_toggle_debug,
-            on_quit=self.shutdown,
+            on_quit=lambda: self.shutdown(quit_app=True),
             on_check_update=self.trigger_hot_update,
             initial_trigger_mode=cfg.vision.trigger_mode,
             scan_hotkey=scan_hk,
@@ -693,8 +911,12 @@ class TarkovPriceApp(QObject):
             self._last_sync_attempt_ts = time.monotonic()
             try:
                 mode = self.cfg.game.mode
-                # 若旧库升级后尚无英文双语简称或武器配件兼容图谱，忽略 ETag 触发一次完整同步自动补全
-                has_full_meta = self.db.has_bilingual_names() and self.db.has_weapon_mod_graph()
+                # 若旧库升级后尚无英文双语简称、武器配件兼容图谱或禁售弹药包拆包估价，忽略 ETag 触发一次完整同步自动补全
+                has_full_meta = (
+                    self.db.has_bilingual_names()
+                    and self.db.has_weapon_mod_graph()
+                    and self.db.has_unpacked_ammo_boxes(mode)
+                )
                 etag = self.db.last_etag(mode) if has_full_meta else None
                 payload = self.api.fetch_items(
                     mode=mode,
@@ -742,6 +964,7 @@ class TarkovPriceApp(QObject):
             self.cfg = new_cfg
             self.overlay.display_cfg = new_cfg.display
             self.pipeline.cfg = new_cfg
+            self.pipeline.weapon_inspector.fused_confidence = new_cfg.vision.fused_confidence
             self.pipeline.grid_detector.resolution_preset = new_cfg.game.resolution
             self.pipeline.grid_detector.cell_px_override = new_cfg.game.cell_px_override
             self.pipeline.cache.stable_frames_required = max(1, new_cfg.vision.stable_frames_required)
@@ -753,6 +976,11 @@ class TarkovPriceApp(QObject):
                 )
             if new_cfg.game.mode != old_mode:
                 self.db.reload(new_cfg.game.mode)
+            self.db.configure_pricing(
+                flea_price_strategy=new_cfg.data.flea_price_strategy,
+                flea_deduct_fee=new_cfg.data.flea_deduct_fee,
+                intel_center_level=new_cfg.data.intel_center_level,
+            )
             self.worker.request_reset()
             self.overlay.update()
             self._update_tray_status(extra="配置已热重载")
@@ -865,7 +1093,7 @@ class TarkovPriceApp(QObject):
         if app is not None:
             app.quit()
 
-    def shutdown(self, quit_app: bool = True) -> None:
+    def shutdown(self, *, quit_app: bool = True) -> None:
         self.refresh_timer.stop()
         self.hot_reload_timer.stop()
         self._banner_clear_timer.stop()
@@ -876,7 +1104,9 @@ class TarkovPriceApp(QObject):
             self.worker_thread.terminate()
             self.worker_thread.wait(1000)
         self.overlay.close()
+        self.tray.hide()
         if quit_app:
+            _release_single_instance_mutex()
             app = QApplication.instance()
             if app is not None:
                 app.quit()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from tkf_price.config import DisplayConfig, TierConfig
 from tkf_price.models import OverlayTag, PriceSource, RecognitionResult, ValueTier
 
@@ -40,6 +42,33 @@ def classify_tier(price: int, tiers: TierConfig) -> ValueTier:
     return ValueTier.WHITE
 
 
+def estimate_flea_fee(
+    flea_price: int,
+    base_price: int,
+    *,
+    intel_center_level: int = 0,
+    tax_ti: float = 0.03,
+    tax_tr: float = 0.03,
+) -> int:
+    """按塔科夫官方跳蚤税率公式估算单件挂单手续费（含情报中心 3 级 -30% 减免）。"""
+    vr = float(flea_price)
+    vo = float(base_price)
+    if vr <= 0.0 or vo <= 0.0:
+        return 0
+    ratio = vr / vo
+    if ratio < 1.0:
+        po = math.log10(vo / vr) ** 1.08
+        pr = math.log10(ratio)
+    else:
+        po = math.log10(vo / vr)
+        pr = math.log10(ratio) ** 1.08
+    po = max(-10.0, min(10.0, po))
+    pr = max(-10.0, min(10.0, pr))
+    raw_fee = vo * tax_ti * (4.0**po) + vr * tax_tr * (4.0**pr)
+    discount = 0.70 if int(intel_center_level) >= 3 else 1.0
+    return max(0, int(round(raw_fee * discount)))
+
+
 def compute_best_price(
     flea_avg24h: int | None,
     flea_last_low: int | None,
@@ -49,6 +78,8 @@ def compute_best_price(
     base_price: int = 0,
     last_offer_count: int = -1,
     is_mod: bool = False,
+    deduct_fee: bool = False,
+    intel_center_level: int = 0,
 ) -> tuple[int, int, PriceSource]:
     """比较跳蚤市场与商人收购价，返回 (flea_price, best_price, best_source)。"""
     avg24h = max(0, int(flea_avg24h or 0))
@@ -81,8 +112,13 @@ def compute_best_price(
     ):
         return flea, trader, PriceSource.TRADER
 
-    if flea > trader and flea > 0:
-        return flea, flea, PriceSource.FLEA
+    effective_flea = flea
+    if deduct_fee and flea > 0 and base > 0:
+        fee = estimate_flea_fee(flea, base, intel_center_level=intel_center_level)
+        effective_flea = max(0, flea - fee)
+
+    if effective_flea > trader and effective_flea > 0:
+        return flea, effective_flea, PriceSource.FLEA
     if trader > 0:
         return flea, trader, PriceSource.TRADER
     return 0, 0, PriceSource.NONE

@@ -254,10 +254,12 @@ class WeaponInspector:
         db: PriceDatabase,
         ocr: OcrEngine,
         deep_index: DeepVisualIndex | None = None,
+        fused_confidence: float = 0.62,
     ) -> None:
         self.db = db
         self.ocr = ocr
         self.deep_index = deep_index
+        self.fused_confidence = float(fused_confidence)
 
     @staticmethod
     def resolve_inspect_cpx(cell_px: float, frame_h: int) -> float:
@@ -465,18 +467,34 @@ class WeaponInspector:
                 # 无清晰垂直左窗框的伪红斑直接丢弃（杜绝非检视帧生成 conf=0.25 幻象候选白烧 ~500ms OCR！）
                 continue
 
-            # 2.5) 校验 [X] 按钮内部存在清晰的白色 '×' 交叉高亮对比，且标题栏上/下缘具备连续水平窗框（进一步砍掉 90%+ 伪红斑耗时）
+            # 2.5) 校验 [X] 按钮内部存在清晰的白色 '×' 交叉高亮对比，且标题栏上/下缘具备连续水平窗框（砍掉红罐头/红件伪红斑导致的 ~900ms 误触发）
             x_patch = gray[ry : min(fh, ry + rh), rx : min(fw, rx + rw)]
             if x_patch.size == 0 or (float(np.percentile(x_patch, 98)) - float(np.percentile(x_patch, 20))) < 28.0:
                 continue
             win_w = x_right - best_x0
+            title_h_est = max(rh + 4, int(round(cpx * 0.36)))
+            ty_top = max(0, ry - 2)
+            hx0 = max(0, best_x0 + 8)
+            hx1 = min(fw, x_right - 8)
+            if hx1 - hx0 >= 40:
+                gy_abs = np.abs(
+                    cv2.Sobel(
+                        gray[max(0, ty_top - 4) : min(fh, ty_top + title_h_est + 10), hx0:hx1],
+                        cv2.CV_32F,
+                        0,
+                        1,
+                        ksize=3,
+                    )
+                )
+                if gy_abs.size == 0 or float(np.max(np.mean(gy_abs >= 16.0, axis=1))) < 0.50:
+                    continue
             # 3) 校验标题栏正下方必须是深黑 3D 预览区（100% 剔除 SICC/THICC/物品箱等格子弹窗！）
             probe_win = DetectedInspectWindow(
                 x=best_x0,
-                y=max(0, ry - 2),
+                y=ty_top,
                 w=win_w,
-                h=min(fh - max(0, ry - 2), int(round(cpx * 15.5))),
-                title_h=max(rh + 4, int(round(cpx * 0.36))),
+                h=min(fh - ty_top, int(round(cpx * 15.5))),
+                title_h=title_h_est,
                 source="classical",
                 conf=min(0.95, 0.60 + best_score * 0.35),
             )
@@ -690,6 +708,9 @@ class WeaponInspector:
         )
         preview_box = GridCellBox(x=prev_x, y=prev_y, w=prev_w, h=prev_h, cols=6, rows=3)
 
+        title_conf_fused = min(0.99, (title_score / 100.0) * max(0.80, min(1.0, title_conf)))
+        title_is_low = title_conf_fused < self.fused_confidence
+
         if not is_weapon:
             if base_item.best_price <= 0:
                 return None, []
@@ -709,8 +730,8 @@ class WeaponInspector:
             rec = RecognitionResult(
                 cell=preview_box,
                 item=base_item,
-                confidence=min(0.99, (title_score / 100.0) * max(0.80, min(1.0, title_conf))),
-                is_low_confidence=False,
+                confidence=title_conf_fused,
+                is_low_confidence=title_is_low,
                 matched_via="inspect_item",
                 ocr_text=title_stripped,
                 ocr_conf=title_conf,
@@ -719,10 +740,10 @@ class WeaponInspector:
             )
             return summary, [rec]
 
-        # 2) 武器检视窗：分割底部全部 1×1 配件槽并批量识别
+        # 2) 武器检视窗：分割底部全部 1×1 配件槽并批量识别，同时统计已占用非弹药槽数以严格门控 '>' 保底前缀
         slot_boxes = self._detect_mod_slots(bgr_frame, win, cpx)
         weapon_calibers = _extract_calibers(f"{title_stripped} {base_item.name} {base_item.en_name}")
-        mods = self._recognize_mod_slots(
+        mods, populated_mod_slots = self._recognize_mod_slots_with_coverage(
             bgr_frame=bgr_frame,
             slot_boxes=slot_boxes,
             base_weapon=base_item,
@@ -732,19 +753,24 @@ class WeaponInspector:
             deep_index=deep_index,
         )
 
-        # 3) 零重复计算精确改配总价：统一以 裸机匣收购价 + 已装配件价 与 底枪/默认预设价取 max（绝不把组装跳蚤价与配件二次累加！）；
-        #    仅当成功核实 >=2 件已装配件时才判定为完整改配精确总价 (matched_via="inspect_weapon"，去掉 '>' 并展示明细卡片)；
-        #    不足 2 件配件（如超时/未展开）则严守整枪保底契约 (matched_via="inspect_weapon_base"，保留 '>' 前缀、不渲染矛盾副标题)！
+        # 3) 零重复计算精确改配总价：统一以 裸机匣收购价 + 已核实高置信配件价 与 底枪/默认预设价取 max；
+        #    仅当全部已占用非弹药配件槽均已高置信核实（且 >=2 件）时才判定为完整改配精确总价 (matched_via="inspect_weapon"，去掉 '>')；
+        #    任一占槽未核实（如超时/低置信/遮挡）则严守保底契约 (matched_via="inspect_weapon_base"，保留 '>' 前缀)！
+        verified_mods = [m for m in mods if m.confidence >= self.fused_confidence]
         receiver_price = (
             base_item.trader_price_rub
             if base_item.trader_price_rub > 0
             else int(round(base_item.base_price * 0.45))
         )
         base_floor = self._weapon_base_floor(base_item)
-        mods_sum = sum(m.price for m in mods)
+        mods_sum = sum(m.price for m in verified_mods)
         total_price = max(base_floor, receiver_price + mods_sum)
-        has_full_mods = len(mods) >= 2
-        detail_text = self._format_mod_breakdown(mods, receiver_price) if has_full_mods else ""
+        has_full_mods = (
+            populated_mod_slots >= 2
+            and len(verified_mods) >= populated_mod_slots
+            and not title_is_low
+        )
+        detail_text = self._format_mod_breakdown(verified_mods, receiver_price) if has_full_mods else ""
         matched_via_tag = "inspect_weapon" if has_full_mods else "inspect_weapon_base"
 
         summary = InspectWindowSummary(
@@ -756,7 +782,7 @@ class WeaponInspector:
             title_text=title_stripped,
             base_item=base_item,
             base_price=receiver_price,
-            mods=mods,
+            mods=verified_mods,
             total_price=total_price,
             detail_text=detail_text,
         )
@@ -765,8 +791,8 @@ class WeaponInspector:
             RecognitionResult(
                 cell=preview_box,
                 item=base_item,
-                confidence=min(0.99, (title_score / 100.0) * max(0.80, min(1.0, title_conf))),
-                is_low_confidence=False,
+                confidence=title_conf_fused,
+                is_low_confidence=title_is_low,
                 matched_via=matched_via_tag,
                 ocr_text=title_stripped,
                 ocr_conf=title_conf,
@@ -782,7 +808,7 @@ class WeaponInspector:
                     cell=GridCellBox(x=m.x, y=m.y, w=m.w, h=m.h, cols=1, rows=1),
                     item=m.item,
                     confidence=m.confidence,
-                    is_low_confidence=False,
+                    is_low_confidence=m.confidence < self.fused_confidence,
                     matched_via="inspect_mod",
                     ocr_text=m.ocr_text,
                     ocr_conf=m.confidence,
@@ -1047,9 +1073,31 @@ class WeaponInspector:
         deadline_ts: float | None = None,
         deep_index: DeepVisualIndex | None = None,
     ) -> list[InspectModEntry]:
-        """批量 OCR + 跨尺寸 DINOv2 + 口径上下文 + 弹匣容量精读，精准识别武器检视窗全部已安装配件。"""
+        """兼容接口：返回识别出的武器检视窗已安装配件列表。"""
+        mods, _ = self._recognize_mod_slots_with_coverage(
+            bgr_frame=bgr_frame,
+            slot_boxes=slot_boxes,
+            base_weapon=base_weapon,
+            weapon_title=weapon_title,
+            weapon_calibers=weapon_calibers,
+            deadline_ts=deadline_ts,
+            deep_index=deep_index,
+        )
+        return mods
+
+    def _recognize_mod_slots_with_coverage(
+        self,
+        bgr_frame: np.ndarray,
+        slot_boxes: list[tuple[int, int, int, int]],
+        base_weapon: ItemRecord,
+        weapon_title: str,
+        weapon_calibers: set[str],
+        deadline_ts: float | None = None,
+        deep_index: DeepVisualIndex | None = None,
+    ) -> tuple[list[InspectModEntry], int]:
+        """批量 OCR + 跨尺寸 DINOv2 + 口径上下文 + 弹匣容量精读，返回 (已识别配件列表, 已占用非弹药槽总数)。"""
         if not slot_boxes:
-            return []
+            return [], 0
         fh, fw = bgr_frame.shape[:2]
         crops: list[tuple[tuple[int, int, int, int], np.ndarray]] = []
         for sx, sy, sw, sh in slot_boxes:
@@ -1059,7 +1107,7 @@ class WeaponInspector:
                 continue
             crops.append(((x0, y0, x1 - x0, y1 - y0), bgr_frame[y0:y1, x0:x1]))
         if not crops:
-            return []
+            return [], 0
 
         # 1) 一次批量拼图 PP-OCRv5 精读全部槽位右上角文字（~50~80ms）
         ocr_queries = [(crop, 1, 1) for _, crop in crops]
@@ -1109,7 +1157,7 @@ class WeaponInspector:
                 populated_indices.append(idx)
 
         if not populated_indices:
-            return []
+            return [], 0
 
         # 2) 一次批量 DINOv2 跨尺寸视觉向量提取（~35~55ms，无视仓库占格 1×1/2×1/1×2/3×1 差异！）
         eff_deep = deep_index if deep_index is not None else self.deep_index
@@ -1122,7 +1170,7 @@ class WeaponInspector:
 
         mod_uids_all = self.db.mod_candidate_uids()
         if not mod_uids_all:
-            return []
+            return [], len(populated_indices)
 
         # Tier S-3：直接从 json.tarkov.dev 静态图谱取出该枪的递归合法配件闭包（416–587 项，直降 75%–88% 搜索空间！）
         # 及原厂 defaultPreset 配件先验集合；兼容未同步图谱的旧库（空集时平滑退回全局 mod_uids_all）。
@@ -1148,13 +1196,14 @@ class WeaponInspector:
         }
 
         recognized: list[InspectModEntry] = []
+        chamber_ammo_count = 0
         for idx in populated_indices:
             if deadline_ts is not None and time.perf_counter() >= deadline_ts:
                 break
             (sx, sy, sw, sh), crop = crops[idx]
             ocr_txt, ocr_cf = slot_texts[idx]
             q_vec = q_vecs.get(idx)
-            entry = self._match_single_mod_slot(
+            entry, is_ammo_slot = self._match_single_mod_slot_ex(
                 sx=sx,
                 sy=sy,
                 sw=sw,
@@ -1170,9 +1219,12 @@ class WeaponInspector:
                 weapon_tokens=weapon_tokens,
                 deep_index=eff_deep,
             )
-            if entry is not None:
+            if is_ammo_slot:
+                chamber_ammo_count += 1
+            elif entry is not None:
                 recognized.append(entry)
-        return recognized
+        populated_mod_slots = max(0, len(populated_indices) - chamber_ammo_count)
+        return recognized, populated_mod_slots
 
     @staticmethod
     def _is_candidate_populated_slot(ocr_text: str, crop: np.ndarray) -> bool:
@@ -1248,6 +1300,41 @@ class WeaponInspector:
         deep_index: DeepVisualIndex | None = None,
         default_mod_set: frozenset[str] = frozenset(),
     ) -> InspectModEntry | None:
+        entry, _ = self._match_single_mod_slot_ex(
+            sx=sx,
+            sy=sy,
+            sw=sw,
+            sh=sh,
+            crop=crop,
+            ocr_text=ocr_text,
+            ocr_conf=ocr_conf,
+            q_vec=q_vec,
+            mod_uids=mod_uids,
+            mod_items_all=mod_items_all,
+            weapon_calibers=weapon_calibers,
+            weapon_tokens=weapon_tokens,
+            deep_index=deep_index,
+            default_mod_set=default_mod_set,
+        )
+        return entry
+
+    def _match_single_mod_slot_ex(
+        self,
+        sx: int,
+        sy: int,
+        sw: int,
+        sh: int,
+        crop: np.ndarray,
+        ocr_text: str,
+        ocr_conf: float,
+        q_vec: np.ndarray | None,
+        mod_uids: tuple[str, ...],
+        mod_items_all: list[ItemRecord],
+        weapon_calibers: set[str],
+        weapon_tokens: set[str],
+        deep_index: DeepVisualIndex | None = None,
+        default_mod_set: frozenset[str] = frozenset(),
+    ) -> tuple[InspectModEntry | None, bool]:
         queries = self._expand_mod_ocr_queries(ocr_text)
         cand_text: dict[str, tuple[ItemRecord, float]] = {}
 
@@ -1335,7 +1422,7 @@ class WeaponInspector:
                     cand_text[it.uid] = (it, 62.0)
 
         if not cand_text:
-            return None
+            return None, False
 
         # 取文本前列 + 平台候选计算跨尺寸 DINOv2 视觉相似度（0.01ms/条）
         eff_deep = deep_index if deep_index is not None else self.deep_index
@@ -1447,28 +1534,31 @@ class WeaponInspector:
             scored.append((fused, v_sc, text_sc, it))
 
         if not scored:
-            return None
+            return None, False
 
         scored.sort(key=lambda x: (round(x[0], 4), round(x[1], 4), round(x[2], 2)), reverse=True)
         best_fused, best_v, best_t, best_it = scored[0]
 
         # 膛内单发子弹（如 FMJ / M855A1 / BP）：识别并安静跳过，既不计入配件也不误匹配为消焰器/护木
         if "ammo" in best_it.tags:
-            return None
+            return None, True
 
         # 最低准入门槛：绝不输出低置信瞎猜配件
         if best_fused < 0.58:
-            return None
+            return None, False
         if best_t < 82.0 and best_v < 0.56:
-            return None
+            return None, False
 
-        return InspectModEntry(
-            x=sx,
-            y=sy,
-            w=sw,
-            h=sh,
-            item=best_it,
-            price=int(best_it.best_price),
-            confidence=min(0.99, float(best_fused)),
-            ocr_text=ocr_text,
+        return (
+            InspectModEntry(
+                x=sx,
+                y=sy,
+                w=sw,
+                h=sh,
+                item=best_it,
+                price=int(best_it.best_price),
+                confidence=min(0.99, float(best_fused)),
+                ocr_text=ocr_text,
+            ),
+            False,
         )

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from rapidfuzz import fuzz, process
 
+from tkf_price.data.pricing import compute_best_price
 from tkf_price.data.tarkov_api import SyncPayload
 from tkf_price.models import ItemRecord, PriceSource
 
@@ -113,6 +114,8 @@ class _DbSnapshot:
     all_norm_names: list[str]
     all_norm_shorts: list[str]
     match_short_cache: dict[tuple[object, ...], list[tuple[ItemRecord, float]]]
+    short_uid_score_cache: dict[tuple[str, bool], dict[str, float]]
+    dim_full_score_cache: dict[tuple[tuple[int, int], str, bool], list[tuple[ItemRecord, float]]]
     armband_uids: tuple[str, ...]
     armband_short_norms: frozenset[str]
     mod_uids: tuple[str, ...]
@@ -123,10 +126,21 @@ class _DbSnapshot:
 class PriceDatabase:
     """本地 SQLite 物价库，并在内存维护极速查询结构（支持离线运行）。"""
 
-    def __init__(self, db_path: Path, mode: str = "pve") -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        mode: str = "pve",
+        *,
+        flea_price_strategy: str = "avg24h",
+        flea_deduct_fee: bool = False,
+        intel_center_level: int = 0,
+    ) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.mode = mode.lower()
+        self.flea_price_strategy = flea_price_strategy
+        self.flea_deduct_fee = bool(flea_deduct_fee)
+        self.intel_center_level = int(intel_center_level)
 
         self._snap = _DbSnapshot(
             mode=self.mode,
@@ -142,6 +156,8 @@ class PriceDatabase:
             all_norm_names=[],
             all_norm_shorts=[],
             match_short_cache={},
+            short_uid_score_cache={},
+            dim_full_score_cache={},
             armband_uids=(),
             armband_short_norms=frozenset(),
             mod_uids=(),
@@ -283,6 +299,8 @@ class PriceDatabase:
                 (f"eur_to_rub:{target_mode}", str(payload.eur_to_rub)),
                 (f"etag:{target_mode}", payload.etag),
             ]
+            if payload.ammo_box_unpacked:
+                meta_rows.append((f"ammo_box_unpacked_v1:{target_mode}", "1"))
             conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
 
         if target_mode == self.mode:
@@ -326,31 +344,56 @@ class PriceDatabase:
         has_en_cols = "en_name" in row_keys and "en_short_name" in row_keys
         has_meta_cols = "background_color" in row_keys and "last_offer_count" in row_keys
         for row in rows:
+            tags = json.loads(row["tags_json"])
+            flea_avg24h = int(row["flea_avg24h"])
+            flea_last_low = int(row["flea_last_low"])
+            flea_price = int(row["flea_price"])
+            trader_price_rub = int(row["trader_price_rub"])
+            base_price = int(row["base_price"])
+            best_price = int(row["best_price"])
+            best_source = PriceSource(row["best_source"])
+            last_offer_count = int(row["last_offer_count"]) if has_meta_cols else -1
+            if (
+                "noFlea" not in tags
+                and (flea_avg24h > 0 or flea_last_low > 0)
+                and (self.flea_deduct_fee or self.flea_price_strategy != "avg24h")
+            ):
+                flea_price, best_price, best_source = compute_best_price(
+                    flea_avg24h=flea_avg24h,
+                    flea_last_low=flea_last_low,
+                    trader_price_rub=trader_price_rub,
+                    strategy=self.flea_price_strategy,
+                    base_price=base_price,
+                    last_offer_count=last_offer_count,
+                    is_mod=("mods" in tags),
+                    deduct_fee=self.flea_deduct_fee,
+                    intel_center_level=self.intel_center_level,
+                )
             item = ItemRecord(
                 uid=row["uid"],
                 name=row["name"],
                 short_name=row["short_name"],
                 en_name=row["en_name"] if has_en_cols else "",
                 en_short_name=row["en_short_name"] if has_en_cols else "",
-                tags=json.loads(row["tags_json"]),
+                tags=tags,
                 slots=int(row["slots"]),
                 width=int(row["width"]),
                 height=int(row["height"]),
                 stack_max_size=int(row["stack_max_size"]),
-                flea_avg24h=int(row["flea_avg24h"]),
-                flea_last_low=int(row["flea_last_low"]),
-                flea_price=int(row["flea_price"]),
-                trader_price_rub=int(row["trader_price_rub"]),
+                flea_avg24h=flea_avg24h,
+                flea_last_low=flea_last_low,
+                flea_price=flea_price,
+                trader_price_rub=trader_price_rub,
                 trader_name=row["trader_name"],
-                base_price=int(row["base_price"]),
-                best_price=int(row["best_price"]),
-                best_source=PriceSource(row["best_source"]),
+                base_price=base_price,
+                best_price=best_price,
+                best_source=best_source,
                 icon_url=row["icon_url"],
                 grid_image_url=row["grid_image_url"],
                 base_image_url=row["base_image_url"],
                 updated_at=row["updated_at"],
                 background_color=row["background_color"] if has_meta_cols else "",
-                last_offer_count=int(row["last_offer_count"]) if has_meta_cols else -1,
+                last_offer_count=last_offer_count,
             )
             by_uid[item.uid] = item
             by_slots[item.slots].append(item)
@@ -429,6 +472,11 @@ class PriceDatabase:
             except Exception:
                 continue
 
+        armband_uids_tup = tuple(armband_uid_list)
+        mod_uids_tup = tuple(mod_uid_list)
+        dim_key_by_id[id(armband_uids_tup)] = (-2, -2)
+        dim_key_by_id[id(mod_uids_tup)] = (-1, -1)
+
         snap = _DbSnapshot(
             mode=target_mode,
             by_uid=by_uid,
@@ -443,9 +491,11 @@ class PriceDatabase:
             all_norm_names=all_norm_names,
             all_norm_shorts=all_norm_shorts,
             match_short_cache={},
-            armband_uids=tuple(armband_uid_list),
+            short_uid_score_cache={},
+            dim_full_score_cache={},
+            armband_uids=armband_uids_tup,
             armband_short_norms=frozenset(armband_sn_set),
-            mod_uids=tuple(mod_uid_list),
+            mod_uids=mod_uids_tup,
             weapon_legal_mods=weapon_legal_mods,
             weapon_default_mods=weapon_default_mods,
         )
@@ -485,6 +535,33 @@ class PriceDatabase:
     def has_weapon_mod_graph(self) -> bool:
         """检查本地库是否已落盘武器递归配件兼容图谱（用于旧库升级后自动穿透 304 补全）。"""
         return bool(self._snap.weapon_legal_mods)
+
+    def has_unpacked_ammo_boxes(self, mode: str | None = None) -> bool:
+        """检查本地库是否已完成禁售弹药包 containsItems 拆包估价（旧库升级自动穿透 304 补全）。"""
+        m = (mode or self.mode).lower()
+        return self.get_meta(f"ammo_box_unpacked_v1:{m}") == "1"
+
+    def configure_pricing(
+        self,
+        *,
+        flea_price_strategy: str | None = None,
+        flea_deduct_fee: bool | None = None,
+        intel_center_level: int | None = None,
+    ) -> bool:
+        """在线更新比价/手续费配置，若发生变化则原子重载内存索引立刻生效。"""
+        changed = False
+        if flea_price_strategy is not None and flea_price_strategy != self.flea_price_strategy:
+            self.flea_price_strategy = flea_price_strategy
+            changed = True
+        if flea_deduct_fee is not None and bool(flea_deduct_fee) != self.flea_deduct_fee:
+            self.flea_deduct_fee = bool(flea_deduct_fee)
+            changed = True
+        if intel_center_level is not None and int(intel_center_level) != self.intel_center_level:
+            self.intel_center_level = int(intel_center_level)
+            changed = True
+        if changed:
+            self.reload(self.mode)
+        return changed
 
     def legal_mods_for_weapon(self, weapon_uid: str) -> frozenset[str]:
         """返回指定武器（或武器预设）的递归合法配件 UID 集合；缺失时返回空集。"""
@@ -608,6 +685,106 @@ class PriceDatabase:
                     return out
         return out
 
+    @staticmethod
+    def _score_candidate_short(
+        item: ItemRecord,
+        forms: tuple[tuple[tuple[str, str], ...], tuple[str, ...]] | None,
+        query: str,
+        q_len: int,
+        has_cjk_q: bool,
+        conf_q: str,
+        allow_en_prefix: bool,
+        allow_cjk_prefix: bool,
+        min_prefix_ratio: float,
+    ) -> float:
+        """对单个候选物品计算简称/全名模糊分（纯函数，结果仅依赖 (uid, query, is_dotted_abbr)，100% 可缓存复用）。"""
+        if forms is not None:
+            short_pairs, full_forms = forms
+        else:
+            short_pairs = tuple(
+                (s, s.translate(_OCR_CONFUSABLE_TRANS))
+                for s in (normalize_text(item.short_name), normalize_text(item.en_short_name))
+                if s
+            )
+            full_forms = tuple(
+                f for f in (normalize_text(item.name), normalize_text(item.en_name)) if f
+            )
+        if not short_pairs and not full_forms:
+            return -1.0
+        fuzz_ratio = fuzz.ratio
+        fuzz_wratio = fuzz.WRatio
+        score = 0.0
+        for sn, sn_conf in short_pairs:
+            s_cur = 0.0
+            sn_len = len(sn)
+            if query == sn:
+                s_cur = 100.0
+            elif conf_q and sn_len == q_len and conf_q == sn_conf:
+                s_cur = 95.0
+            elif sn_len == 1:
+                s_cur = 0.0
+            elif q_len == 1:
+                # 单字中文仅允许匹配 2 字简称的首字前缀（如右缘被裁的 '火'->'火柴'、'欧'->'欧元'），
+                # 严禁尾字泛称（如白卡 '钥匙卡' 被切剩 '卡'）通过 fuzz.ratio=66.7 劫持高价彩色简称（'绿卡'/'黄卡'/'黑卡'）！
+                s_cur = 66.7 if (has_cjk_q and sn_len == 2 and sn.startswith(query)) else 0.0
+            elif (
+                (allow_cjk_prefix or allow_en_prefix)
+                and sn.startswith(query)
+                and (q_len / max(1, sn_len)) >= min_prefix_ratio
+            ):
+                s_cur = 89.5 + 4.0 * (q_len / max(1, sn_len))
+            elif has_cjk_q and q_len >= 2 and sn_len == q_len + 1 and sn.startswith(query):
+                # 右侧视口裁掉最后 1 个汉字的短简称前缀（如 '检查' -> '检查站' 48.1万）优先于仅含子串的无关全名（如 X光检查室钥匙）
+                s_cur = 91.5
+            elif has_cjk_q and q_len >= 2 and sn_len == q_len + 1 and sn.endswith(query):
+                # 左侧裁掉首字 1 个汉字的短简称后缀（如 '匙卡' -> '钥匙卡'），优先于全名含泛称子串的高价变体（如 '实验室钥匙卡·绿' 简称实为 '绿卡'！）
+                s_cur = 89.0
+            elif sn_len <= 4 or q_len <= 4:
+                s_cur = float(fuzz_ratio(query, sn))
+            elif q_len >= 3 and query in sn:
+                s_cur = 86.0 * (min(q_len, sn_len) / max(q_len, sn_len)) + 6.0
+            else:
+                s_cur = float(fuzz_wratio(query, sn))
+            if s_cur > score:
+                score = s_cur
+        if full_forms and score < 92.0 and q_len >= 2:
+            for fn in full_forms:
+                name_score = 0.0
+                if query == fn:
+                    name_score = 94.0
+                elif (has_cjk_q and (fn.startswith(query) or (q_len >= 3 and query in fn))) or (
+                    (not has_cjk_q) and q_len >= 6 and fn.startswith(query)
+                ):
+                    name_score = 84.0 + 8.0 * (q_len / max(1, len(fn)))
+                elif has_cjk_q and q_len == 2 and query in fn:
+                    # 2 字中文仅作为全名中后部泛称子串（如 '匙卡' in '实验室钥匙卡绿'）时降权，严禁压过真实简称后缀匹配
+                    name_score = 78.0 + 2.0 * (q_len / max(1, len(fn)))
+                elif (not has_cjk_q) and q_len >= 6 and query in fn:
+                    name_score = 84.0 + 6.0 * (q_len / max(1, len(fn)))
+                elif q_len >= 4:
+                    name_score = float(fuzz_ratio(query, fn)) * 0.88
+                if (
+                    has_cjk_q
+                    and q_len >= 4
+                    and name_score < 92.5
+                    and short_pairs
+                ):
+                    # 简中客户端复合简称（如 'M4A1上机匣'）：DB shortName='M4A1' 为前缀，且余下汉字后缀 '上机匣' 同时存在于全名
+                    for sn, _ in short_pairs:
+                        if len(sn) >= 3 and query.startswith(sn):
+                            rem = query[len(sn) :]
+                            if (
+                                len(rem) >= 2
+                                and any("\u4e00" <= ch <= "\u9fff" for ch in rem)
+                                and sn in fn
+                                and rem in fn
+                            ):
+                                name_score = max(name_score, 92.5)
+                                break
+                if name_score > score:
+                    score = name_score
+        return score
+
     def match_short_name(
         self,
         ocr_text: str,
@@ -615,7 +792,7 @@ class PriceDatabase:
         limit: int = 5,
         min_score: float = 55.0,
     ) -> list[tuple[ItemRecord, float]]:
-        """根据物品格右上角简称 OCR 进行消歧匹配（支持限定候选集，原子快照 + 零碰撞 O(1) 缓存）。"""
+        """根据物品格右上角简称 OCR 进行消歧匹配（支持限定候选集，整桶全分数缓存 + 单 query 按 UID 零重复复用）。"""
         query = normalize_text(ocr_text)
         if not query:
             return []
@@ -623,131 +800,117 @@ class PriceDatabase:
 
         snap = self._snap
         cache = snap.match_short_cache
-        cache_key: tuple[object, ...] | None = None
-        if candidate_uids is None:
-            cache_key = (None, query, is_dotted_abbr, limit, min_score)
-        elif isinstance(candidate_uids, tuple):
-            dim_key = snap.dim_key_by_id.get(id(candidate_uids))
-            if dim_key is not None:
-                # 仅对 reload 预构建的不可变同尺寸桶元组做缓存（彻底消灭动态 pool_uids 三点采样碰撞！）
-                cache_key = (dim_key, query, is_dotted_abbr, limit, min_score)
-
-        if cache_key is not None:
-            cached = cache.get(cache_key)
-            if cached is not None:
-                return list(cached)
-
-        def _store_cache(res: list[tuple[ItemRecord, float]]) -> list[tuple[ItemRecord, float]]:
-            if cache_key is not None:
-                if len(cache) >= 4096:
-                    cache.clear()
-                cache[cache_key] = list(res)
-            return res
-
         by_uid = snap.by_uid
         uid_forms = snap.uid_norm_forms
 
         if candidate_uids is not None:
-            scored: list[tuple[ItemRecord, float]] = []
+            q_key = (query, is_dotted_abbr)
+            dim_key = (
+                snap.dim_key_by_id.get(id(candidate_uids))
+                if isinstance(candidate_uids, tuple)
+                else None
+            )
+
+            # 快速路径 1：同尺寸/配件/臂带不可变桶整桶全分数缓存（对任意 min_score >= 55 与 limit 均 O(limit) 命中）
+            if dim_key is not None and min_score >= 55.0:
+                b_key = (dim_key, query, is_dotted_abbr)
+                full_sorted = snap.dim_full_score_cache.get(b_key)
+                if full_sorted is not None:
+                    out_fast: list[tuple[ItemRecord, float]] = []
+                    for it, sc in full_sorted:
+                        if sc < min_score:
+                            break
+                        out_fast.append((it, sc))
+                        if len(out_fast) >= limit:
+                            break
+                    return out_fast
+
+            # 按 (query, is_dotted_abbr) 共享 UID 级分数字典，彻底消除动态 pool_uids 与多波次重复计算 RapidFuzz
+            q_score_cache = snap.short_uid_score_cache
+            q_scores = q_score_cache.get(q_key)
+            if q_scores is None:
+                if len(q_score_cache) >= 2048:
+                    q_score_cache.clear()
+                q_scores = {}
+                q_score_cache[q_key] = q_scores
+
             q_len = len(query)
             has_cjk_q = any("\u4e00" <= ch <= "\u9fff" for ch in query)
             conf_q = query.translate(_OCR_CONFUSABLE_TRANS) if (not has_cjk_q and q_len >= 3) else ""
             allow_en_prefix = (not has_cjk_q) and (q_len >= 6 or (is_dotted_abbr and q_len >= 5))
             allow_cjk_prefix = has_cjk_q and q_len >= 4
             min_prefix_ratio = 0.54 if (is_dotted_abbr and q_len >= 5) else 0.72
+            score_fn = self._score_candidate_short
 
+            if dim_key is not None and min_score >= 55.0:
+                bucket_hits: list[tuple[ItemRecord, float]] = []
+                for uid in candidate_uids:
+                    item = by_uid.get(uid)
+                    if item is None:
+                        continue
+                    score = q_scores.get(uid)
+                    if score is None:
+                        score = score_fn(
+                            item,
+                            uid_forms.get(uid),
+                            query,
+                            q_len,
+                            has_cjk_q,
+                            conf_q,
+                            allow_en_prefix,
+                            allow_cjk_prefix,
+                            min_prefix_ratio,
+                        )
+                        q_scores[uid] = score
+                    if score >= 55.0:
+                        bucket_hits.append((item, score))
+                bucket_hits.sort(key=lambda x: (x[1], self._canonical_rank(x[0])), reverse=True)
+                if len(snap.dim_full_score_cache) >= 2048:
+                    snap.dim_full_score_cache.clear()
+                snap.dim_full_score_cache[(dim_key, query, is_dotted_abbr)] = bucket_hits
+                out_b: list[tuple[ItemRecord, float]] = []
+                for it, sc in bucket_hits:
+                    if sc < min_score:
+                        break
+                    out_b.append((it, sc))
+                    if len(out_b) >= limit:
+                        break
+                return out_b
+
+            scored: list[tuple[ItemRecord, float]] = []
             for uid in candidate_uids:
                 item = by_uid.get(uid)
                 if item is None:
                     continue
-                forms = uid_forms.get(uid)
-                if forms is not None:
-                    short_pairs, full_forms = forms
-                else:
-                    short_pairs = tuple(
-                        (s, s.translate(_OCR_CONFUSABLE_TRANS))
-                        for s in (normalize_text(item.short_name), normalize_text(item.en_short_name))
-                        if s
+                score = q_scores.get(uid)
+                if score is None:
+                    score = score_fn(
+                        item,
+                        uid_forms.get(uid),
+                        query,
+                        q_len,
+                        has_cjk_q,
+                        conf_q,
+                        allow_en_prefix,
+                        allow_cjk_prefix,
+                        min_prefix_ratio,
                     )
-                    full_forms = tuple(
-                        f for f in (normalize_text(item.name), normalize_text(item.en_name)) if f
-                    )
-                if not short_pairs and not full_forms:
-                    continue
-                score = 0.0
-                for sn, sn_conf in short_pairs:
-                    s_cur = 0.0
-                    sn_len = len(sn)
-                    if query == sn:
-                        s_cur = 100.0
-                    elif conf_q and sn_len == q_len and conf_q == sn_conf:
-                        s_cur = 95.0
-                    elif sn_len == 1:
-                        s_cur = 0.0
-                    elif q_len == 1:
-                        # 单字中文仅允许匹配 2 字简称的首字前缀（如右缘被裁的 '火'->'火柴'、'欧'->'欧元'），
-                        # 严禁尾字泛称（如白卡 '钥匙卡' 被切剩 '卡'）通过 fuzz.ratio=66.7 劫持高价彩色简称（'绿卡'/'黄卡'/'黑卡'）！
-                        s_cur = 66.7 if (has_cjk_q and sn_len == 2 and sn.startswith(query)) else 0.0
-                    elif (
-                        (allow_cjk_prefix or allow_en_prefix)
-                        and sn.startswith(query)
-                        and (q_len / max(1, sn_len)) >= min_prefix_ratio
-                    ):
-                        s_cur = 89.5 + 4.0 * (q_len / max(1, sn_len))
-                    elif has_cjk_q and q_len >= 2 and sn_len == q_len + 1 and sn.startswith(query):
-                        # 右侧视口裁掉最后 1 个汉字的短简称前缀（如 '检查' -> '检查站' 48.1万）优先于仅含子串的无关全名（如 X光检查室钥匙）
-                        s_cur = 91.5
-                    elif has_cjk_q and q_len >= 2 and sn_len == q_len + 1 and sn.endswith(query):
-                        # 左侧裁掉首字 1 个汉字的短简称后缀（如 '匙卡' -> '钥匙卡'），优先于全名含泛称子串的高价变体（如 '实验室钥匙卡·绿' 简称实为 '绿卡'！）
-                        s_cur = 89.0
-                    elif sn_len <= 4 or q_len <= 4:
-                        s_cur = float(fuzz.ratio(query, sn))
-                    elif q_len >= 3 and query in sn:
-                        s_cur = 86.0 * (min(q_len, sn_len) / max(q_len, sn_len)) + 6.0
-                    else:
-                        s_cur = float(fuzz.WRatio(query, sn))
-                    if s_cur > score:
-                        score = s_cur
-                if full_forms and score < 92.0 and q_len >= 2:
-                    for fn in full_forms:
-                        name_score = 0.0
-                        if query == fn:
-                            name_score = 94.0
-                        elif (has_cjk_q and (fn.startswith(query) or (q_len >= 3 and query in fn))) or (
-                            (not has_cjk_q) and q_len >= 6 and fn.startswith(query)
-                        ):
-                            name_score = 84.0 + 8.0 * (q_len / max(1, len(fn)))
-                        elif has_cjk_q and q_len == 2 and query in fn:
-                            # 2 字中文仅作为全名中后部泛称子串（如 '匙卡' in '实验室钥匙卡绿'）时降权，严禁压过真实简称后缀匹配
-                            name_score = 78.0 + 2.0 * (q_len / max(1, len(fn)))
-                        elif (not has_cjk_q) and q_len >= 6 and query in fn:
-                            name_score = 84.0 + 6.0 * (q_len / max(1, len(fn)))
-                        elif q_len >= 4:
-                            name_score = float(fuzz.ratio(query, fn)) * 0.88
-                        if (
-                            has_cjk_q
-                            and q_len >= 4
-                            and name_score < 92.5
-                            and short_pairs
-                        ):
-                            # 简中客户端复合简称（如 'M4A1上机匣'）：DB shortName='M4A1' 为前缀，且余下汉字后缀 '上机匣' 同时存在于全名
-                            for sn, _ in short_pairs:
-                                if len(sn) >= 3 and query.startswith(sn):
-                                    rem = query[len(sn) :]
-                                    if (
-                                        len(rem) >= 2
-                                        and any("\u4e00" <= ch <= "\u9fff" for ch in rem)
-                                        and sn in fn
-                                        and rem in fn
-                                    ):
-                                        name_score = max(name_score, 92.5)
-                                        break
-                        if name_score > score:
-                            score = name_score
+                    q_scores[uid] = score
                 if score >= min_score:
                     scored.append((item, score))
             scored.sort(key=lambda x: (x[1], self._canonical_rank(x[0])), reverse=True)
-            return _store_cache(scored[:limit])
+            return scored[:limit]
+
+        cache_key: tuple[object, ...] = (None, query, is_dotted_abbr, limit, min_score)
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return list(cached)
+
+        def _store_cache(res: list[tuple[ItemRecord, float]]) -> list[tuple[ItemRecord, float]]:
+            if len(cache) >= 4096:
+                cache.clear()
+            cache[cache_key] = list(res)
+            return res
 
         all_shorts = snap.all_norm_shorts
         short_to_uids = snap.norm_short_to_uids
