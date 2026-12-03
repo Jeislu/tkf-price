@@ -152,6 +152,10 @@ def _fetch_remote_head(
     app_dir: Path | None = None,
 ) -> tuple[str, str, str]:
     """查询远端最新 commit (sha, message, iso_date)：依次尝试 git ls-remote -> GitHub API(含 Token) -> 公开 Atom 镜像。"""
+    repo = _validate_repo_slug(repo)
+    branch = (branch or "").strip()
+    if not branch or not re.fullmatch(r"[A-Za-z0-9._/-]+", branch) or ".." in branch:
+        raise ValueError(f"非法 Git 分支名: {branch!r}")
     if app_dir is not None:
         git_sha = _git_remote_head(app_dir, branch=branch, timeout_sec=max(12.0, timeout_sec))
         if git_sha:
