@@ -329,7 +329,14 @@ def main() -> int:
     )
     for target_name, _info in dense_candidates[:3]:
         im = cv2.imread(report[target_name]["raw_path"])
+        main_tag = int(report[target_name].get("e2e_tagged_count", report[target_name].get("tagged_count", 0)))
+        main_uids = sorted(
+            (int(it["x"]) // 8, int(it["y"]) // 8, str(it["uid"]))
+            for it in report[target_name].get("e2e_items", report[target_name].get("items", []))
+            if it.get("tagged")
+        )
         runs = []
+        uid_diffs = []
         for _ in range(3):
             pipeline_e2e.state_detector.reset()
             t0 = time.perf_counter()
@@ -340,34 +347,57 @@ def main() -> int:
                 for r in out.results
                 if r.item is not None and not r.is_low_confidence and r.stack_count > 1
             )
+            tag_boxes = {(t.x, t.y, t.w, t.h) for t in out.tags}
+            run_uids = sorted(
+                (r.cell.x // 8, r.cell.y // 8, str(r.item.uid))
+                for r in out.results
+                if r.item is not None and (r.cell.x, r.cell.y, r.cell.w, r.cell.h) in tag_boxes
+            )
+            uid_diffs.append(len(set(main_uids).symmetric_difference(set(run_uids))))
             runs.append({"det": len(out.results), "tag": len(out.tags), "stk_gt1": stk_gt1, "ms": ms})
         tags_seq = [r["tag"] for r in runs]
+        tags_with_main = [main_tag, *tags_seq]
         stk_seq = [r["stk_gt1"] for r in runs]
         ms_seq = [r["ms"] for r in runs]
         ms_sorted = sorted(ms_seq)
         repeat_report[target_name] = {
+            "main_tag": main_tag,
             "runs": runs,
             "tag_spread": max(tags_seq) - min(tags_seq),
+            "tag_spread_including_main": max(tags_with_main) - min(tags_with_main),
+            "max_uid_diff_vs_main": max(uid_diffs) if uid_diffs else 0,
             "stk_spread": max(stk_seq) - min(stk_seq),
             "median_ms": ms_sorted[len(ms_sorted) // 2],
             "max_ms": max(ms_seq),
         }
         print(
-            f"REPEAT {target_name}: tags={tags_seq} (spread={max(tags_seq)-min(tags_seq)}), "
+            f"REPEAT {target_name}: main={main_tag} tags={tags_seq} "
+            f"(spread={max(tags_with_main)-min(tags_with_main)}, uid_diff={max(uid_diffs)}), "
             f"stk>1={stk_seq} (spread={max(stk_seq)-min(stk_seq)}), ms={ms_seq}",
             flush=True,
         )
 
     git_commit = ""
-    try:
-        git_commit = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(Path(__file__).resolve().parent.parent),
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-    except Exception:
-        git_commit = ""
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    for git_bin in ("git", r"C:\Program Files\Git\cmd\git.exe"):
+        try:
+            head_sha = subprocess.check_output(
+                [git_bin, "rev-parse", "--short", "HEAD"],
+                cwd=repo_root,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if head_sha:
+                dirty = subprocess.check_output(
+                    [git_bin, "status", "--porcelain"],
+                    cwd=repo_root,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+                git_commit = f"{head_sha}-dirty" if dirty else head_sha
+                break
+        except Exception:
+            continue
     manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()[:16]
 
     summary = {

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-import re
+import threading
 import time
 from dataclasses import dataclass, field, replace
 
@@ -24,9 +24,22 @@ from tkf_price.models import (
 )
 from tkf_price.vision.ctc_scorer import CtcScoreResult, HybridCtcScorer
 from tkf_price.vision.frame_cache import CellFrameCache
+from tkf_price.vision.fusion_matcher import FusionMatcher
 from tkf_price.vision.grid_detector import GridDetectionOutput, GridDetector
 from tkf_price.vision.lab_reranker import AlignedLabReranker, LabResidualScore
 from tkf_price.vision.ocr_engine import OcrEngine
+from tkf_price.vision.precision_guards import (
+    GENERIC_CATEGORY_TAGS,
+    MAJOR_GEAR_TAGS,
+    NON_SPECIFIC_SINGLE_CJK,
+    is_armband_slot_header,
+    is_dogtag_1x1_player_id_guard,
+    is_dogtag_2x1_slot_ocr,
+    is_dogtag_item,
+    is_pure_visual_high_value_blocked,
+    is_top_edge_short_english_clipped,
+    normalize_legacy_shortname,
+)
 from tkf_price.vision.state_detector import InventoryStateDetector
 from tkf_price.vision.weapon_inspector import WeaponInspector
 from tkf_price.vision.yolo_detector import (
@@ -36,8 +49,14 @@ from tkf_price.vision.yolo_detector import (
 )
 
 logger = logging.getLogger(__name__)
-_NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
 _CONFUSABLE_TRANS = str.maketrans({"0": "o", "1": "l", "i": "l", "5": "s", "8": "b", "2": "z"})
+_PROTECTED_REJECT_MODES: tuple[str, ...] = (
+    "slot_blocked",
+    "ambiguous_twin",
+    "ctc_ambiguous",
+    "price_ambiguous",
+    "ambiguous_clipped",
+)
 
 # 塔科夫官方 9 种 backgroundColor 实机校准 CIE Lab 原型 (L, a, b)（仅作融合层轻微软特征与白平衡参照，绝不硬过滤）
 _BG_COLOR_LAB_PROTOTYPES: dict[str, tuple[float, float, float]] = {
@@ -80,7 +99,7 @@ class HybridVisionPipeline:
         enable_ctc: bool = True,
         enable_lab_reranker: bool = True,
     ) -> None:
-        self.cfg = cfg
+        self._cfg = cfg
         self.db = db
         self.icon_index = icon_index
         self.deep_index = deep_index
@@ -106,6 +125,7 @@ class HybridVisionPipeline:
             ocr=self.ocr,
             deep_index=self.deep_index,
             fused_confidence=cfg.vision.fused_confidence,
+            vision_cfg=cfg.vision,
         )
         self.cache = CellFrameCache(
             stable_frames_required=cfg.vision.stable_frames_required,
@@ -121,6 +141,12 @@ class HybridVisionPipeline:
         self._has_pending_work: bool = False
         self._icons_dir = cfg.data.resolved_data_dir() / "icons"
         self.lab_reranker = AlignedLabReranker(icons_dir=self._icons_dir)
+        self.fusion_matcher = FusionMatcher(
+            db=self.db,
+            vision_cfg=cfg.vision,
+            tier_cfg=cfg.display.tiers,
+        )
+        self._ctc_lock = threading.Lock()
         self._ctc_scorer: HybridCtcScorer | None = None
         self._ctc_init_attempted: bool = False
         self._ctc_db_snap_id: int = -1
@@ -158,6 +184,34 @@ class HybridVisionPipeline:
         # 仅针对像素图标完全一致、只能靠右上角简称区分的钥匙/门卡/弹药家族，不跳过同模异色装备/配件/手雷！
         return any(t in {"keys", "key", "ammo"} for t in it.tags)
 
+    @property
+    def cfg(self) -> AppConfig:
+        return self._cfg
+
+    @cfg.setter
+    def cfg(self, new_cfg: AppConfig) -> None:
+        """热重载配置时原子同步所有子模块阈值与档位引用，杜绝配置脑裂。"""
+        self._cfg = new_cfg
+        if hasattr(self, "fusion_matcher"):
+            self.fusion_matcher.vision_cfg = new_cfg.vision
+            self.fusion_matcher.tier_cfg = new_cfg.display.tiers
+        if hasattr(self, "weapon_inspector"):
+            self.weapon_inspector.vision_cfg = new_cfg.vision
+            self.weapon_inspector.fused_confidence = new_cfg.vision.fused_confidence
+
+    def _clear_active_frame_state(self) -> None:
+        """清理全部单帧临时缓存，杜绝跨帧坐标串味与内存滞留。"""
+        self._active_frame = None
+        self._active_cell_px = 0.0
+        self._active_grid_regions = []
+        self._active_frame_wb_lab = (0.0, 0.0, 0.0)
+        self._active_slot_hdr_cache = {}
+        self._active_stack_cache = {}
+        self._active_crop_fg_cache = {}
+        self._active_crop_bg_cache = {}
+        self._last_cell_rec_probs = None
+        self._active_budget_deadline_ts = 0.0
+
     def reset(self) -> None:
         self.state_detector.reset()
         self.cache.clear()
@@ -168,12 +222,12 @@ class HybridVisionPipeline:
         self._last_grid_out = None
         self._last_output = None
         self._last_yolo_out = None
-        self._active_frame = None
         self._has_pending_work = False
-        self._ctc_scorer = None
-        self._ctc_init_attempted = False
-        self._ctc_db_snap_id = -1
-        self._last_cell_rec_probs = None
+        with self._ctc_lock:
+            self._ctc_scorer = None
+            self._ctc_init_attempted = False
+            self._ctc_db_snap_id = -1
+        self._clear_active_frame_state()
         self.lab_reranker.clear_cache()
         self._icon_fg_cache.clear()
 
@@ -193,11 +247,7 @@ class HybridVisionPipeline:
                 now_ts=now_ts,
             )
         finally:
-            self._active_frame = None
-            self._active_grid_regions = []
-            self._active_frame_wb_lab = (0.0, 0.0, 0.0)
-            self._active_crop_bg_cache = {}
-            self._active_budget_deadline_ts = 0.0
+            self._clear_active_frame_state()
 
     def _process_frame_impl(
         self,
@@ -311,7 +361,7 @@ class HybridVisionPipeline:
                     self.state_detector._negative_streak = 0
                     is_open = True
             if is_open and (not was_open or global_changed_ratio > 0.25) and self.ocr.enabled:
-                # 打开跳变或全屏大切换（如仓库 -> 商人交易界面 neg_07）执行 ~8ms 顶栏单行检查，彻底拦截误触发
+                # 打开跳变或全屏大切换（如仓库 -> 商人交易界面）执行 ~8ms 顶栏单行检查，彻底拦截误触发
                 neg_ui = self.ocr.detect_negative_ui_screen(bgr_frame)
                 if neg_ui is not None:
                     self.state_detector.reset()
@@ -584,11 +634,7 @@ class HybridVisionPipeline:
                 max_budget_sec=max_budget_sec,
             )
         finally:
-            self._active_frame = None
-            self._active_grid_regions = []
-            self._active_frame_wb_lab = (0.0, 0.0, 0.0)
-            self._active_crop_bg_cache = {}
-            self._active_budget_deadline_ts = 0.0
+            self._clear_active_frame_state()
 
     def _scan_snapshot_high_precision_impl(
         self,
@@ -832,7 +878,7 @@ class HybridVisionPipeline:
             wave1_ocr_cache[idx_i] = (rec.ocr_text, float(rec.ocr_conf), w1_rec_probs)
 
             # 左侧 2×2 穿戴槽、Wave 1 未确认/延迟格、易被右缘截断的超短 1~2 字符英文弹药简称（如 SPP->SP）
-            # 以及 1×1 短英文低置信模糊读数（如 beg_11 SPP 误读 SFP conf=0.72~0.74）一律进入 DINOv2 + 拼图 DBNet 精扫！
+            # 以及 1×1 短英文低置信模糊读数一律进入 DINOv2 + 拼图 DBNet 精扫！
             norm_w1 = normalize_text(rec.ocr_text)
             has_cjk_w1 = any("\u4e00" <= ch <= "\u9fff" for ch in norm_w1)
             is_short_ammo_wave1 = (
@@ -857,14 +903,27 @@ class HybridVisionPipeline:
             w1_vis_confirmed = bool(
                 vc and rec.item is not None and any(c.uid == rec.item.uid and c.score >= 0.45 for c in vc[:3])
             )
+            w1_exact_short = bool(
+                rec.item is not None
+                and norm_w1
+                and (
+                    norm_w1 == normalize_text(rec.item.short_name)
+                    or norm_w1 == normalize_text(rec.item.en_short_name)
+                )
+            )
+            # 校准概率域下的 Wave 1 早停锁死线（精确简称+视觉证实 >=0.86 或常规 >=0.90，高价 >=0.94；
+            # 0.75~0.85 截断/模糊读数自动送入 DINOv2 + Wave 2 DBNet 精读！）
             locked_in_wave1 = (
                 (not defer)
                 and (not is_char_2x2)
                 and (not is_short_ammo_wave1)
                 and rec.item is not None
                 and (not rec.is_low_confidence)
-                and (rec.confidence >= 0.75 or (rec.confidence >= 0.70 and w1_vis_confirmed))
-                and (rec.item.best_price < 100_000 or rec.confidence >= 0.85)
+                and (
+                    rec.confidence >= 0.90
+                    or (rec.confidence >= 0.86 and w1_vis_confirmed and w1_exact_short)
+                )
+                and (rec.item.best_price < 100_000 or rec.confidence >= 0.94)
             )
             if not locked_in_wave1:
                 need_deep_indices.append(idx_i)
@@ -957,29 +1016,29 @@ class HybridVisionPipeline:
                 )
             )
             if w1_txt and not is_short_1x1_w1:
-                # 严禁将低置信 (<0.68) 编号钥匙误读强抬至 0.82 绕过护栏，同时必须透传 Wave 1 的 rec_probs！
-                eff_w1_cf = w1_cf if w1_cf < 0.68 else max(0.82, w1_cf)
+                # 严禁人为虚抬 Wave 1 OCR 置信度，原样透传真实 w1_cf 与同次前向 rec_probs 供校准融合与 CTC 护栏使用
                 refused = self._fuse_visual_and_shortname(
                     cell=cell,
                     bgr_crop=crop,
                     visual_cands=vc,
                     ocr_text=w1_txt,
-                    ocr_conf=eff_w1_cf,
+                    ocr_conf=w1_cf,
                     q_embs=qemb,
                     icon_index=icon_index,
                     deep_index=deep_index,
                     rec_probs=w1_probs,
                 )
-                if refused is not None and refused.matched_via in (
-                    "slot_blocked",
-                    "ambiguous_twin",
-                    "ctc_ambiguous",
-                ):
+                if refused is not None and refused.matched_via in _PROTECTED_REJECT_MODES:
                     results[idx_i] = refused
-                    # 高置信读数经 CTC 闭集证实存在单字符高价差歧义且视觉难分时直接锁定抑制，避免 Wave 2 无 probs 误覆写
-                    if refused.matched_via == "ctc_ambiguous" and w1_cf >= 0.85:
-                        continue
+                    has_v_twin = bool(vc and vc[0].has_visual_twin)
                     if refused.matched_via in ("slot_blocked", "ambiguous_twin"):
+                        continue
+                    # CTC/价格/截半歧义在视觉孪生或 Wave 1 置信 >=0.72 时直接锁定抑制，防止无 probs 的 Wave 2 覆写
+                    if refused.matched_via in ("ctc_ambiguous", "price_ambiguous") and (
+                        w1_cf >= 0.72 or has_v_twin
+                    ):
+                        continue
+                    if refused.matched_via == "ambiguous_clipped" and w1_cf >= 0.85:
                         continue
                 refused_vis_ok = bool(
                     vc
@@ -987,11 +1046,23 @@ class HybridVisionPipeline:
                     and refused.item is not None
                     and any(c.uid == refused.item.uid and c.score >= 0.45 for c in vc[:3])
                 )
+                refused_exact_sn = bool(
+                    refused is not None
+                    and refused.item is not None
+                    and w1_norm
+                    and (
+                        w1_norm == normalize_text(refused.item.short_name)
+                        or w1_norm == normalize_text(refused.item.en_short_name)
+                    )
+                )
                 if (
                     refused is not None
                     and not refused.is_low_confidence
                     and refused.item is not None
-                    and (refused.confidence >= 0.75 or (refused.confidence >= 0.70 and refused_vis_ok))
+                    and (
+                        refused.confidence >= 0.90
+                        or (refused.confidence >= 0.85 and refused_vis_ok and refused_exact_sn)
+                    )
                     and (refused.item.best_price > 0 or "安全箱" in refused.item.name)
                 ):
                     results[idx_i] = refused
@@ -1046,7 +1117,7 @@ class HybridVisionPipeline:
                     rec.stack_count = stk_val
         stage_ms["stack"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
-        # Wave 2：高吞吐自适应分块拼图 DBNet det+rec（充裕时 16 格单次批处理免重复 CNN 固定开销，低余量缩块并在 520ms 处硬截断守 <3s！）
+        # Wave 2：高吞吐自适应分块拼图 DBNet det+rec（充裕时 16 格，余量收紧时阶梯缩块至 10/6 并在 620ms 截断，严守 <3s SLA 与现金堆叠余量）
         t_stage = time.perf_counter()
         need_wave2.sort(
             key=lambda i: (
@@ -1061,10 +1132,10 @@ class HybridVisionPipeline:
             c_start = 0
             while c_start < len(need_wave2):
                 rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
-                if rem_ms <= 520.0:
+                if rem_ms <= 620.0:
                     circuit_breakers["w2_budget_cut"] = len(need_wave2) - c_start
                     break
-                eff_sz = 6 if rem_ms < 680.0 else (10 if rem_ms < 920.0 else w2_chunk_sz)
+                eff_sz = 6 if rem_ms < 850.0 else (10 if rem_ms < 1200.0 else w2_chunk_sz)
                 chunk_idxs = need_wave2[c_start : c_start + eff_sz]
                 c_start += eff_sz
                 if hasattr(self.ocr, "read_short_names_batch_precise"):
@@ -1088,10 +1159,16 @@ class HybridVisionPipeline:
                     cur_is_valid = cur.item is not None and not cur.is_low_confidence
                     best_rec = cur
                     if det_text:
-                        # 若 Wave 1 已由 CTC 证实当前文本存在单字符高价差歧义，Wave 2 读出相同文本且无 rec_probs 时绝不解禁！
-                        if (
-                            cur.matched_via == "ctc_ambiguous"
-                            and normalize_text(det_text) == normalize_text(cur.ocr_text)
+                        # 若 Wave 1 已触发硬拒识（slot_blocked/ambiguous_twin）或 CTC/价格歧义且文本一致/为视觉孪生，无 probs 的 Wave 2 严禁解禁！
+                        has_v_twin_w2 = bool(vc and vc[0].has_visual_twin)
+                        w1_cf_cur = wave1_ocr_cache[idx_i][1]
+                        if cur.matched_via in ("slot_blocked", "ambiguous_twin"):
+                            results[idx_i] = cur
+                            continue
+                        if cur.matched_via in ("ctc_ambiguous", "price_ambiguous") and (
+                            normalize_text(det_text) == normalize_text(cur.ocr_text)
+                            or has_v_twin_w2
+                            or w1_cf_cur >= 0.72
                         ):
                             results[idx_i] = cur
                             continue
@@ -1114,17 +1191,18 @@ class HybridVisionPipeline:
                             and det_conf >= 0.85
                         )
                         allow_ctc_override = (
-                            cur.matched_via != "ctc_ambiguous"
+                            cur.matched_via not in ("ctc_ambiguous", "price_ambiguous", "ambiguous_clipped")
                             or (
                                 normalize_text(det_text) != normalize_text(cur.ocr_text)
-                                and det_conf >= 0.90
+                                and det_conf >= 0.92
+                                and not has_v_twin_w2
                             )
                         )
                         if (
                             det_fused is not None
                             and allow_ctc_override
                             and (
-                                det_fused.matched_via in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous")
+                                det_fused.matched_via in _PROTECTED_REJECT_MODES
                                 or not cur_is_valid
                                 or (
                                     cur.item is not None
@@ -1137,11 +1215,7 @@ class HybridVisionPipeline:
                             )
                         ):
                             best_rec = det_fused
-                        elif not cur_is_valid and cur.matched_via not in (
-                            "slot_blocked",
-                            "ambiguous_twin",
-                            "ctc_ambiguous",
-                        ):
+                        elif not cur_is_valid and cur.matched_via not in _PROTECTED_REJECT_MODES:
                             # 仅在原本未确认时才回落纯视觉，绝不允许 Wave 2 覆盖已确认的有效 Wave 1 命中
                             best_rec = self._fallback_visual_decision(
                                 cell=cell,
@@ -1149,11 +1223,7 @@ class HybridVisionPipeline:
                                 ocr_text=det_text or wave1_ocr_cache[idx_i][0],
                                 ocr_conf=det_conf,
                             )
-                    elif not cur_is_valid and cur.matched_via not in (
-                        "slot_blocked",
-                        "ambiguous_twin",
-                        "ctc_ambiguous",
-                    ):
+                    elif not cur_is_valid and cur.matched_via not in _PROTECTED_REJECT_MODES:
                         # Wave 2 DBNet 返回空文本时，绝不放任低置信 Wave 1 噪字误杀清晰视觉命中
                         w1_t, w1_c, _w1_p = wave1_ocr_cache[idx_i]
                         best_rec = self._fallback_visual_decision(
@@ -1165,7 +1235,7 @@ class HybridVisionPipeline:
                     results[idx_i] = best_rec
                     if (
                         (best_rec.item is None or best_rec.is_low_confidence)
-                        and best_rec.matched_via not in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous")
+                        and best_rec.matched_via not in _PROTECTED_REJECT_MODES
                     ):
                         need_wave3.append(idx_i)
         stage_ms["wave2"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
@@ -1212,16 +1282,16 @@ class HybridVisionPipeline:
             stage_ms.get("stack", 0.0) + (time.perf_counter() - t_stage) * 1000.0, 2
         )
 
-        # Wave 3：自适应分块拼图 CLAHE+锐化增强精读（余量 <= 620ms 硬截断，杜绝末块冲破 3.0s SLA！）
+        # Wave 3：自适应分块拼图 CLAHE+锐化增强精读（余量 <= 780ms 硬截断并限块 <= 6 格，留足 <3s SLA 与现金堆叠安全裕度）
         t_stage = time.perf_counter()
         if need_wave3 and self.ocr.enabled:
             c_start = 0
             while c_start < len(need_wave3):
                 rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
-                if rem_ms <= 620.0:
+                if rem_ms <= 780.0:
                     circuit_breakers["w3_budget_cut"] = len(need_wave3) - c_start
                     break
-                eff_w3_sz = 8 if rem_ms < 950.0 else 12
+                eff_w3_sz = 4 if rem_ms < 1050.0 else 6
                 chunk_idxs = need_wave3[c_start : c_start + eff_w3_sz]
                 c_start += eff_w3_sz
                 if hasattr(self.ocr, "read_short_names_batch_precise"):
@@ -1241,7 +1311,7 @@ class HybridVisionPipeline:
                         continue
                     cur = results[idx_i]
                     if (
-                        cur.matched_via == "ctc_ambiguous"
+                        cur.matched_via in ("ctc_ambiguous", "price_ambiguous")
                         and normalize_text(enh_text) == normalize_text(cur.ocr_text)
                     ):
                         continue
@@ -1266,26 +1336,35 @@ class HybridVisionPipeline:
                         results[idx_i] = enh_fused
         stage_ms["wave3"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
-        # 对 Wave 2 因超密满仓超时未及 DBNet 的残留格，做一次严格纯视觉兜底（绝不卡在 defer 空态）
+        # 对 Wave 2 因超密满仓超时未及 DBNet 的残留格，仅在极高视觉置信且非孪生时放行（严防慢帧预算抖动漏出未经 OCR 核验的低分纯视觉误标！）
         t_stage = time.perf_counter()
         for idx_i in need_wave2:
             if idx_i not in wave2_processed:
                 cur = results[idx_i]
-                if (cur.item is None or cur.is_low_confidence) and cur.matched_via not in (
-                    "slot_blocked",
-                    "ambiguous_twin",
-                    "ctc_ambiguous",
-                ):
+                if (cur.item is None or cur.is_low_confidence) and cur.matched_via not in _PROTECTED_REJECT_MODES:
+                    vc_rem = merged_cands[idx_i]
                     fb = self._fallback_visual_decision(
                         cell=valid_cells[idx_i][0],
-                        visual_cands=merged_cands[idx_i],
+                        visual_cands=vc_rem,
                         ocr_text=wave1_ocr_cache[idx_i][0],
                         ocr_conf=wave1_ocr_cache[idx_i][1],
                     )
-                    if (not fb.is_low_confidence) or cur.item is None:
+                    rem_margin = (
+                        (vc_rem[0].score - vc_rem[1].score)
+                        if len(vc_rem) >= 2
+                        else (1.0 if vc_rem else 0.0)
+                    )
+                    if (
+                        not fb.is_low_confidence
+                        and fb.item is not None
+                        and (
+                            (fb.confidence >= max(0.80, self.cfg.vision.fused_confidence) and rem_margin >= 0.12)
+                            or is_dogtag_item(fb.item)
+                        )
+                    ):
                         results[idx_i] = fb
 
-        # 2.5) 识别后几何校验与超尺寸合并框反拆（彻底消灭 299万武器箱印在医疗箱 / 164万SICC印在M433 / 6.7万PP-19印在Gen4，并救回被吞邻居！）
+        # 2.5) 识别后几何校验与超尺寸合并框反拆（区分竖放旋转枪械尺寸，避免误切合法竖置长枪！）
         extra_recovered: list[tuple[RecognitionResult, np.ndarray]] = []
         for idx_i, rec in enumerate(results):
             it = rec.item
@@ -1298,10 +1377,13 @@ class HybridVisionPipeline:
             ):
                 continue
             if "gun" in it.tags or "preset" in it.tags:
-                # 枪械仅在垂直高度明显超出自身高度（如 3×5 把 3×2 PP-19 与下方 3×3 Gen4 合并）时才做纵向裁切
-                if cell.rows <= max(it.height, 2) + 1:
+                # 兼容 90° 竖放旋转长枪（如 1×6 / 2×5 步枪/霰弹枪，其库内 width=5..6, height=1..2）
+                exp_gun_rows = (
+                    it.width if (cell.rows > cell.cols and it.width > it.height) else it.height
+                )
+                if cell.rows <= max(exp_gun_rows, 2) + 1:
                     continue
-                dw, dh = cell.cols, min(cell.rows - 1, max(2, it.height))
+                dw, dh = cell.cols, min(cell.rows - 1, max(2, exp_gun_rows))
             else:
                 # 若网格框面积或任一维度明显超出物品实际占格（如 2×10 Gunslinger 或 1×8 裁边 Scav背包），
                 # 将物品框锚定在 OCR 所在的右上角 (dw, dh)
@@ -1536,26 +1618,35 @@ class HybridVisionPipeline:
             and min(cell.w, cell.h) / float(max(1, max(cell.w, cell.h))) < 0.90
         )
         top2_item = self.db.get(visual_cands[1].uid) if len(visual_cands) >= 2 else None
-        is_dogtag_hit = self._is_dogtag_item(item) and (
+        is_dogtag_hit = is_dogtag_item(item) and (
             top1.score >= 0.78
             or (
                 is_clipped_1x1
                 and top1.score >= 0.58
-                and (margin >= 0.08 or (top2_item is not None and self._is_dogtag_item(top2_item)))
+                and (margin >= 0.08 or (top2_item is not None and is_dogtag_item(top2_item)))
             )
         )
+        # Step 4B-4 空 OCR 纯视觉高价安全护栏：无文本证实下严禁对易混细长配件/枪管/钥匙/弹药盲猜 >=10 万高价
+        if is_pure_visual_high_value_blocked(item, top1, margin, ocr_text):
+            return RecognitionResult(
+                cell=cell,
+                item=None,
+                confidence=min(0.995, float(top1.score)),
+                is_low_confidence=True,
+                matched_via="unknown",
+                ocr_text=ocr_text,
+                ocr_conf=ocr_conf,
+            )
         ultra_strong_visual = (not top1.has_visual_twin) and top1.score >= 0.85 and margin >= 0.10
         meaningful_ocr = "".join(
             ch for ch in ocr_text if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff")
         )
         has_cjk_ocr = any("\u4e00" <= ch <= "\u9fff" for ch in meaningful_ocr)
-        # 1 字中文未匹配 OCR（如 DVD 误读「哈」）同样构成矛盾，杜绝 2×1 DVD 低分纯视觉误标 18.7万 Cyclon！
         ocr_contradicts = (
             (len(meaningful_ocr) >= 2 or (has_cjk_ocr and len(meaningful_ocr) == 1))
             and (not is_dogtag_hit)
             and (not ultra_strong_visual)
         )
-        # 若视觉分极强（>=0.62 且领先 >=0.14 如 cn_06 注射器 0.707/0.190），仅当高置信清晰长 OCR 明确冲突才抹杀
         strong_ocr_contradicts = (
             (len(meaningful_ocr) >= 3 and ocr_conf >= 0.72)
             and (not is_dogtag_hit)
@@ -1563,15 +1654,14 @@ class HybridVisionPipeline:
             and not (top1.score >= 0.62 and margin >= 0.14)
         )
         high_price_item = item is not None and item.best_price >= 100_000
-        # 严控纯视觉无 OCR 放行底线：边缘轮廓须 >= 0.28 防空黑槽幽灵标（MPX 5万 / SA-58），高价项一律要求 >= 0.78！
         has_real_silhouette = top1.edge_score >= 0.28 or top1.score >= 0.82
         big_item_pass = (
             area_cells >= 4
             and margin >= 0.14
             and has_real_silhouette
             and (
-                (not high_price_item and top1.score >= 0.60)
-                or (high_price_item and top1.score >= 0.76)
+                (not high_price_item and top1.score >= max(0.60, vcfg.fused_confidence))
+                or (high_price_item and top1.score >= max(0.76, vcfg.fused_confidence))
             )
         )
         small_pure_pass = (
@@ -1579,7 +1669,7 @@ class HybridVisionPipeline:
             and margin >= 0.06
             and (
                 (not high_price_item and top1.score >= max(vcfg.fused_confidence, 0.70))
-                or (high_price_item and top1.score >= 0.78)
+                or (high_price_item and top1.score >= max(vcfg.fused_confidence, 0.78))
             )
         )
         dominant_non_twin = (
@@ -1591,7 +1681,8 @@ class HybridVisionPipeline:
                 and (small_pure_pass or big_item_pass)
             )
         )
-        is_low = not dominant_non_twin
+        clamped_score = min(0.995, float(top1.score))
+        is_low = (not dominant_non_twin) or (clamped_score < vcfg.fused_confidence)
         suppress_item = strong_ocr_contradicts or (
             is_low
             and item is not None
@@ -1601,7 +1692,7 @@ class HybridVisionPipeline:
         return RecognitionResult(
             cell=cell,
             item=None if suppress_item else item,
-            confidence=top1.score,
+            confidence=clamped_score,
             is_low_confidence=is_low,
             matched_via="unknown" if suppress_item else "icon",
             ocr_text=ocr_text,
@@ -1677,8 +1768,8 @@ class HybridVisionPipeline:
                 fused = 0.48 * deep_sc + 0.52 * pix_sc
                 if pix_sc >= 0.84 and deep_sc >= 0.60:
                     fused = max(fused, 0.64 * pix_sc + 0.36 * deep_sc)
-                # 双模型共识提权：当多格旋转/遮挡物（如鼠标遮住 '显卡' 文字的 beg_12 旋转 1×2 显卡）同时被 DINOv2 (>=0.70, margin>=0.06)
-                # 与像素图标索引 (>=0.52) 共同锁定为第一名且无视觉孪生时，直接达到纯视觉高置信放行线！
+                # 双模型共识提权：当多格旋转/遮挡物同时被 DINOv2 (>=0.70, margin>=0.06) 与像素图标索引 (>=0.52)
+                # 共同锁定为第一名且无视觉孪生时，直接达到纯视觉高置信放行线！
                 if (
                     (not has_twin)
                     and cell.cols * cell.rows >= 2
@@ -1756,37 +1847,40 @@ class HybridVisionPipeline:
         top1: VisualCandidate | None = visual_cands[0] if visual_cands else None
         top2: VisualCandidate | None = visual_cands[1] if len(visual_cands) > 1 else None
 
-        # 情况 1：纯视觉极高置信度直通（非孪生且分数+领先幅度双高时跳过 OCR，将 DBNet 预算全部留给真正疑难格！）
+        # 情况 1：纯视觉极高置信度直通（受 config.vision.icon_high_confidence 与 fused_confidence 共同约束，高价易混配件仍要求 OCR 核验）
         margin = (top1.score - top2.score) if (top1 is not None and top2 is not None) else 1.0
         area_cells = cell.cols * cell.rows
         can_skip_ocr = False
-        if top1 is not None and not top1.has_visual_twin:
+        min_skip_base = max(vcfg.icon_high_confidence, vcfg.fused_confidence)
+        if top1 is not None and not top1.has_visual_twin and top1.score >= min_skip_base:
             if area_cells == 1:
-                can_skip_ocr = top1.score >= 0.87 and margin >= 0.08
+                can_skip_ocr = top1.score >= max(0.87, min_skip_base) and margin >= 0.08
             elif cell.cols == 2 and cell.rows == 2:
-                can_skip_ocr = top1.score >= 0.86 and margin >= 0.08
+                can_skip_ocr = top1.score >= max(0.86, min_skip_base) and margin >= 0.08
             elif area_cells >= 4:
                 can_skip_ocr = (
-                    (top1.score >= max(0.78, vcfg.icon_high_confidence) and margin >= 0.06)
-                    or (top1.score >= 0.72 and margin >= 0.12)
+                    (top1.score >= max(0.78, min_skip_base) and margin >= 0.06)
+                    or (top1.score >= max(0.72, min_skip_base) and margin >= 0.12)
                 )
             else:
-                can_skip_ocr = top1.score >= 0.84 and margin >= 0.07
+                can_skip_ocr = top1.score >= max(0.84, min_skip_base) and margin >= 0.07
 
         if top1 is not None and can_skip_ocr:
             item = self._prefer_weapon_preset(self.db.get(top1.uid), cell)
-            return (
-                RecognitionResult(
-                    cell=cell,
-                    item=item,
-                    confidence=top1.score,
-                    is_low_confidence=False,
-                    matched_via="icon",
-                ),
-                False,
-                False,
-                False,
-            )
+            if not is_pure_visual_high_value_blocked(item, top1, margin, ""):
+                clamped_v = min(0.995, float(top1.score))
+                return (
+                    RecognitionResult(
+                        cell=cell,
+                        item=item,
+                        confidence=clamped_v,
+                        is_low_confidence=clamped_v < vcfg.fused_confidence,
+                        matched_via="icon",
+                    ),
+                    False,
+                    False,
+                    False,
+                )
 
         # 情况 2：同外观家族（钥匙/弹药/针剂）或视觉分数不足 -> 先跑 5ms rec-only 极速融合，
         # 仅当快速路径置信度不足、过短、命中 0₽ 非安全箱克隆或未命中高置信度词库项时，才升级 DBNet det+rec 精读！
@@ -1856,7 +1950,7 @@ class HybridVisionPipeline:
                         if (
                             fused is not None
                             and (
-                                fused.matched_via in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous")
+                                fused.matched_via in _PROTECTED_REJECT_MODES
                                 or (fused.item is not None and fused.item.best_price < 100_000)
                             )
                         )
@@ -1878,42 +1972,46 @@ class HybridVisionPipeline:
                 )
                 did_det = True
                 if det_text and det_text != ocr_text:
-                    det_fused = self._fuse_visual_and_shortname(
-                        cell=cell,
-                        bgr_crop=bgr_crop,
-                        visual_cands=visual_cands,
-                        ocr_text=det_text,
-                        ocr_conf=det_conf,
-                        q_embs=q_embs,
-                        icon_index=icon_index,
-                        deep_index=deep_index,
-                    )
-                    allow_ctc_ovr = (
+                    has_v_twin_s2 = bool(visual_cands and visual_cands[0].has_visual_twin)
+                    allow_reject_ovr = (
                         fused is None
-                        or fused.matched_via != "ctc_ambiguous"
-                        or (normalize_text(det_text) != normalize_text(ocr_text) and det_conf >= 0.90)
+                        or fused.matched_via not in _PROTECTED_REJECT_MODES
+                        or (
+                            fused.matched_via in ("ctc_ambiguous", "price_ambiguous", "ambiguous_clipped")
+                            and normalize_text(det_text) != normalize_text(ocr_text)
+                            and det_conf >= 0.92
+                            and ocr_conf < 0.72
+                            and not has_v_twin_s2
+                        )
                     )
-                    if (
-                        det_fused is not None
-                        and allow_ctc_ovr
-                        and (
-                            det_fused.matched_via in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous")
+                    if allow_reject_ovr:
+                        det_fused = self._fuse_visual_and_shortname(
+                            cell=cell,
+                            bgr_crop=bgr_crop,
+                            visual_cands=visual_cands,
+                            ocr_text=det_text,
+                            ocr_conf=det_conf,
+                            q_embs=q_embs,
+                            icon_index=icon_index,
+                            deep_index=deep_index,
+                        )
+                        if det_fused is not None and (
+                            det_fused.matched_via in _PROTECTED_REJECT_MODES
                             or fused is None
                             or (fused.item is not None and fused.item.best_price == 0 and det_fused.item is not None and det_fused.item.best_price > 0)
                             or (not det_fused.is_low_confidence and fused.is_low_confidence)
                             or det_fused.confidence > fused.confidence
-                        )
-                    ):
-                        fused = det_fused
+                        ):
+                            fused = det_fused
                     if det_conf >= ocr_conf:
                         ocr_text, ocr_conf = det_text, det_conf
 
-            # 第三阶段增强精读（仅快捷键高精度快照模式，针对顽固淡字/宽枪格如 SVDS / 螺旋 / F-1）
+            # 第三阶段增强精读（仅快捷键高精度快照模式，针对顽固淡字/宽枪格）
             if (
                 allow_enhanced_ocr
                 and (not skip_det_for_dogtag)
                 and (fused is None or fused.is_low_confidence)
-                and (fused is None or fused.matched_via not in ("slot_blocked", "ambiguous_twin", "ctc_ambiguous"))
+                and (fused is None or fused.matched_via not in _PROTECTED_REJECT_MODES)
                 and hasattr(self.ocr, "read_short_name_enhanced")
             ):
                 enh_text, enh_conf = self.ocr.read_short_name_enhanced(
@@ -2368,10 +2466,9 @@ class HybridVisionPipeline:
                         ocr_conf=ocr_conf,
                     )
             else:
-                # 多候选均与截半精确简称匹配：若高分候选价格一致（±15%）或视觉+格底明显胜出，安全恢复；否则宁缺毋滥抑制！
+                # 多候选均与截半精确简称匹配：复用 FusionMatcher ±10% 同档价格一致性判据或视觉+格底明显胜出
                 plausible = [t[0] for t in exp_scored if t[1] >= top_comb - 0.06]
-                prices = [p.best_price for p in plausible if p.best_price > 0]
-                price_tight = bool(prices) and (max(prices) / float(max(1, min(prices))) <= 1.15)
+                price_tight = self.fusion_matcher.is_price_consistent_set(plausible)
                 if (q_vec is not None and top_deep >= 0.48 and margin >= 0.06) or (
                     price_tight and (q_vec is None or top_deep >= 0.40)
                 ):
@@ -2420,7 +2517,7 @@ class HybridVisionPipeline:
         return None
 
     def _get_ctc_scorer(self) -> HybridCtcScorer | None:
-        """懒加载混合闭集 CTC 似然打分器（绑定 DB 快照 ID，模式切换或物价热更新后自动重建）。"""
+        """懒加载混合闭集 CTC 似然打分器（线程安全加锁，绑定 DB 快照 ID，避免预热线程与首帧 F2 竞态导致静默关闭）。"""
         if not self.enable_ctc:
             return None
         cur_snap_id = id(getattr(self.db, "_snap", self.db))
@@ -2429,28 +2526,41 @@ class HybridVisionPipeline:
         ):
             self._ctc_db_snap_id = cur_snap_id
             return self._ctc_scorer
-        if not self.ocr.enabled:
-            return None
-        if self._ctc_init_attempted and self._ctc_db_snap_id == cur_snap_id:
-            return None
-        self._ctc_db_snap_id = cur_snap_id
-        self._ctc_init_attempted = True
-        if not hasattr(self.ocr, "get_rec_vocab"):
-            return None
-        vocab = self.ocr.get_rec_vocab()
-        if not vocab:
-            return None
-        try:
-            self._ctc_scorer = HybridCtcScorer(db=self.db, ocr_vocab=vocab)
-            logger.info(
-                "混合闭集 CTC 打分器初始化完成 (sliced_vocab=%d/%d)",
-                self._ctc_scorer.vocab_slice_size,
-                len(vocab),
-            )
-        except Exception as exc:
-            logger.warning("混合闭集 CTC 打分器初始化失败，跳过闭集打分: %s", exc)
-            self._ctc_scorer = None
-        return self._ctc_scorer
+        with self._ctc_lock:
+            cur_snap_id = id(getattr(self.db, "_snap", self.db))
+            if self._ctc_scorer is not None and (
+                self._ctc_db_snap_id == cur_snap_id or self._ctc_db_snap_id == -1
+            ):
+                self._ctc_db_snap_id = cur_snap_id
+                return self._ctc_scorer
+            if not self.ocr.enabled:
+                return None
+            if self._ctc_init_attempted and self._ctc_db_snap_id == cur_snap_id:
+                return None
+            if not hasattr(self.ocr, "get_rec_vocab"):
+                self._ctc_db_snap_id = cur_snap_id
+                self._ctc_init_attempted = True
+                return None
+            vocab = self.ocr.get_rec_vocab()
+            if not vocab:
+                self._ctc_db_snap_id = cur_snap_id
+                self._ctc_init_attempted = True
+                return None
+            try:
+                scorer = HybridCtcScorer(db=self.db, ocr_vocab=vocab)
+                self._ctc_scorer = scorer
+                logger.info(
+                    "混合闭集 CTC 打分器初始化完成 (sliced_vocab=%d/%d)",
+                    scorer.vocab_slice_size,
+                    len(vocab),
+                )
+            except Exception as exc:
+                logger.warning("混合闭集 CTC 打分器初始化失败，跳过闭集打分: %s", exc)
+                self._ctc_scorer = None
+            finally:
+                self._ctc_db_snap_id = cur_snap_id
+                self._ctc_init_attempted = True
+            return self._ctc_scorer
 
     def _should_run_ctc_scoring(
         self,
@@ -2509,50 +2619,11 @@ class HybridVisionPipeline:
         d_idx = deep_index if deep_index is not None else self.deep_index
         visual_score_map = {c.uid: c.score for c in visual_cands}
 
-        # 统一归一化旧版汉化/英文客户端简称别名（修复 军粮/个人配给口 -> Iskra，NRG饮料 -> MaxEnergy，高级缓冲管 -> ARE，防毒 -> 呼吸面罩！）
-        _legacy_aliases = {
-            "rr": "RedRebel",
-            "军粮": "Iskra",
-            "个人配给口": "Iskra",
-            "个人配给": "Iskra",
-            "威士": "威士忌",
-            "nrg饮料": "MaxEnergy",
-            "高级缓冲管": "ARE",
-            "防毒": "呼吸面罩",
-            "compass": "指南针",
-            "gamma箱": "Gamma",
-            "beta箱": "Beta",
-            "6b3tm-01m": "6B3TM-01",
-            "螺旋": "散热器",
-            "t座": "T-Plug",
-            "9bztgzh": "BZT",
-            "9 bzt gzh": "BZT",
-            "9pgzh": "P",
-            "9 p gzh": "P",
-            "9pezh": "P",
-            "f-": "F-1",
-            "f1": "F-1",
-            "m88": "M80",
-            "6p1sb1-2": "AKM导气",
-            "6p1 sb.1-2": "AKM导气",
-            "6p1sb.1-2": "AKM导气",
-            "magex g30": "G30 MagEx",
-        }
         raw_stripped = ocr_text.strip()
         raw_lower = raw_stripped.lower()
-        # 旧版简中客户端纯类别通配简称（如 2K scale_02 中的 战术背包/防弹头盔/穿甲弹/战术耳机/运动护目镜）：
-        # 绝不允许当作子串去误匹配含该词的无关全名（如 6Sh118 -> Paratus战术背包 / FAST MT -> Devtac浪人），
-        # 而是转为严格类目视觉过滤：仅当该类目内视觉 Top-1 显著胜出时放行，否则干净抑制！
-        _generic_category_tags = {
-            "战术背包": ("backpack", 0.65, 0.045),
-            "防弹头盔": ("helmet", 0.68, 0.05),
-            "战术耳机": ("headphones", 0.68, 0.05),
-            "运动护目镜": ("glasses", 0.68, 0.05),
-            "穿甲弹": ("ammo", 0.82, 0.04),
-            "达姆弹": ("ammo", 0.82, 0.04),
-        }
-        if raw_stripped in _generic_category_tags:
-            req_tag, min_cat_sc, min_cat_margin = _generic_category_tags[raw_stripped]
+        # 1) 旧版简中客户端纯类别通配简称：转为严格类目视觉过滤
+        if raw_stripped in GENERIC_CATEGORY_TAGS:
+            req_tag, min_cat_sc, min_cat_margin = GENERIC_CATEGORY_TAGS[raw_stripped]
             cat_cands: list[tuple[float, ItemRecord]] = []
             for vc in visual_cands:
                 it_c = self.db.get(vc.uid)
@@ -2563,11 +2634,12 @@ class HybridVisionPipeline:
                 c1_sc, c1_it = cat_cands[0]
                 c2_sc = cat_cands[1][0] if len(cat_cands) >= 2 else 0.0
                 if c1_sc >= min_cat_sc and (c1_sc - c2_sc) >= min_cat_margin:
+                    conf_cat = min(0.92, max(0.76, c1_sc))
                     return RecognitionResult(
                         cell=cell,
                         item=c1_it,
-                        confidence=min(0.92, max(0.76, c1_sc)),
-                        is_low_confidence=False,
+                        confidence=conf_cat,
+                        is_low_confidence=conf_cat < vcfg.fused_confidence,
                         matched_via="icon+ocr",
                         ocr_text=ocr_text,
                         ocr_conf=ocr_conf,
@@ -2581,8 +2653,9 @@ class HybridVisionPipeline:
                 ocr_text=ocr_text,
                 ocr_conf=ocr_conf,
             )
-        # 左侧装备栏的 2×1 狗牌槽（USEC/BEAR）绝不能误匹配成 1×2 旋转后的 USEC 干员玩偶（10.3万）
-        if cell.cols == 2 and cell.rows == 1 and raw_lower in ("usec", "bear"):
+
+        # 2) 确定性槽位/狗牌/顶边截断硬安全护栏（由 precision_guards 统一托管）
+        if is_dogtag_2x1_slot_ocr(cell, raw_lower):
             return RecognitionResult(
                 cell=cell,
                 item=None,
@@ -2593,74 +2666,23 @@ class HybridVisionPipeline:
                 ocr_conf=ocr_conf,
             )
         top_v_item = self.db.get(visual_cands[0].uid) if visual_cands else None
-        # 1×1 狗牌上印刷的是任意玩家 ID（如 Loobs-/Tac66N），绝不允许玩家名模糊匹配成实验室臂带（1.9万）或弹药盒！
-        if (
-            cell.cols == 1
-            and cell.rows == 1
-            and top_v_item is not None
-            and "狗牌" in top_v_item.name
-            and visual_cands[0].score >= 0.72
-            and raw_lower not in ("usec", "bear", "狗牌")
-        ):
+        top_v_score = visual_cands[0].score if visual_cands else 0.0
+        if is_dogtag_1x1_player_id_guard(cell, raw_lower, top_v_item, top_v_score):
             return None
-        # 滚动顶边截断局部格（如 beg_01 顶边弹药箱被截出 2×1 且仅露出 "BA"）：禁用 <=2 字符超短英文模糊匹配防误标 SBA3！
-        if (
-            cell.y <= max(36, int(round(self._active_frame_h * 0.08)))
-            and cell.rows == 1
-            and cell.cols >= 2
-            and len(normalize_text(raw_stripped)) <= 2
-            and not any("\u4e00" <= ch <= "\u9fff" for ch in raw_stripped)
-        ):
+        if is_top_edge_short_english_clipped(cell, self._active_frame_h, raw_stripped):
             return None
-        # 仅当 1×1 视觉候选明确包含 F-1 手雷且 OCR 截断成 F-/F/E/IF 时，才触发 F-1 救回（绝不误伤其他单字母）
-        if (
-            cell.cols == 1
-            and cell.rows == 1
-            and raw_lower in ("f-", "f", "e", "if", "fl")
-            and top_v_item is not None
-            and top_v_item.short_name == "F-1"
-            and visual_cands[0].score >= 0.52
-        ):
-            clean_ocr_raw = "F-1"
-        elif raw_lower == "m88":
-            # M80 步枪弹 OCR 常把带斜杠 0 读成 8（M88），但若 9x19 M882 视觉分更高则保留原字 M88
-            m80_uids = [it.uid for it in self.db.candidates_by_dims(1, 1) if it.short_name in ("M80", "M882")]
-            m_sc = i_idx.score_specific_uids(bgr_crop, 1, 1, m80_uids)
-            best_m = max(m80_uids, key=lambda u: m_sc.get(u, -1.0)) if m80_uids else ""
-            clean_ocr_raw = "M80" if (best_m and self.db.get(best_m) and self.db.get(best_m).short_name == "M80") else raw_stripped
-        else:
-            clean_ocr_raw = _legacy_aliases.get(raw_lower, raw_stripped)
-        if cell.cols * cell.rows >= 4 and raw_lower == "m2":
-            clean_ocr_raw = "ANA M2"
-        elif cell.cols * cell.rows >= 2 and raw_lower == "f5":
-            clean_ocr_raw = "F5 弹簧刀"
-        # 枪管旧汉化毫米前缀剥离（游戏内部分枪管简称带 "260毫米AR-15..." / "毫米AR-15..."，而最新 DB 已统一为英寸如 "AR-15 10.3\""）
-        if cell.cols * cell.rows >= 2 and "毫米" in clean_ocr_raw:
-            mm_stripped = re.sub(r"^\d*毫米\s*", "", clean_ocr_raw)
-            if mm_stripped != clean_ocr_raw and len(mm_stripped) >= 4 and mm_stripped[0].isascii():
-                clean_ocr_raw = mm_stripped
-        # 剥离俄系弹药盒/散弹后缀 " gs" / " gzh"（如 "BT gS" -> "BT"，修复 extra_10 13万 BT 120发弹药包误标成 450₽ BS！）
-        if cell.cols * cell.rows <= 2 and not any("\u4e00" <= ch <= "\u9fff" for ch in clean_ocr_raw):
-            norm_tmp = normalize_text(clean_ocr_raw)
-            if len(norm_tmp) in (4, 5) and (norm_tmp.endswith("gs") or norm_tmp.endswith("gzh")):
-                base_ammo = norm_tmp[:-3] if norm_tmp.endswith("gzh") else norm_tmp[:-2]
-                if base_ammo in ("bt", "bp", "bs", "ps", "pp", "hp", "us", "prs", "sp", "p", "pst"):
-                    clean_ocr_raw = base_ammo.upper()
-        # 玩家自定义改枪预设名提取（如 "AK-12 AK-12 Foregrips" / "SVDS 3333333333" / "HK 416A5 DG416" / "SR-25 DG25"）：
-        # 使用 min_score=94.0（与下方 equip_hits 对齐）：官方预设 "M4A1 S0PM0D II" 匹配分 95.0 得以保留，
-        # 而自定义后缀 "AK-12 AK-12Foregrips" / "SR-25 DG25" / "M4A1 M4A101" 仅得 WRatio 90.0，可正常剥离后缀！
-        if cell.cols * cell.rows >= 4 and " " in clean_ocr_raw:
-            toks = [t for t in clean_ocr_raw.split() if t]
-            if len(toks) >= 2 and not self.db.match_short_name(clean_ocr_raw, candidate_uids=None, limit=1, min_score=94.0):
-                for cand_prefix in (" ".join(toks[:2]), toks[0]):
-                    if len(normalize_text(cand_prefix)) < 3:
-                        continue
-                    g_hits = self.db.match_short_name(cand_prefix, candidate_uids=None, limit=4, min_score=98.0)
-                    if any(("gun" in it.tags or "preset" in it.tags) and it.best_price > 0 for it, _ in g_hits):
-                        clean_ocr_raw = cand_prefix
-                        break
 
-        # 组装候选池：视觉 Top-10 + 同外观孪生体（同步继承视觉分防东222/西222钥匙掉至 0 分！）+ 同尺寸高分文本命中
+        clean_ocr_raw = normalize_legacy_shortname(
+            cell=cell,
+            raw_stripped=raw_stripped,
+            top_visual_item=top_v_item,
+            top_visual_score=top_v_score,
+            db=self.db,
+            icon_index=i_idx,
+            bgr_crop=bgr_crop,
+        )
+
+        # 组装候选池：视觉 Top-10 + 同外观孪生体（等权继承视觉分 c.score，绝不人为乘 0.95 破坏价格感知孪生判定！）
         pool_uids: list[str] = []
         seen: set[str] = set()
         for c in visual_cands:
@@ -2669,7 +2691,7 @@ class HybridVisionPipeline:
                 pool_uids.append(c.uid)
             if c.has_visual_twin:
                 for tuid in c.twin_uids:
-                    visual_score_map.setdefault(tuid, c.score * 0.95)
+                    visual_score_map.setdefault(tuid, c.score)
                     if tuid not in seen:
                         seen.add(tuid)
                         pool_uids.append(tuid)
@@ -2711,23 +2733,13 @@ class HybridVisionPipeline:
                         self._active_frame, cell.x, cell.y, cell.w, self._active_cell_px
                     )
                     self._active_slot_hdr_cache[hdr_key] = slot_hdr
-                hdr_clean = slot_hdr.strip(" >|:")
-                is_armband_slot = (
-                    "臂带" in hdr_clean
-                    or "armband" in hdr_clean.lower()
-                    or (
-                        "带" in hdr_clean
-                        and len(hdr_clean) <= 4
-                        and not any(k in hdr_clean for k in ("背包", "装备", "护甲", "武器", "胸挂", "安全", "口袋"))
-                    )
-                )
+                is_armband_slot = is_armband_slot_header(slot_hdr)
                 if is_armband_slot:
                     arm_uids = self.db.armband_uids()
                     arm_hits = self.db.match_short_name(
                         clean_ocr_raw, candidate_uids=arm_uids, limit=12, min_score=72.0
                     )
                     if arm_hits:
-                        # 装备栏 2×1 臂带槽内的 1×1 臂带图标位于中央正方形，按居中 1×1 裁切参与视觉打分
                         ch_a, cw_a = bgr_crop.shape[:2]
                         if cw_a > int(ch_a * 1.35):
                             sq = ch_a
@@ -2746,18 +2758,29 @@ class HybridVisionPipeline:
                         ]
                         near_top_arms.sort(key=lambda t: (t[1], t[2]), reverse=True)
                         best_arm, best_arm_sc, best_arm_v = near_top_arms[0]
+                        arm_multi_ambig = False
+                        if len(near_top_arms) >= 2:
+                            sec_arm, _, sec_arm_v = near_top_arms[1]
+                            if not self.fusion_matcher.is_price_consistent_set([best_arm, sec_arm]):
+                                p_hi_a = max(best_arm.best_price, sec_arm.best_price)
+                                p_lo_a = max(1, min(best_arm.best_price, sec_arm.best_price))
+                                if p_hi_a >= 25_000 and (p_hi_a / float(p_lo_a)) >= 2.5 and (best_arm_v - sec_arm_v) < 0.04:
+                                    arm_multi_ambig = True
                         is_unique_arm = (
                             len(near_top_arms) == 1
                             and best_arm_sc >= 84.0
                             and ocr_conf >= 0.62
                             and norm_ocr_raw not in ("臂带", "袖标")
                         )
-                        if is_unique_arm or (best_arm_sc >= 95.0 and best_arm_v >= 0.35 and ocr_conf >= 0.70):
+                        if (not arm_multi_ambig) and (
+                            is_unique_arm or (best_arm_sc >= 95.0 and best_arm_v >= 0.35 and ocr_conf >= 0.70)
+                        ):
+                            conf_arm = round(min(0.97, max(0.84, 0.55 * (best_arm_sc / 100.0) + 0.45 * ocr_conf)), 4)
                             return RecognitionResult(
                                 cell=cell,
                                 item=best_arm,
-                                confidence=round(min(0.97, max(0.84, 0.55 * (best_arm_sc / 100.0) + 0.45 * ocr_conf)), 4),
-                                is_low_confidence=False,
+                                confidence=conf_arm,
+                                is_low_confidence=conf_arm < vcfg.fused_confidence,
                                 matched_via="icon+ocr",
                                 ocr_text=clean_ocr_raw,
                                 ocr_conf=ocr_conf,
@@ -2772,11 +2795,14 @@ class HybridVisionPipeline:
                         ocr_text=clean_ocr_raw,
                         ocr_conf=ocr_conf,
                     )
-        if (len(norm_ocr_raw) >= 2 or (has_cjk_raw and len(norm_ocr_raw) == 1)) and dim_uids:
-            # 单字中文简称（如 斧/水/书/药/碱）仅限精确 99.0 召回（仍须视觉 >=0.25 核验）；
-            # 中文 3 字简称形近错字（如「劳力士」vs「劳力土」）相似度约 66.7%，放宽召回再由视觉核验；
-            # limit=32 确保 FMJ(25个)/HP(11个)/BT(7个) 等同名碰撞中所有散弹与弹药盒均进入视觉评分，绝不被高价盒挤出！
-            if has_cjk_raw and len(norm_ocr_raw) == 1:
+        if (
+            len(norm_ocr_raw) >= 2
+            or (has_cjk_raw and len(norm_ocr_raw) == 1)
+            or ((not has_cjk_raw) and cell.cols == 1 and cell.rows == 1 and norm_ocr_raw == "p")
+        ) and dim_uids:
+            # 单字中文简称与规范单字母弹药（P/T）仅限精确 99.0 召回；中文 3 字形近错字放宽召回再由视觉核验；
+            # limit=32 确保 FMJ/HP/BT 等同名碰撞中所有散弹与弹药盒均进入视觉评分
+            if (has_cjk_raw and len(norm_ocr_raw) == 1) or ((not has_cjk_raw) and len(norm_ocr_raw) == 1):
                 recall_min = 99.0
             else:
                 recall_min = 66.0 if has_cjk_raw else 75.0
@@ -2797,7 +2823,7 @@ class HybridVisionPipeline:
                         ps = extra_visual.get(u, 0.0)
                         ds = extra_deep.get(u, 0.0)
                         if ps > 0.0 and ds > 0.0:
-                            # 1×1 视觉易混物（如 2K scale_02 M67 vs V40 球形手雷）按 DINOv2 语义主导 (0.64/0.36)，防止像素模板盖过 DINOv2！
+                            # 1×1 视觉易混球形物按 DINOv2 语义主导 (0.64/0.36)，防止像素模板盖过语义
                             extra_visual[u] = (
                                 0.64 * ds + 0.36 * ps
                                 if (cell.cols == 1 and cell.rows == 1 and ds >= 0.40)
@@ -2824,10 +2850,8 @@ class HybridVisionPipeline:
 
         clean_ocr = clean_ocr_raw
         has_cjk = has_cjk_raw
-        # 必须按归一化有效字符（剔除标点如 'BL:' -> 'bl' 仅 2 字符！）判断，彻底杜绝 'BL:' 触发血液样本 286 万！
-        distinctive_text = (has_cjk and len(norm_ocr_raw) >= 2) or (len(norm_ocr_raw) >= 3)
 
-        # 多格视觉 Top-1 + 单字中文尾字相互印证（如 extra_04 1×2 显卡顶栏遮字读出 '卡' 且视觉双模型 Top-1 无孪生锁定 '显卡'）
+        # 多格视觉 Top-1 + 单字中文尾字相互印证（提高视觉门槛至 >=0.65 / margin>=0.08，并严禁极泛化单字命中 >=5万高价易混配件！）
         if (
             has_cjk
             and len(norm_ocr_raw) == 1
@@ -2835,8 +2859,8 @@ class HybridVisionPipeline:
             and cell.cols * cell.rows >= 2
             and visual_cands
             and not visual_cands[0].has_visual_twin
-            and visual_cands[0].score >= 0.48
-            and (len(visual_cands) == 1 or (visual_cands[0].score - visual_cands[1].score) >= 0.04)
+            and visual_cands[0].score >= 0.65
+            and (len(visual_cands) == 1 or (visual_cands[0].score - visual_cands[1].score) >= 0.08)
         ):
             top_v_item = self.db.get(visual_cands[0].uid)
             if (
@@ -2844,12 +2868,18 @@ class HybridVisionPipeline:
                 and top_v_item.best_price > 0
                 and norm_ocr_raw in normalize_text(top_v_item.short_name)
                 and not ("安全箱" in top_v_item.name and top_v_item.best_price == 0)
+                and not (
+                    norm_ocr_raw in NON_SPECIFIC_SINGLE_CJK
+                    and top_v_item.best_price >= 50_000
+                    and any(t in ("mods", "keys", "ammo", "ammoBox") for t in top_v_item.tags)
+                )
             ):
+                conf_mc = max(0.78, min(0.90, visual_cands[0].score + 0.18))
                 return RecognitionResult(
                     cell=cell,
                     item=top_v_item,
-                    confidence=max(0.78, min(0.90, visual_cands[0].score + 0.18)),
-                    is_low_confidence=False,
+                    confidence=conf_mc,
+                    is_low_confidence=conf_mc < vcfg.fused_confidence,
                     matched_via="icon+ocr",
                     ocr_text=ocr_text,
                     ocr_conf=ocr_conf,
@@ -2874,11 +2904,12 @@ class HybridVisionPipeline:
             ]
             if len(sp_valid) == 1:
                 sp_item, sp_sc = sp_valid[0]
+                conf_sp = min(0.90, (sp_sc / 100.0) * min(1.0, ocr_conf))
                 return RecognitionResult(
                     cell=cell,
                     item=sp_item,
-                    confidence=min(0.90, (sp_sc / 100.0) * min(1.0, ocr_conf)),
-                    is_low_confidence=False,
+                    confidence=conf_sp,
+                    is_low_confidence=conf_sp < vcfg.fused_confidence,
                     matched_via="icon+ocr",
                     ocr_text=ocr_text,
                 )
@@ -2900,9 +2931,7 @@ class HybridVisionPipeline:
         if clipped_res is not None:
             return clipped_res
 
-        # 滚动底边/局部裁切/轻微单排错并兜底（仅限单排/单列 1×N / N×1 且 <=3 格！
-        # 绝不触碰 >=2×2 穿戴槽，彻底杜绝 2×2 穿戴 SV-98/AKS-74U 误落入 2×1 脚架/枪托，同时保留 3×1 黄卡与 1×3 炼乳！）
-        _major_gear_tags = ("rig", "backpack", "helmet", "armor", "gun", "preset", "container")
+        # 滚动底边/局部裁切/轻微单排错并兜底（仅限单排/单列 1×N / N×1 且 <=3 格，不触碰 >=2×2 穿戴槽）
         is_bot_clipped_1x1 = cell.cols == 1 and cell.rows == 1 and cell.h < int(round(cell.w * 0.82))
         if (
             (cell.cols == 1 or cell.rows == 1)
@@ -2917,13 +2946,13 @@ class HybridVisionPipeline:
                 or (not has_cjk and len(norm_ocr_raw) >= 4)
                 or (not has_cjk and is_bot_clipped_1x1 and len(norm_ocr_raw) == 3 and ocr_conf >= 0.90)
             )
-            and not (cell.cols == 2 and cell.rows == 1 and raw_lower in ("usec", "bear"))
+            and not is_dogtag_2x1_slot_ocr(cell, raw_lower)
         ):
             edge_hits = self.db.match_short_name(
                 clean_ocr, candidate_uids=None, limit=8, min_score=99.0
             )
             has_major_gear_same_name = any(
-                any(t in _major_gear_tags for t in it.tags) and (it.width * it.height) >= 4
+                any(t in MAJOR_GEAR_TAGS for t in it.tags) and (it.width * it.height) >= 4
                 for it, _ in edge_hits
             )
             edge_valid = [
@@ -2950,16 +2979,16 @@ class HybridVisionPipeline:
                 )
                 and abs((it.width * it.height) - area_cells) <= 2
             ]
-            # 严防高价跨尺寸误标：唯一精确命中或标准非大红 (<10万) 才放行
             if len(edge_valid) == 1 and (
                 edge_valid[0][0].best_price < 100_000 or ocr_conf >= 0.92
             ):
                 e_item, e_sc = edge_valid[0]
+                conf_e = min(0.88, (e_sc / 100.0) * min(1.0, ocr_conf))
                 return RecognitionResult(
                     cell=cell,
                     item=e_item,
-                    confidence=min(0.88, (e_sc / 100.0) * min(1.0, ocr_conf)),
-                    is_low_confidence=False,
+                    confidence=conf_e,
+                    is_low_confidence=conf_e < vcfg.fused_confidence,
                     matched_via="icon+ocr",
                     ocr_text=ocr_text,
                     ocr_conf=ocr_conf,
@@ -3079,19 +3108,46 @@ class HybridVisionPipeline:
 
                     tied_eq.sort(key=_equip_rank)
                     equip_item, eq_score = tied_eq[0]
+                    # 多变体穿戴/武器槽价格感知防盲猜：若前两名非同物默认对、视觉/色度极近 (<0.03) 且存在 >=2.2x (>=10万) 高价差，主动抑制！
+                    if len(tied_eq) >= 2:
+                        sec_eq_item = tied_eq[1][0]
+                        b_sn = equip_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
+                        s_sn = sec_eq_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
+                        same_def_pair = (equip_item.name == sec_eq_item.name) or (
+                            b_sn == s_sn and ("默认" in equip_item.short_name or "默认" in sec_eq_item.short_name)
+                        )
+                        if (
+                            (not same_def_pair)
+                            and equip_item.best_price > 0
+                            and sec_eq_item.best_price > 0
+                            and not self.fusion_matcher.is_price_consistent_set([equip_item, sec_eq_item])
+                        ):
+                            p_hi_e = max(equip_item.best_price, sec_eq_item.best_price)
+                            p_lo_e = max(1, min(equip_item.best_price, sec_eq_item.best_price))
+                            r1_v = -_equip_rank(tied_eq[0])[1]
+                            r2_v = -_equip_rank(tied_eq[1])[1]
+                            if p_hi_e >= 100_000 and (p_hi_e / float(p_lo_e)) >= 2.2 and (r1_v - r2_v) < 0.03:
+                                return RecognitionResult(
+                                    cell=cell,
+                                    item=None,
+                                    confidence=0.0,
+                                    is_low_confidence=True,
+                                    matched_via="price_ambiguous",
+                                    ocr_text=ocr_text,
+                                    ocr_conf=ocr_conf,
+                                )
                     equip_item = self._prefer_weapon_preset(equip_item, cell)
+                    conf_eq = min(0.92, (eq_score / 100.0) * min(1.0, ocr_conf))
                     return RecognitionResult(
                         cell=cell,
                         item=equip_item,
-                        confidence=min(0.92, (eq_score / 100.0) * min(1.0, ocr_conf)),
-                        is_low_confidence=False,
+                        confidence=conf_eq,
+                        is_low_confidence=conf_eq < vcfg.fused_confidence,
                         matched_via="icon+ocr",
                         ocr_text=ocr_text,
                         ocr_conf=ocr_conf,
                     )
             else:
-                # 显式识别穿戴栏里的 0₽ 安全箱（Beta/Gamma/Epsilon/Kappa/Theta），
-                # 正常返回 0₽ 物品让渲染层隐藏，避免落入视觉兜底被误标成 Sudak-Tudak 3.6万 或 PL-15！
                 secure_hits = [
                     (it, sc)
                     for it, sc in global_hits
@@ -3099,18 +3155,18 @@ class HybridVisionPipeline:
                 ]
                 if secure_hits:
                     sec_item, sec_sc = secure_hits[0]
+                    conf_sec = min(0.92, (sec_sc / 100.0) * min(1.0, ocr_conf))
                     return RecognitionResult(
                         cell=cell,
                         item=sec_item,
-                        confidence=min(0.92, (sec_sc / 100.0) * min(1.0, ocr_conf)),
-                        is_low_confidence=False,
+                        confidence=conf_sec,
+                        is_low_confidence=conf_sec < vcfg.fused_confidence,
                         matched_via="icon+ocr",
                         ocr_text=ocr_text,
                         ocr_conf=ocr_conf,
                     )
 
-        # 全名子串兜底：处理客户端简称写成英文型号（如「UZI PRO Pistol」）而 DB shortName 为中文（如「UZI PRO 冲锋手枪」）的枪械/装备；
-        # 5~6 字符极短残片需 >=90 高分且严禁面积不足 55% 的小件（如 3×1 手枪）在低分下劫持 >=4 格大框（如 3×2 错并耳机槽）！
+        # 全名子串兜底：处理客户端简称写成英文型号而 DB shortName 为中文的枪械/装备
         if (
             area_cells >= 2
             and top_dim_text < 85.0
@@ -3148,11 +3204,12 @@ class HybridVisionPipeline:
                 )
                 matched_gear, mg_sc = gun_gear_hits[0]
                 matched_gear = self._prefer_weapon_preset(matched_gear, cell)
+                conf_mg = min(0.90, (mg_sc / 100.0) * min(1.0, ocr_conf))
                 return RecognitionResult(
                     cell=cell,
                     item=matched_gear,
-                    confidence=min(0.90, (mg_sc / 100.0) * min(1.0, ocr_conf)),
-                    is_low_confidence=False,
+                    confidence=conf_mg,
+                    is_low_confidence=conf_mg < vcfg.fused_confidence,
                     matched_via="icon+ocr",
                     ocr_text=ocr_text,
                     ocr_conf=ocr_conf,
@@ -3239,12 +3296,11 @@ class HybridVisionPipeline:
         if not matches:
             return None
 
-        # 局部切角防劫持门控（彻底消灭 scale_03 MBSS->M855 8.4万、beg_10 Pilgrim->Piligrim导轨、scale_01 VSS->防尘盖、extra_10 Alpha->臂带！）：
-        # 若当前小尺寸桶仅命中模糊项 (<96.0) 且未被视觉 Top-1 强证实（保护 scale_02 4 颗 M67 手榴弹不被 3×3 手榴弹箱误杀！），检查是否精确匹配大装备
+        # 局部切角防劫持门控：小尺寸桶仅命中模糊项 (<96.0) 且无视觉 Top-1 强证实时，检查是否精确匹配大装备
         global_exact_major: list[ItemRecord] = []
         if area_cells <= 2 and len(norm_ocr_raw) >= 3:
             g_ex = self.db.match_short_name(clean_ocr, candidate_uids=None, limit=8, min_score=99.0)
-            gear_check_tags = ("rig", "backpack", "helmet", "armor", "gun", "preset") if area_cells == 1 else _major_gear_tags
+            gear_check_tags = ("rig", "backpack", "helmet", "armor", "gun", "preset") if area_cells == 1 else MAJOR_GEAR_TAGS
             global_exact_major = [
                 it for it, _ in g_ex
                 if (any(t in gear_check_tags for t in it.tags) and (it.width * it.height) >= 4)
@@ -3255,15 +3311,10 @@ class HybridVisionPipeline:
             if global_exact_major and matches[0][1] < 96.0 and not top_match_visually_confirmed:
                 return None
 
-        best_item: ItemRecord | None = None
-        best_fused = -1.0
-        best_v_score = -1.0
-        best_tie_vis = -1.0
         exact_tie_count = sum(1 for _, sc in matches if sc >= 99.0)
         has_exact_in_matches = exact_tie_count > 0
 
-        # 存在精确同名或多候选近分时（含形近混淆前缀截断家族如 Maska ISch -> Maska-1SCh KE / ComTacV -> ComTac VI），
-        # 同步计算分桶详细视觉分 + 缓存前景绝对 LAB/V_p90 色度明暗分（同格单帧缓存 <3ms/帧）！
+        # 存在精确同名或多候选近分时（含形近混淆前缀截断家族），同步计算分桶详细视觉分 + 缓存前景绝对色度明暗分
         conf_ocr_raw = norm_ocr_raw.translate(_CONFUSABLE_TRANS) if (not has_cjk and len(norm_ocr_raw) >= 5) else ""
 
         def _is_prefix_sibling(sn_raw: str) -> bool:
@@ -3289,8 +3340,11 @@ class HybridVisionPipeline:
         abs_col_map: dict[str, float] = {}
         if need_detailed_disambig:
             top_disambig_uids = [
-                it.uid for it, sc in matches[:16]
-                if sc >= matches[0][1] - 16.0 or (len(norm_ocr_raw) >= 5 and _is_prefix_sibling(it.short_name))
+                it.uid
+                for idx_m, (it, sc) in enumerate(matches)
+                if sc >= matches[0][1] - 6.0
+                or (idx_m < 16 and sc >= matches[0][1] - 16.0)
+                or (idx_m < 16 and len(norm_ocr_raw) >= 5 and _is_prefix_sibling(it.short_name))
             ]
             if hasattr(i_idx, "score_specific_uids_detailed"):
                 is_equip_2x2 = cell.cols == 2 and cell.rows == 2
@@ -3305,8 +3359,7 @@ class HybridVisionPipeline:
         elif norm_ocr_raw == "钥匙":
             abs_col_map = self._score_abs_color_variants(bgr_crop, [it.uid for it, _ in matches[:6]], cell=cell)
 
-        # 前缀截断家族视觉提权：当 720p/旧版截掉尾字母（如 ComTac VI -> ComTacV 或 Maska-1SCh KE -> Maska ISch），
-        # 若前缀延伸兄弟项在视觉轮廓或前景绝对色度上显著领先截断基线项，将其纳入精确并列参与公平视觉决胜！
+        # 前缀截断家族视觉提权：将视觉/绝对色度显著领先的前缀延伸兄弟项纳入精确并列参与公平视觉决胜
         promoted_prefix_uids: set[str] = set()
         if has_prefix_sibling and matches and matches[0][1] >= 94.0:
             base_it = matches[0][0]
@@ -3324,7 +3377,7 @@ class HybridVisionPipeline:
                         promoted_prefix_uids.add(sib_it.uid)
                         exact_tie_count += 1
 
-        # 弹药同简称碰撞（如 5.45 BT smax=60 vs 7.62x54R 7BT1 smax=40）：提前读一次堆叠数（复用缓存省 65ms），物理淘汰不可能的口径！
+        # 弹药同简称碰撞堆叠上限物理剪枝（复用单帧缓存）
         observed_ammo_stack = 0
         ammo_cands = [it for it, sc in matches if sc >= 95.0 and "ammo" in it.tags]
         if (
@@ -3341,24 +3394,6 @@ class HybridVisionPipeline:
             else:
                 observed_ammo_stack = self.ocr.read_stack_count(bgr_crop, max_stack=max_s_all)
                 self._active_stack_cache[s_key] = observed_ammo_stack
-
-        # 提取 OCR 中的显式型号/口径/房间数字（如 .50 / 218 / 222 / M80），用于拦截 6.5 vs .50 或 218 vs 108 错数字！
-        ocr_nums = set(_NUM_TOKEN_RE.findall(raw_stripped))
-        ocr_low_full = raw_stripped.lower()
-        scored_cands: list[tuple[float, float, float, float, float, ItemRecord]] = []
-
-        # 识别同名可交易主体与规范带标签主体，用于淘汰 450₽/0₽ 禁售死克隆体及无标签活动重复克隆（如 cn_01 加密U盘 tags=[] 10万 vs 真实 barter 2.8万！）
-        tradable_names = {
-            it.name for it, _ in matches if it.best_price > 1000 and "noFlea" not in it.tags
-        }
-        tagged_canonical_names = {
-            it.name for it, _ in matches if it.best_price > 0 and len(it.tags) > 0
-        }
-        tradable_en_shorts = {
-            normalize_text(it.en_short_name)
-            for it, _ in matches
-            if it.best_price > 1000 and it.en_short_name
-        }
 
         # Step 4B-2：仅当候选池存在不同官方 `background_color` 时计算帧白平衡校正后的格底软加权（绝不硬过滤）
         bg_bonus_map: dict[str, float] = {}
@@ -3382,7 +3417,7 @@ class HybridVisionPipeline:
                             np.clip((sim_b - mean_bg_sim) * 0.032, -0.025, 0.025)
                         )
 
-        # Step 4B-3A：闭集精确 CTC 对数似然软特征（仅在候选池存在多个不同简称且均被 CTC 打分时激活）
+        # Step 4B-3A：闭集精确 CTC 对数似然软特征
         ctc_bonus_map: dict[str, float] = {}
         if ctc_res is not None and ctc_res.uid_logp:
             scored_in_m = [
@@ -3395,8 +3430,7 @@ class HybridVisionPipeline:
                 for u_c, _sn_k, lp_c in scored_in_m:
                     ctc_bonus_map[u_c] = float(np.clip((lp_c - max_lp_m) * 0.025, -0.10, 0.0))
 
-        # Step 4B-3B：零训练对齐 CIE Lab 像素残差重排（专攻同简称/近分同模异色变体与弹药口径细分，< 0.5ms/格）
-        # 遍历完整 matches 并包含 promoted_prefix_uids，按视觉相关性预筛 Top-8 且仅当候选间存在真实价差 (>12%) 且预算充裕时执行
+        # Step 4B-3B：零训练对齐 CIE Lab 像素残差重排
         lab_res_map: dict[str, LabResidualScore] = {}
         lab_bonus_map: dict[str, float] = {}
         has_lab_budget = (
@@ -3430,7 +3464,6 @@ class HybridVisionPipeline:
             if len(lab_pool) >= 2:
                 lab_pool.sort(key=lambda t: t[0], reverse=True)
                 max_prio = lab_pool[0][0]
-                # 放宽暗色变体预筛窗口 (0.38) 避免低 ZNCC 黑/暗色变体在进入 Lab 前被误淘汰
                 pruned_lab = [t for t in lab_pool if t[0] >= max_prio - 0.38][:8]
                 if len(pruned_lab) < 2:
                     pruned_lab = lab_pool[:2]
@@ -3454,429 +3487,73 @@ class HybridVisionPipeline:
                                 np.clip((lr.similarity - mean_lab_s) * 0.14, -0.06, 0.06)
                             )
 
-        for item, text_score in matches:
-            v_score = visual_score_map.get(item.uid, 0.0)
-            det_comb, det_c, det_g = det_vis_map.get(item.uid, (v_score, 0.5, max(0.0, v_score)))
-            abs_c = abs_col_map.get(item.uid, 0.5)
-
-            # 淘汰存在同名带标签主体的无标签重复克隆（如 加密U盘 tags=[] 10万）
-            if not item.tags and item.name in tagged_canonical_names:
-                continue
-            # 淘汰存在同名可交易本体的 0₽/禁售克隆体（含禁售弹药包拆包后仍应优先同名可上跳蚤弹药包！）
-            if (
-                "noFlea" in item.tags
-                and "安全箱" not in item.name
-                and (
-                    ((item.best_price <= 1000 or "ammoBox" in item.tags) and item.name in tradable_names)
-                    or (item.best_price == 0 and normalize_text(item.en_short_name) in tradable_en_shorts)
-                )
-            ):
-                continue
-
-            # 同名弹药口径堆叠上限物理剪枝（如可见 60 发直接淘汰 smax=40 的 7BT1！）
-            if observed_ammo_stack > 1 and "ammo" in item.tags and item.stack_max_size < observed_ammo_stack:
-                continue
-            # 单字母英文 OCR（如截断的 'T'）或超低分模糊 (<80.0，如 'BTOS'->'BS' 450₽) 严禁命中弹药盒！
-            if "ammoBox" in item.tags and text_score < 80.0:
-                continue
-            if (not has_cjk) and len(norm_ocr_raw) <= 1 and ("ammoBox" in item.tags or "ammo" in item.tags):
-                continue
-            # 1×1 格子绝不允许模糊 OCR 匹配到裸枪机匣（如 M67 误标成 1×1 FN SCAR-L！）
-            if area_cells == 1 and "gun" in item.tags and text_score < 98.0:
-                continue
-            # 通用面积跨桶保护：多格盒（>=4格如 3×2）严禁被面积不足 55% 的相邻尺寸小件（如 3×1 手枪）在无视觉支持 (<0.25) 下以模糊分 (<92) 劫持，
-            # 确保被错并的装备格可交由下游拆分恢复真实尺寸与物品（根治 cn_01 耳机变 Glock 17！）
-            item_area = max(1, item.width * item.height)
-            if area_cells >= 4 and item_area <= area_cells * 0.55 and v_score < 0.25 and text_score < 92.0:
-                continue
-            # 局部切角保护：当小格 OCR 精确匹配某件 >=4 格大装备（Alpha胸挂/Altyn头盔/VSS步枪/Pilgrim背包），
-            # 对同简称的 1×1/1×2 小配件（臂带/盔罩/防尘盖/导轨）要求强视觉证实 (>=0.55)，杜绝切角变配件！
-            if (
-                global_exact_major
-                and area_cells <= 2
-                and any(k in item.name for k in ("臂带", "盔罩", "防尘盖", "导轨"))
-                and max(v_score, det_comb) < 0.55
-            ):
-                continue
-            # 2 字符超短英文 OCR（如被弹窗/顶边截断的 KIBA -> 'BA'）严禁模糊命中 >=4 字符配件（消灭 beg_11 SBA3 幽灵！）
-            if (
-                (not has_cjk)
-                and len(norm_ocr_raw) <= 2
-                and text_score < 95.0
-                and len(normalize_text(item.short_name)) >= 4
-            ):
-                continue
-            # 旧版通用简称 "钥匙" 防误标：严禁泛化 "钥匙" 命中高价具名钥匙（如 13.4万 隔间钥匙[加油站] / 1.9万 冷库钥匙），
-            # 且在有本地图标色度统计时要求前景颜色匹配（防止黑色车钥匙误标成亮橙色机械钥匙，缺失本地图标时安全降级！）
-            if norm_ocr_raw == "钥匙":
-                if normalize_text(item.short_name) != "钥匙":
-                    continue
-                if item.uid in abs_col_map and abs_c < 0.62:
-                    continue
-            # 通用简称 "臂带" 在装备栏暗影槽视觉呈负相关 (det_comb < 0.05) 时，严禁猜高价绝版臂带（如 5万 封测锤炼）
-            if norm_ocr_raw == "臂带" and det_comb < 0.05 and item.best_price >= 10_000:
-                continue
-            # 若候选池已有精确简称命中（如 extra_06 '钥匙收纳' -> 钥匙收纳器），严禁低分模糊子串（如 '机械钥匙'）截胡！
-            if has_exact_in_matches and text_score < 90.0 and item.uid not in promoted_prefix_uids:
-                continue
-
-            is_promoted_prefix = item.uid in promoted_prefix_uids
-            eff_text_score = 99.5 if is_promoted_prefix else text_score
-
-            # 高视觉垄断防模糊劫持（彻底修复 cn_06 .300 CBJ 0.982 视觉被 'CB3'->Zenit B-3 劫持！）：
-            # 若视觉第一名 >= 0.85 且领先当前模糊 OCR 候选 >= 0.20，绝不允许低视觉模糊文字反客为主！
-            if (
-                eff_text_score < 96.0
-                and visual_cands
-                and visual_cands[0].score >= 0.85
-                and visual_cands[0].uid != item.uid
-                and (visual_cands[0].score - max(v_score, det_comb)) >= 0.20
-            ):
-                continue
-
-            is_numbered_key = (
-                "keys" in item.tags
-                and bool(ocr_nums)
-                and any(ch.isdigit() for ch in item.short_name)
-            )
-            exact_short = distinctive_text and (
-                (eff_text_score >= 99.0 and ocr_conf >= (0.68 if is_numbered_key else 0.60))
-                or (eff_text_score >= 96.0 and ocr_conf >= 0.70)
-                or (item.uid in ctc_boosted_uids and eff_text_score >= 99.0)
-            )
-            if exact_short and v_score < 0.38 and "barter" in item.tags and item.width * item.height >= 2:
-                cross_dim_hits = self.db.match_short_name(
-                    clean_ocr, candidate_uids=None, limit=6, min_score=99.0
-                )
-                has_cross_dim_collision = any(
-                    (it.width, it.height) not in {(item.width, item.height), (item.height, item.width)}
-                    for it, _ in cross_dim_hits
-                )
-                if has_cross_dim_collision:
-                    exact_short = False
-
-            exact_single_cjk = (
-                has_cjk
-                and len(norm_ocr_raw) == 1
-                and eff_text_score >= 99.0
-                and ocr_conf >= 0.75
-                and v_score >= 0.25
-            )
-            strong_prefix = distinctive_text and eff_text_score >= 84.0 and ocr_conf >= 0.68
-            cjk_typo_verified = (
-                has_cjk
-                and len(norm_ocr_raw) >= 2
-                and eff_text_score >= 66.0
-                and ocr_conf >= 0.65
-                and v_score >= 0.36
-            )
-
-            # 严控视觉底线：同时对高区分度唯一精确简称（如 4字中文 '钥匙收纳' ocr_conf=0.997）适度放宽至 0.22，
-            # 彻底修复 extra_06 钥匙收纳器 (41.3万, comb=0.326) 被 0.34 误杀掉成 1027₽ 机械钥匙！
-            unique_high_distinctive = (
-                exact_tie_count == 1
-                and ocr_conf >= 0.88
-                and ((has_cjk and len(norm_ocr_raw) >= 3) or ((not has_cjk) and len(norm_ocr_raw) >= 5))
-            )
-            if exact_short:
-                if item.best_price >= 100_000:
-                    min_v = 0.22 if unique_high_distinctive else 0.34
-                elif exact_tie_count > 1:
-                    min_v = 0.20
-                else:
-                    min_v = 0.18
-            elif exact_single_cjk:
-                min_v = 0.25
-            elif strong_prefix:
-                min_v = 0.36 if item.best_price >= 100_000 else 0.24
-            elif cjk_typo_verified:
-                min_v = 0.36
-            else:
-                min_v = 0.30
-            if max(v_score, det_comb) < min_v:
-                continue
-
-            # 口径/房间号数字矛盾惩罚（如 OCR=' .50,12c' 绝不能匹配 '6.5 12c'；OCR='2108店' 匹配 东108 须强视觉）
-            item_nums = set(_NUM_TOKEN_RE.findall(f"{item.short_name} {item.name}"))
-            num_penalty = 0.0
-            if (
-                ocr_nums
-                and item_nums
-                and ("ammo" in item.tags or "keys" in item.tags or "barrel" in item.name)
-                and not exact_short
-            ):
-                # 忽略固定口径后缀 '12'，检查核心型号数字（如 50 vs 6.5）是否完全不交
-                core_ocr_n = {x for x in ocr_nums if x not in ("12", "70", "1", "2")}
-                core_it_n = {x for x in item_nums if x not in ("12", "70", "1", "2")}
-                if core_ocr_n and core_it_n and core_ocr_n.isdisjoint(core_it_n):
-                    num_penalty = 0.16
-
-            # 变体关键词精确加分（如 Kora-Kulon数字迷彩 -> 数码迷彩；ComTac VI vs V）
-            var_bonus = 0.0
-            nm_low = item.name.lower()
-            if ("数字" in ocr_low_full or "数码" in ocr_low_full) and ("数码" in nm_low or "数字" in nm_low):
-                var_bonus += 0.14
-            if ("数字" in ocr_low_full or "数码" in ocr_low_full) and ("数码" not in nm_low and "数字" not in nm_low):
-                var_bonus -= 0.08
-
-            # Step 4B-2 & 4B-3：格底软特征 + 闭集 CTC 精确似然软特征 + 对齐 Lab 像素残差重排
-            bg_soft_bonus = bg_bonus_map.get(item.uid, 0.0)
-            ctc_soft_bonus = ctc_bonus_map.get(item.uid, 0.0)
-            lab_soft_bonus = lab_bonus_map.get(item.uid, 0.0) if exact_tie_count >= 2 else 0.0
-            lab_entry = lab_res_map.get(item.uid)
-
-            # 同名碰撞内融合 DINOv2+像素结构 + 色度 + 边缘 + 前景绝对明暗/色相 + 对齐 Lab 像素残差：
-            is_generic_category_tie = (
-                exact_tie_count == 0
-                and area_cells == 1
-                and has_cjk
-                and len(matches) >= 2
-                and abs(matches[0][1] - matches[1][1]) < 1.0
-                and any(visual_score_map.get(it.uid, 0.0) >= 0.55 for it, _ in matches[:6])
-            )
-            if is_generic_category_tie:
-                vis_base = 0.60 * v_score + 0.40 * det_comb
-            else:
-                vis_base = max(v_score, det_comb)
-            if lab_entry is not None and len(lab_bonus_map) >= 2:
-                tie_vis = (
-                    0.26 * vis_base
-                    + 0.14 * det_c
-                    + 0.10 * max(0.0, det_g)
-                    + 0.12 * abs_c
-                    + 0.38 * lab_entry.similarity
-                )
-            elif abs_col_map and item.uid in abs_col_map:
-                tie_vis = (
-                    0.34 * vis_base
-                    + 0.24 * det_c
-                    + 0.14 * max(0.0, det_g)
-                    + 0.28 * abs_c
-                )
-            else:
-                tie_vis = 0.42 * vis_base + 0.38 * det_c + 0.20 * max(0.0, det_g)
-            t_norm = (eff_text_score / 100.0) * max(0.70, min(1.0, ocr_conf))
-            if exact_short:
-                if exact_tie_count > 1:
-                    # 精确简称并列保底 >= 0.76（严格高于 strong_prefix 的 0.74 保底，杜绝真 Fast MT 输给 Tac-Kek 仿制品！）
-                    raw_fused = 0.52 + 0.44 * max(0.0, tie_vis) + 0.04 * t_norm
-                    fused = min(0.99, max(0.76, raw_fused))
-                else:
-                    raw_fused = 0.78 + 0.18 * max(0.0, v_score) + 0.04 * t_norm
-                    fused = min(0.99, raw_fused)
-            elif exact_single_cjk:
-                raw_fused = 0.40 * v_score + 0.60 * t_norm
-                fused = min(0.92, max(0.75, raw_fused))
-            elif strong_prefix:
-                raw_fused = 0.36 * max(0.0, tie_vis) + 0.64 * t_norm
-                fused = min(0.95, max(0.72, raw_fused))
-            elif cjk_typo_verified:
-                raw_fused = 0.50 * v_score + 0.50 * t_norm
-                fused = min(0.90, max(0.72, raw_fused))
-            elif eff_text_score >= 92.0 and v_score >= 0.45 and not (is_numbered_key and ocr_conf < 0.68):
-                raw_fused = 0.35 * v_score + 0.65 * t_norm
-                fused = max(0.86, raw_fused)
-            else:
-                raw_fused = 0.48 * v_score + 0.52 * t_norm
-                fused = raw_fused
-
-            fused = fused + var_bonus + bg_soft_bonus + ctc_soft_bonus + lab_soft_bonus - num_penalty
-            raw_fused = raw_fused + var_bonus + bg_soft_bonus + ctc_soft_bonus + lab_soft_bonus - num_penalty
-            # 重罚 0₽ noFlea 任务/活动克隆体（如「文件」0₽ vs 「文件包」13.1万），不影响 0₽ 安全箱
-            if item.best_price == 0 and "noFlea" in item.tags and "安全箱" not in item.name:
-                fused -= 0.35
-                raw_fused -= 0.35
-
-            scored_cands.append((fused, raw_fused, tie_vis, v_score, eff_text_score, item))
-
-        if not scored_cands:
+        # Step 4B-4：委托校准融合引擎执行硬护栏过滤、无价格偏置排序、概率校准与对称价格感知拒识
+        scored_cands = self.fusion_matcher.score_candidates(
+            cell=cell,
+            matches=matches,
+            visual_cands=visual_cands,
+            visual_score_map=visual_score_map,
+            det_vis_map=det_vis_map,
+            abs_col_map=abs_col_map,
+            bg_bonus_map=bg_bonus_map,
+            ctc_bonus_map=ctc_bonus_map,
+            lab_res_map=lab_res_map,
+            lab_bonus_map=lab_bonus_map,
+            promoted_prefix_uids=promoted_prefix_uids,
+            ctc_boosted_uids=ctc_boosted_uids,
+            clean_ocr=clean_ocr,
+            raw_stripped=raw_stripped,
+            norm_ocr_raw=norm_ocr_raw,
+            ocr_conf=ocr_conf,
+            has_cjk=has_cjk,
+            observed_ammo_stack=observed_ammo_stack,
+            global_exact_major=global_exact_major,
+            exact_tie_count=exact_tie_count,
+            has_exact_in_matches=has_exact_in_matches,
+        )
+        decision = self.fusion_matcher.evaluate_price_aware_decision(
+            cell=cell,
+            scored_cands=scored_cands,
+            matches=matches,
+            visual_cands=visual_cands,
+            visual_score_map=visual_score_map,
+            det_vis_map=det_vis_map,
+            abs_col_map=abs_col_map,
+            lab_res_map=lab_res_map,
+            promoted_prefix_uids=promoted_prefix_uids,
+            ctc_res=ctc_res,
+            dim_uids=dim_uids,
+            raw_stripped=raw_stripped,
+            ocr_conf=ocr_conf,
+            exact_tie_count=exact_tie_count,
+        )
+        if decision is None:
             return None
-
-        # 彻底删除旧版“同分偏向高价物品”的价格偏置决胜器！
-        # 严格按 (融合分, 未截断原始融合分[防止保底0.72抹平前缀领先如检查->检查站], 视觉分, 非0₽克隆优先) 排序
-        scored_cands.sort(
-            key=lambda x: (
-                round(x[0], 3),
-                round(x[1], 4),
-                round(x[2], 4),
-                1 if x[5].best_price > 0 else 0,
-                0 if "noFlea" in x[5].tags else 1,
-            ),
-            reverse=True,
-        )
-        best_fused, _best_raw, best_tie_vis, best_v_score, best_text_sc, best_item = scored_cands[0]
-
-        # 同简称 + 视觉不可区分双胞胎高价差硬拦截（如海岸线 6 把同图标同简称 '保险箱' 钥匙 7,000~51,111 差 7.3 倍）：
-        # 直接遍历完整 matches 并以 det_vis_map（对全量 top_disambig_uids 实算，彻底杜绝 visual_cands top_k=10 截断漏判！）
-        # 与 abs_col_map 核验：只要同规范简称、非同物克隆、视觉与绝对色度完全不可分且价差 >= 3.0x (高价 >= 25,000)，无论高低价谁排第一均严禁盲猜！
-        best_norm_sn = normalize_text(best_item.short_name)
-        best_abs_c = abs_col_map.get(best_item.uid)
-        best_det_v = det_vis_map.get(best_item.uid)
-        for c_item, c_text_sc in matches:
-            if c_item.uid == best_item.uid or c_item.best_price <= 0 or best_item.best_price <= 0:
-                continue
-            if not c_item.tags and c_item.name in tagged_canonical_names:
-                continue
-            if (
-                "noFlea" in c_item.tags
-                and "安全箱" not in c_item.name
-                and (
-                    ((c_item.best_price <= 1000 or "ammoBox" in c_item.tags) and c_item.name in tradable_names)
-                    or (c_item.best_price == 0 and normalize_text(c_item.en_short_name) in tradable_en_shorts)
-                )
-            ):
-                continue
-            if normalize_text(c_item.short_name) != best_norm_sn:
-                continue
-            eff_c_text = 99.5 if c_item.uid in promoted_prefix_uids else c_text_sc
-            if abs(best_text_sc - eff_c_text) >= 1.5:
-                continue
-            c_base_sn = c_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
-            b_base_sn = best_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
-            if (c_item.name == best_item.name) or (
-                c_base_sn == b_base_sn and ("默认" in c_item.short_name or "默认" in best_item.short_name)
-            ):
-                continue
-            p_hi = max(best_item.best_price, c_item.best_price)
-            p_lo = min(best_item.best_price, c_item.best_price)
-            if p_hi < 25_000 or (p_hi / max(1, p_lo)) < 3.0:
-                continue
-            c_det_v = det_vis_map.get(c_item.uid)
-            if best_det_v is not None and c_det_v is not None:
-                vis_indist = (
-                    abs(best_det_v[0] - c_det_v[0]) <= 0.015
-                    and abs(best_det_v[1] - c_det_v[1]) <= 0.015
-                    and abs(best_det_v[2] - c_det_v[2]) <= 0.015
-                )
-            else:
-                c_v_score = visual_score_map.get(c_item.uid, 0.0)
-                vis_indist = abs(best_v_score - c_v_score) <= 0.015
-            c_abs_c = abs_col_map.get(c_item.uid)
-            abs_c_indist = (
-                best_abs_c is None
-                or c_abs_c is None
-                or abs(best_abs_c - c_abs_c) <= 0.02
-            )
-            best_lab = lab_res_map.get(best_item.uid)
-            c_lab = lab_res_map.get(c_item.uid)
-            lab_indist = (
-                best_lab is None
-                or c_lab is None
-                or abs(best_lab.similarity - c_lab.similarity) <= 0.05
-            )
-            if vis_indist and abs_c_indist and lab_indist:
-                return RecognitionResult(
-                    cell=cell,
-                    item=None,
-                    confidence=0.0,
-                    is_low_confidence=True,
-                    matched_via="ambiguous_twin",
-                    ocr_text=ocr_text,
-                    ocr_conf=ocr_conf,
-                )
-
-        # 高价差同名碰撞防呆：若前两名文本近分 (<4分) 且价格相差 >= 2.2 倍且视觉+色度及 DINOv2 区分均极微弱 (< 0.028)，
-        # 绝不允许盲猜更贵的那一个（跳过同名 noFlea 克隆，尊重前缀明显领先如 检查->检查站 与 DINOv2 真实领先如 M-2 战术剑！）
-        force_low_conf = (
-            "keys" in best_item.tags
-            and bool(ocr_nums)
-            and any(ch.isdigit() for ch in best_item.short_name)
-            and ocr_conf < 0.68
-        )
-        # Step 4B-3A：闭集 CTC 单字符低似然差与强分歧护栏（使用独立 matched_via="ctc_ambiguous"，防止下游无 probs 复融合覆写！）
-        ctc_guard_triggered = False
-        if not force_low_conf and ctc_res is not None and ctc_res.has_runner_up:
-            rival_sns: list[str] = []
-            ctc_best_norm = normalize_text(ctc_res.best_short_name)
-            best_lp_for_best = ctc_res.uid_logp.get(best_item.uid)
-            # 情形 1：CTC 自身前两名 margin < 0.95（单字符真歧义，如 东306 vs 东308）
-            if ctc_res.margin < 0.95 and ctc_res.second_short_name:
-                if normalize_text(ctc_res.second_short_name) != best_norm_sn:
-                    rival_sns.append(ctc_res.second_short_name)
-                if ctc_best_norm and ctc_best_norm != best_norm_sn:
-                    rival_sns.append(ctc_res.best_short_name)
-            # 情形 2：CTC 强偏向另一简称（高于当前 best_item >= 0.85 logp），绝不允许盲贴高价差旧贪心读数！
-            elif (
-                ctc_best_norm
-                and ctc_best_norm != best_norm_sn
-                and (best_lp_for_best is None or (ctc_res.best_logp - best_lp_for_best) >= 0.85)
-            ):
-                rival_sns.append(ctc_res.best_short_name)
-
-            twin_uid_set = set(visual_cands[0].twin_uids) if (visual_cands and visual_cands[0].has_visual_twin) else set()
-            for rival_sn in rival_sns:
-                if ctc_guard_triggered:
-                    break
-                sec_hits = self.db.match_short_name(
-                    rival_sn, candidate_uids=dim_uids, limit=4, min_score=98.0
-                )
-                for s_it, _ in sec_hits:
-                    if s_it.uid == best_item.uid or s_it.best_price <= 0:
-                        continue
-                    p_hi_c = max(best_item.best_price, s_it.best_price)
-                    p_lo_c = max(1, min(best_item.best_price, s_it.best_price))
-                    is_key_pair = ("keys" in best_item.tags or "keys" in s_it.tags) and (
-                        any(ch.isdigit() for ch in best_item.short_name)
-                        or any(ch.isdigit() for ch in s_it.short_name)
-                    )
-                    min_ratio_c = 2.0 if is_key_pair else 2.5
-                    if (is_key_pair or p_hi_c >= 50_000) and p_hi_c >= 25_000 and (p_hi_c / float(p_lo_c)) >= min_ratio_c:
-                        s_vis = visual_score_map.get(s_it.uid, -1.0)
-                        if s_vis < 0.0 and s_it.uid in twin_uid_set:
-                            s_vis = best_v_score
-                        b_lab_c = lab_res_map.get(best_item.uid)
-                        s_lab_c = lab_res_map.get(s_it.uid)
-                        lab_close = (
-                            b_lab_c is None
-                            or s_lab_c is None
-                            or abs(b_lab_c.similarity - s_lab_c.similarity) < 0.06
-                        )
-                        if (s_vis < 0.0 or abs(best_v_score - s_vis) < 0.05) and lab_close:
-                            ctc_guard_triggered = True
-                            break
-        if ctc_guard_triggered:
+        if decision.item is None:
             return RecognitionResult(
                 cell=cell,
                 item=None,
-                confidence=0.0,
+                confidence=decision.confidence,
                 is_low_confidence=True,
-                matched_via="ctc_ambiguous",
+                matched_via=decision.matched_via,
                 ocr_text=ocr_text,
                 ocr_conf=ocr_conf,
             )
-        if len(scored_cands) >= 2:
-            sec_fused, _sec_raw, sec_tie_vis, sec_v_score, sec_text_sc, sec_item = scored_cands[1]
-            sec_base_sn = sec_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
-            best_base_sn = best_item.short_name.replace(" 默认", "").replace(" Default", "").strip()
-            is_same_item_variant = (
-                (sec_item.name == best_item.name and "noFlea" in sec_item.tags)
-                or (sec_base_sn == best_base_sn and ("默认" in sec_item.short_name or "默认" in best_item.short_name))
-            )
-            if (
-                not is_same_item_variant
-                and abs(best_text_sc - sec_text_sc) < 4.0
-                and best_item.best_price > 0
-                and sec_item.best_price > 0
-                and best_item.best_price >= sec_item.best_price * 2.2
-                and (best_fused - sec_fused) < 0.025
-                and max(best_tie_vis - sec_tie_vis, best_v_score - sec_v_score) < 0.028
-            ):
-                if best_item.best_price >= 100_000:
-                    force_low_conf = True
 
-        if best_item is None or best_fused < vcfg.low_confidence_floor:
-            return None
-
-        best_item = self._prefer_weapon_preset(best_item, cell)
+        best_item = self._prefer_weapon_preset(decision.item, cell)
         return RecognitionResult(
             cell=cell,
             item=best_item,
-            confidence=best_fused,
-            is_low_confidence=force_low_conf or (best_fused < vcfg.fused_confidence),
-            matched_via="icon+ocr",
+            confidence=decision.confidence,
+            is_low_confidence=decision.is_low_confidence,
+            matched_via=decision.matched_via,
             ocr_text=ocr_text,
             ocr_conf=ocr_conf,
-            stack_count=observed_ammo_stack if (observed_ammo_stack > 1 and "ammo" in best_item.tags) else 1,
+            stack_count=(
+                observed_ammo_stack
+                if (best_item is not None and observed_ammo_stack > 1 and "ammo" in best_item.tags)
+                else 1
+            ),
         )
 
     def _prefer_weapon_preset(
@@ -3885,13 +3562,15 @@ class HybridVisionPipeline:
         cell: GridCellBox,
     ) -> ItemRecord | None:
         """规范化最终条目：
-        1) 同名禁售 450₽ 弹药包克隆体（如 noFlea BT 120发装）自动映射至标准可上跳蚤同名弹药包（13.2万）；
-        2) 命中裸枪机匣（gun）但实机框体明显更大（如 2×2 手枪套或 5×2 整枪），优先映射到“默认”整枪预设价。
+        1) 同名禁售/过时 <=1000₽ 弹药包克隆体自动映射至标准可上跳蚤同名弹药包；
+        2) 命中裸枪机匣（gun）但实机框体明显更大时，优先映射到“默认”整枪预设价。
         """
         if item is None:
             return None
-        if "ammoBox" in item.tags and "noFlea" in item.tags:
-            same_name_hits = self.db.match_full_name(item.name, limit=4, min_score=99.0)
+        if "ammoBox" in item.tags and (
+            "noFlea" in item.tags or (item.best_price <= 1000 and item.flea_price <= 0)
+        ):
+            same_name_hits = self.db.match_full_name(item.name, limit=6, min_score=99.0)
             for cand, _ in same_name_hits:
                 if (
                     cand.uid != item.uid
@@ -3982,11 +3661,14 @@ class HybridVisionPipeline:
                 max(0, c.x) : min(bgr_frame.shape[1], c.x + c.w),
             ]
             qty = self.ocr.read_stack_count(crop, max_stack=matched_item.stack_max_size)
+        hover_conf = round(min(0.995, (text_score / 100.0) * max(0.75, tooltip_conf)), 4)
+        if hover_conf < self.cfg.vision.low_confidence_floor:
+            return
         upgraded = RecognitionResult(
             cell=target.cell,
             item=matched_item,
-            confidence=min(1.0, (text_score / 100.0) * max(0.75, tooltip_conf)),
-            is_low_confidence=False,
+            confidence=hover_conf,
+            is_low_confidence=hover_conf < self.cfg.vision.fused_confidence,
             matched_via="hover_ocr",
             ocr_text=tooltip_text,
             stack_count=qty,

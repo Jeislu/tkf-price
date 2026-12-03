@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 from rapidfuzz import fuzz
 
+from tkf_price.config import VisionConfig
 from tkf_price.data.deep_embedder import DeepVisualIndex
 from tkf_price.data.price_db import PriceDatabase, normalize_text
 from tkf_price.data.pricing import format_price_zh
@@ -28,6 +29,14 @@ from tkf_price.models import (
     InspectWindowSummary,
     ItemRecord,
     RecognitionResult,
+)
+from tkf_price.vision.inspect_graph import (
+    MAG_CAP_RE,
+    compute_mod_graph_bonus,
+    expand_mod_ocr_queries,
+    extract_calibers,
+    recall_mod_candidates,
+    resolve_weapon_mod_scope,
 )
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.yolo_detector import YoloBox
@@ -120,33 +129,6 @@ _INSPECT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 常见枪械/配件口径模式（用于口径一致性加权与互斥惩罚）
-_MOD_CONFUSABLE_TRANS = str.maketrans(
-    {"0": "o", "q": "o", "1": "l", "i": "l", "5": "s", "8": "b", "7": "f"}
-)
-_MOD_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
-_CALIBER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("9x19", re.compile(r"9\s*[x×]\s*19", re.IGNORECASE)),
-    ("9x18", re.compile(r"9\s*[x×]\s*18", re.IGNORECASE)),
-    ("9x21", re.compile(r"9\s*[x×]\s*21", re.IGNORECASE)),
-    ("9x39", re.compile(r"9\s*[x×]\s*39", re.IGNORECASE)),
-    (".45", re.compile(r"(?:\.45|45\s*acp|11\.43\s*[x×]\s*23)", re.IGNORECASE)),
-    (".366", re.compile(r"(?:\.?366\s*tkm|\.366)", re.IGNORECASE)),
-    ("5.56x45", re.compile(r"5\.?56\s*[x×]\s*45|556\b", re.IGNORECASE)),
-    ("5.45x39", re.compile(r"5\.?45\s*[x×]\s*39|545\b", re.IGNORECASE)),
-    ("7.62x39", re.compile(r"7\.?62\s*[x×]\s*39", re.IGNORECASE)),
-    ("7.62x51", re.compile(r"7\.?62\s*[x×]\s*51|\.308\b", re.IGNORECASE)),
-    ("7.62x54", re.compile(r"7\.?62\s*[x×]\s*54", re.IGNORECASE)),
-    ("6.8x51", re.compile(r"6\.?8\s*[x×]\s*51", re.IGNORECASE)),
-    (".300", re.compile(r"\.300\s*(?:blk|blackout)?", re.IGNORECASE)),
-    ("4.6x30", re.compile(r"4\.?6\s*[x×]\s*30", re.IGNORECASE)),
-    ("5.7x28", re.compile(r"5\.?7\s*[x×]\s*28", re.IGNORECASE)),
-    ("12g", re.compile(r"(?:12\s*(?:铅径|gauge|ga|x70)|12/70)", re.IGNORECASE)),
-    ("20g", re.compile(r"(?:20\s*(?:铅径|gauge|ga|x70)|20/70)", re.IGNORECASE)),
-    (".338", re.compile(r"\.338", re.IGNORECASE)),
-    (".50", re.compile(r"(?:\.50\s*(?:ae|bmg)|12\.7\s*[x×]\s*55)", re.IGNORECASE)),
-)
-
 _WEIGHT_TAG_RE = re.compile(r"\d+\.\d{2,3}\s*(?:千克|千|kg)\b|\d+\.\d{2,3}\s*(?:千克|千)", re.IGNORECASE)
 _INSPECT_CAT_PREFIX_KW: tuple[str, ...] = (
     "武器",
@@ -229,13 +211,7 @@ class DetectedInspectWindow:
 
 
 def _extract_calibers(text: str) -> set[str]:
-    if not text:
-        return set()
-    found: set[str] = set()
-    for key, pat in _CALIBER_PATTERNS:
-        if pat.search(text):
-            found.add(key)
-    return found
+    return extract_calibers(text)
 
 
 def _inter_area(ax: int, ay: int, aw: int, ah: int, bx: int, by: int, bw: int, bh: int) -> int:
@@ -255,11 +231,31 @@ class WeaponInspector:
         ocr: OcrEngine,
         deep_index: DeepVisualIndex | None = None,
         fused_confidence: float = 0.62,
+        vision_cfg: VisionConfig | None = None,
     ) -> None:
         self.db = db
         self.ocr = ocr
         self.deep_index = deep_index
-        self.fused_confidence = float(fused_confidence)
+        self.vision_cfg: VisionConfig | None = vision_cfg
+        self._fused_confidence_override = float(fused_confidence)
+
+    @property
+    def fused_confidence(self) -> float:
+        if self.vision_cfg is not None:
+            return float(self.vision_cfg.fused_confidence)
+        return self._fused_confidence_override
+
+    @fused_confidence.setter
+    def fused_confidence(self, val: float) -> None:
+        self._fused_confidence_override = float(val)
+        if self.vision_cfg is not None:
+            self.vision_cfg.fused_confidence = float(val)
+
+    @property
+    def low_confidence_floor(self) -> float:
+        if self.vision_cfg is not None:
+            return float(self.vision_cfg.low_confidence_floor)
+        return 0.58
 
     @staticmethod
     def resolve_inspect_cpx(cell_px: float, frame_h: int) -> float:
@@ -312,8 +308,8 @@ class WeaponInspector:
                         if self._has_dark_3d_preview(gray, cand_y, cpx):
                             merged[matched_idx] = cand_y
                         continue
-                    # 当 YOLO 与经典检测命中同一检视窗时，优先尊重 YOLO 训得的紧凑窗高（避免单品检视窗向下误吞仓库暗格如 cn_07！），
-                    # 仅当 YOLO 底边处并非真正水平窗框（如 winsp_02_R 截在配件行中间）且下方确有配件槽时才向下外延！
+                    # 当 YOLO 与经典检测命中同一检视窗时，优先尊重 YOLO 训得的紧凑窗高（避免单品检视窗向下误吞仓库暗格），
+                    # 仅当 YOLO 底边处并非真正水平窗框（如截在配件行中间）且下方确有配件槽时才向下外延！
                     yolo_y1 = min(fh, yb.y + yb.h)
                     classical_y1 = cw.y + cw.h
                     chosen_y1 = yolo_y1
@@ -860,7 +856,7 @@ class WeaponInspector:
         ).strip()
         norm_clean = normalize_text(cleaned_no_suffix)
         has_cjk_title = any("\u4e00" <= ch <= "\u9fff" for ch in norm_clean)
-        # 拦截超短 1~3 字符英文/乱码误触发（如 ho_1080_17 伪红斑读出 'fb' 误中 Kel-Tec RFB！）
+        # 拦截超短 1~3 字符英文/乱码误触发（防止伪红斑短乱码误中短名武器）
         if (not has_cjk_title and len(norm_clean) < 4) or (has_cjk_title and len(norm_clean) < 2):
             return None, 0.0
 
@@ -1177,23 +1173,12 @@ class WeaponInspector:
         if not mod_uids_all:
             return [], len(populated_indices)
 
-        # Tier S-3：直接从 json.tarkov.dev 静态图谱取出该枪的递归合法配件闭包（416–587 项，直降 75%–88% 搜索空间！）
-        # 及原厂 defaultPreset 配件先验集合；兼容未同步图谱的旧库（空集时平滑退回全局 mod_uids_all）。
-        legal_mod_set = self.db.legal_mods_for_weapon(base_weapon.uid)
-        default_mod_set = self.db.default_preset_mods_for_weapon(base_weapon.uid)
-        if legal_mod_set:
-            # 保留合法配件 + 单发子弹（供膛内单发识别并安静跳过，避免被误认作附近配件）
-            mod_uids = tuple(
-                u
-                for u in mod_uids_all
-                if (u in legal_mod_set) or ((it := self.db.get(u)) is not None and "ammo" in it.tags)
-            )
-            if not mod_uids:
-                mod_uids = mod_uids_all
-        else:
-            mod_uids = mod_uids_all
-
-        mod_items_all = [it for u in mod_uids if (it := self.db.get(u)) is not None]
+        # Step 4B-4：由 inspect_graph 统一解析该武器的合法配件闭包与原厂 defaultPreset 先验集合
+        mod_uids, mod_items_all, default_mod_set = resolve_weapon_mod_scope(
+            db=self.db,
+            weapon_item=base_weapon,
+            all_mod_uids=mod_uids_all,
+        )
         weapon_tokens = {
             tok
             for tok in re.findall(r"[a-z0-9\u4e00-\u9fff]+", f"{weapon_title} {base_weapon.name} {base_weapon.short_name}".lower())
@@ -1256,37 +1241,8 @@ class WeaponInspector:
 
     @staticmethod
     def _expand_mod_ocr_queries(ocr_text: str) -> list[str]:
-        """通用双语单位/后缀规范化扩展（英寸↔寸、毫米↔mm、前后准星 F/R、折叠托/导轨缩写）。"""
-        raw = ocr_text.strip()
-        variants: list[str] = [raw]
-        # 中文“寸” -> 标准英寸符号 "（如 "SPEAR 11寸" -> 'SPEAR 11"'）
-        if "寸" in raw:
-            variants.append(raw.replace("英寸", '"').replace("寸", '"'))
-        if "气道" in raw:
-            variants.append(raw.replace("气道", "活塞"))
-        elif "气" in raw:
-            variants.append(re.sub(r"气.*$", "活塞", raw))
-        # 英文准星/照门/导轨通用词根展开（不针对任何具体枪型）
-        low = raw.lower()
-        if low.endswith(" f"):
-            variants.append(raw[:-2].strip() + " 准星")
-            variants.append(raw[:-2].strip() + " front")
-        elif low.endswith(" r"):
-            variants.append(raw[:-2].strip() + " 照门")
-            variants.append(raw[:-2].strip() + " rear")
-        if "fold" in low:
-            variants.append(re.sub(r"fold\.?", "枪托", raw, flags=re.IGNORECASE))
-        if "bot" in low:
-            variants.append(re.sub(r"bot(?:tom)?", "底导轨", raw, flags=re.IGNORECASE))
-        if "sid" in low:
-            variants.append(re.sub(r"sid(?:e)?", "侧导轨", raw, flags=re.IGNORECASE))
-        # 去重保持顺序
-        out: list[str] = []
-        for v in variants:
-            vs = v.strip()
-            if vs and vs not in out:
-                out.append(vs)
-        return out
+        """通用双语单位/后缀规范化扩展（委派给 inspect_graph.expand_mod_ocr_queries）。"""
+        return expand_mod_ocr_queries(ocr_text)
 
     def _match_single_mod_slot(
         self,
@@ -1340,112 +1296,20 @@ class WeaponInspector:
         deep_index: DeepVisualIndex | None = None,
         default_mod_set: frozenset[str] = frozenset(),
     ) -> tuple[InspectModEntry | None, bool]:
-        queries = self._expand_mod_ocr_queries(ocr_text)
-        cand_text: dict[str, tuple[ItemRecord, float]] = {}
-
-        # A) DB 简称索引召回（跨全尺寸 mod_uids）
-        for q in queries:
-            for it, sc in self.db.match_short_name(q, candidate_uids=mod_uids, limit=14, min_score=58.0):
-                prev = cand_text.get(it.uid)
-                if prev is None or sc > prev[1]:
-                    cand_text[it.uid] = (it, float(sc))
-
-        # B) 词序无关 + 形近字符混淆（Q↔O / 7↔F / 0↔O / '/'↔' '）快速补召回（先用 token/长度预筛，将 13 槽耗时从 400ms 降至 <6ms！）
-        q_low_main = ocr_text.strip().lower()
-        q_space_main = re.sub(r"[/\\]+", " ", q_low_main).strip()
-        q_norm_main = normalize_text(ocr_text)
-        q_conf_main = q_norm_main.translate(_MOD_CONFUSABLE_TRANS)
-        q_tok_list = [t for t in re.findall(r"[a-z0-9\u4e00-\u9fff]+", q_space_main) if len(t) >= 2]
-        q_conf_toks = [t.translate(_MOD_CONFUSABLE_TRANS) for t in q_tok_list]
-        top_sc_so_far = max((sc for _, sc in cand_text.values()), default=0.0)
-        if top_sc_so_far < 94.0 and len(q_norm_main) >= 3:
-            for it in mod_items_all:
-                sn_raw = it.short_name or ""
-                esn_raw = it.en_short_name or ""
-                # 极速形近混淆精确比对（O(1) 字符表转换，例如 CLOD <-> CLQD、LFAWM <-> L7AWM）
-                s_conf = 0.0
-                for raw_sn in (sn_raw, esn_raw):
-                    ns = normalize_text(raw_sn)
-                    if ns and len(ns) == len(q_conf_main) and ns.translate(_MOD_CONFUSABLE_TRANS) == q_conf_main:
-                        s_conf = 96.5
-                        break
-                if s_conf > 0.0:
-                    prev = cand_text.get(it.uid)
-                    if prev is None or s_conf > prev[1]:
-                        cand_text[it.uid] = (it, s_conf)
-                    continue
-                if top_sc_so_far >= 90.0:
-                    continue
-                # 仅对至少共享一个 2+ 字符词根（含混淆态）的配件跑 RapidFuzz，避免 2300×4 盲扫！
-                hay = f"{sn_raw} {esn_raw} {it.name} {it.en_name}".lower()
-                hay_conf = hay.translate(_MOD_CONFUSABLE_TRANS)
-                if q_conf_toks and not any(tk in hay_conf for tk in q_conf_toks):
-                    continue
-                sn_sp = re.sub(r"[/\\]+", " ", sn_raw.lower()).strip()
-                esn_sp = re.sub(r"[/\\]+", " ", esn_raw.lower()).strip()
-                # 防 token_set_ratio 单子集虚高（如 'MCX/MPX' 匹配单短词 'MCX' 得 100.0）：候选简称明显短于查询时按归一化长度比例折算！
-                # 对词序颠倒 (Magex G30 <-> G30 MagEx, len_ratio=1.0) 与右截断 (Vector5" -> Vector .45 5", cand>=query) 100% 无损！
-                sn_norm_len = len(normalize_text(sn_raw))
-                esn_norm_len = len(normalize_text(esn_raw))
-                s1 = (
-                    fuzz.token_set_ratio(q_space_main, sn_sp)
-                    * min(1.0, sn_norm_len / float(max(1, len(q_norm_main))))
-                    if sn_sp
-                    else 0.0
-                )
-                s2 = (
-                    fuzz.token_set_ratio(q_space_main, esn_sp)
-                    * min(1.0, esn_norm_len / float(max(1, len(q_norm_main))))
-                    if esn_sp
-                    else 0.0
-                )
-                s3 = (
-                    fuzz.token_set_ratio(q_space_main, re.sub(r"[/\\]+", " ", it.name.lower())) * 0.90
-                    if (len(q_norm_main) >= 5 and it.name)
-                    else 0.0
-                )
-                s4 = (
-                    fuzz.token_set_ratio(q_space_main, re.sub(r"[/\\]+", " ", it.en_name.lower())) * 0.90
-                    if (len(q_norm_main) >= 5 and it.en_name)
-                    else 0.0
-                )
-                sc_t = max(s1, s2, s3, s4)
-                if sc_t >= 76.0:
-                    prev = cand_text.get(it.uid)
-                    if prev is None or sc_t > prev[1]:
-                        cand_text[it.uid] = (it, float(sc_t))
-
-        # C) 若槽位 OCR 含武器自身平台词（如 "SPEAR 330" 中含 "SPEAR"），将同平台配件纳入候选由 DINOv2 精确视觉锁定！
-        q_toks = {t for t in re.findall(r"[a-z0-9\u4e00-\u9fff]+", q_low_main) if len(t) >= 3}
-        shared_plat = q_toks & weapon_tokens
-        if shared_plat and q_vec is not None and top_sc_so_far < 95.0:
-            for it in mod_items_all:
-                if it.uid in cand_text:
-                    continue
-                nm_low = f"{it.short_name} {it.en_short_name} {it.name}".lower()
-                if any(pt in nm_low for pt in shared_plat):
-                    cand_text[it.uid] = (it, 62.0)
-
-        # D) 原厂默认预设配件兜底召回：当旧译名/改版简称未在词库精确命中（< 95）且具备 DINOv2 向量时，
-        #    将该武器 `defaultPreset` 合法原厂件（每把枪仅 6~18 件）纳入候选由视觉与原厂先验协同核验，绝不覆盖高改件强匹配。
-        if default_mod_set and q_vec is not None and top_sc_so_far < 95.0:
-            for it in mod_items_all:
-                if it.uid in default_mod_set and it.uid not in cand_text:
-                    cand_text[it.uid] = (it, 60.0)
-
-        if not cand_text:
+        shortlist, _top_sc_so_far = recall_mod_candidates(
+            db=self.db,
+            ocr_text=ocr_text,
+            mod_uids=mod_uids,
+            mod_items_all=mod_items_all,
+            weapon_tokens=weapon_tokens,
+            has_q_vec=(q_vec is not None),
+            default_mod_set=default_mod_set,
+        )
+        if not shortlist:
             return None, False
 
         # 取文本前列 + 平台/原厂候选计算跨尺寸 DINOv2 视觉相似度（0.01ms/条）
         eff_deep = deep_index if deep_index is not None else self.deep_index
-        shortlist = sorted(cand_text.values(), key=lambda p: p[1], reverse=True)[:32]
-        # 确保原厂默认件在弱文本碰撞时不被截断出 Top-32
-        if default_mod_set and top_sc_so_far < 95.0:
-            in_sl = {it.uid for it, _ in shortlist}
-            for uid_d in default_mod_set:
-                if uid_d not in in_sl and uid_d in cand_text:
-                    shortlist.append(cand_text[uid_d])
-                    in_sl.add(uid_d)
         shortlist_uids = [it.uid for it, _ in shortlist]
         vis_map = (
             eff_deep.score_any_uids_from_vec(q_vec, shortlist_uids)
@@ -1459,7 +1323,7 @@ class WeaponInspector:
         if len(mag_cands) >= 2:
             caps_present = set()
             for mc in mag_cands:
-                m_c = re.search(r"(\d{1,3})\s*(?:发|-?round)", f"{mc.name} {mc.en_name}", re.IGNORECASE)
+                m_c = MAG_CAP_RE.search(f"{mc.name} {mc.en_name}")
                 if m_c:
                     caps_present.add(int(m_c.group(1)))
             if len(caps_present) >= 2:
@@ -1497,69 +1361,16 @@ class WeaponInspector:
                     continue
                 fused = 0.30 * t_norm + 0.70 * v_sc
 
-            # 显式尺寸/型号数字一致性校验（去前导零防 TANG06T->'06' 误伤 TANGO6T->'6'，同时严惩 'Vector5"' 错配 'Vector .45 6"'！
-            # 对漏空格粘连的型号+截断小数口径如 'Rotor43.3' (实为 'Rotor43 .366TKM')，允许按小数点拆出的整数部 '43' 参与匹配）
-            ocr_nums = {(n.lstrip("0") or "0") for n in _MOD_NUM_RE.findall(ocr_text)}
-            if ocr_nums:
-                it_nums = {
-                    (n.lstrip("0") or "0")
-                    for n in _MOD_NUM_RE.findall(f"{it.short_name} {it.en_short_name} {it.name} {it.en_name}")
-                }
-                ocr_nums_expanded = set(ocr_nums)
-                for n in ocr_nums:
-                    if "." in n:
-                        head = n.split(".", 1)[0].lstrip("0") or "0"
-                        if head:
-                            ocr_nums_expanded.add(head)
-                if it_nums:
-                    if ocr_nums & it_nums:
-                        fused += 0.08
-                    elif ocr_nums_expanded & it_nums:
-                        fused += 0.04
-                    elif len(ocr_nums) == 1 and not any(float(n) >= 100.0 for n in ocr_nums):
-                        # 单一显式 1~2 位数字（如 5" vs 6"、11" vs 13"）完全不交时强惩罚；>=100 的毫米长度允许与英寸版互转
-                        fused -= 0.22
-
-            # 口径上下文加权/冲突惩罚（物理约束：.366TKM 步枪不会装 7.62x39 消音器；9x19 Vector 不会装 .45 枪管；
-            # 同时兼容塔科夫真实通用弹匣口径家族：6.8x51↔7.62x51 SR-25、.366TKM↔7.62x39 AK、.300 BLK↔5.56x45 STANAG！）
-            if weapon_calibers:
-                it_cals = _extract_calibers(f"{it.name} {it.en_name} {it.short_name}")
-                if it_cals:
-                    eff_weapon_cals = set(weapon_calibers)
-                    is_mag_mod = "弹匣" in it.name or "弹鼓" in it.name or "mag" in it.en_name.lower()
-                    if is_mag_mod:
-                        if "6.8x51" in eff_weapon_cals:
-                            eff_weapon_cals.add("7.62x51")
-                        if ".366" in eff_weapon_cals:
-                            eff_weapon_cals.add("7.62x39")
-                        if ".300" in eff_weapon_cals:
-                            eff_weapon_cals.add("5.56x45")
-                    if eff_weapon_cals & it_cals:
-                        # 同简称碰撞下（含口径的枪口 vs 无口径的护木/枪托/握把）适度收紧口径正向加分，
-                        # 防止低价口径枪口凭 +0.12 碾压 DINOv2 视觉明显领先的同简称护木/握把；口径冲突仍严惩 -0.22！
-                        fused += 0.04 if exact_short_count >= 2 else 0.12
-                    else:
-                        fused -= 0.22
-
-            # 武器平台词一致微幅加分（决胜通用简称碰撞）
-            if weapon_tokens:
-                it_low = f"{it.name} {it.en_name}".lower()
-                if any(tok in it_low for tok in weapon_tokens if len(tok) >= 3):
-                    fused += 0.04
-
-            # Tier S-3 原厂默认预设配件先验（精确决胜同简称视觉孪生配件，如 AKS-74N 6P20 0-20 / 6P21 vs 6P26，
-            # 权重 +0.07 足够打破近乎全同的视觉平局，同时绝不覆盖真实高改配件的 OCR+DINOv2 显著优势！）
-            if default_mod_set and it.uid in default_mod_set:
-                fused += 0.07
-
-            # 弹匣容量实读加权（如右下角实读 16/20 -> 精准锁定 L7AWM 20发 7,080 而非 25发 41,479！）
-            if mag_cap > 0:
-                m_c = re.search(r"(\d{1,3})\s*(?:发|-?round)", f"{it.name} {it.en_name}", re.IGNORECASE)
-                if m_c:
-                    if int(m_c.group(1)) == mag_cap:
-                        fused += 0.25
-                    else:
-                        fused -= 0.25
+            # 尺寸数字、口径约束、平台词、原厂 defaultPreset 先验与弹匣容量统一由 inspect_graph 计算
+            fused += compute_mod_graph_bonus(
+                item=it,
+                ocr_text=ocr_text,
+                weapon_calibers=weapon_calibers,
+                weapon_tokens=weapon_tokens,
+                default_mod_set=default_mod_set,
+                exact_short_count=exact_short_count,
+                mag_cap=mag_cap,
+            )
 
             scored.append((fused, v_sc, text_sc, it))
 
@@ -1573,8 +1384,8 @@ class WeaponInspector:
         if "ammo" in best_it.tags:
             return None, True
 
-        # 最低准入门槛：绝不输出低置信瞎猜配件
-        if best_fused < 0.58:
+        # 最低准入门槛：严格遵循配置 low_confidence_floor，绝不输出低置信瞎猜配件
+        if best_fused < self.low_confidence_floor:
             return None, False
         if best_t < 82.0 and best_v < 0.56:
             return None, False

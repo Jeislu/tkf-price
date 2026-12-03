@@ -210,7 +210,7 @@ def compute_risk_coverage(
     conf_err_pairs: list[tuple[float, bool]],
     checkpoints: tuple[float, ...] = (0.50, 0.70, 0.80, 0.90, 1.00),
 ) -> dict[str, Any]:
-    """计算按置信度降序截断的风险-覆盖曲线（AURC 与关键覆盖点风险）。"""
+    """计算按置信度降序截断的风险-覆盖曲线（同分桶按期望错误率均匀插值，严格排列无关）。"""
     n = len(conf_err_pairs)
     if n == 0:
         return {
@@ -218,13 +218,21 @@ def compute_risk_coverage(
             "n_tags": 0,
             "risk_at_coverage": {f"{int(c * 100)}%": 0.0 for c in checkpoints},
         }
-    ordered = sorted(conf_err_pairs, key=lambda x: x[0], reverse=True)
-    cum_err = 0
+    buckets: dict[float, list[bool]] = defaultdict(list)
+    for conf, is_err in conf_err_pairs:
+        buckets[round(float(conf), 6)].append(bool(is_err))
+    cum_err = 0.0
+    cum_k = 0
     risks: list[float] = []
-    for k, (_conf, is_err) in enumerate(ordered, 1):
-        if is_err:
-            cum_err += 1
-        risks.append(cum_err / float(k))
+    for conf_key in sorted(buckets.keys(), reverse=True):
+        grp = buckets[conf_key]
+        m = len(grp)
+        grp_err = sum(1 for e in grp if e)
+        rate = grp_err / float(m)
+        for j in range(1, m + 1):
+            risks.append((cum_err + j * rate) / float(cum_k + j))
+        cum_err += float(grp_err)
+        cum_k += m
     aurc = sum(risks) / float(n)
     at_cov: dict[str, float] = {}
     for c in checkpoints:

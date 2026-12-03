@@ -192,10 +192,44 @@ class SyntheticTarkovGenerator:
         self.small_1x1_pool: list[ItemRecord] = []
         self.short_norm_siblings: dict[tuple[str, int, int], list[ItemRecord]] = defaultdict(list)
 
-        for it in db.all_items():
+        all_items = db.all_items()
+        tradable_names = {
+            it.name for it in all_items if it.best_price > 1000 and "noFlea" not in it.tags
+        }
+        tagged_canonical_names = {
+            it.name for it in all_items if it.best_price > 0 and len(it.tags) > 0
+        }
+        tradable_en_shorts = {
+            normalize_text(it.en_short_name)
+            for it in all_items
+            if it.best_price > 1000 and it.en_short_name
+        }
+        valued_ammo_box_names = {
+            it.name for it in all_items if "ammoBox" in it.tags and it.best_price > 1000
+        }
+        for it in all_items:
             if it.width <= 0 or it.height <= 0 or it.width > 6 or it.height > 4:
                 continue
             if it.best_price <= 0 and "安全箱" not in it.name:
+                continue
+            # 与 precision_guards.is_dead_clone_candidate 三条规则 100% 对齐，杜绝死克隆体污染合成 GT
+            if not it.tags and it.name in tagged_canonical_names:
+                continue
+            if (
+                "noFlea" in it.tags
+                and "安全箱" not in it.name
+                and (
+                    ((it.best_price <= 1000 or "ammoBox" in it.tags) and it.name in tradable_names)
+                    or (it.best_price == 0 and normalize_text(it.en_short_name) in tradable_en_shorts)
+                )
+            ):
+                continue
+            if (
+                "ammoBox" in it.tags
+                and it.best_price <= 1000
+                and it.flea_price <= 0
+                and it.name in valued_ammo_box_names
+            ):
                 continue
             if not (self.icons_dir / f"{it.uid}.webp").exists():
                 continue
