@@ -324,14 +324,43 @@ class WeaponInspector:
                             gy_b = np.abs(cv2.Sobel(sub_b, cv2.CV_32F, 0, 1, ksize=3))
                             if float(np.max(np.mean(gy_b >= 18.0, axis=1))) >= 0.55:
                                 has_yolo_bottom_frame = True
-                        if not has_yolo_bottom_frame:
-                            probe_win = DetectedInspectWindow(
-                                x=cw.x, y=cw.y, w=cw.w, h=classical_y1 - cw.y,
-                                title_h=cw.title_h, source="fused", conf=cw.conf,
+                        probe_win = DetectedInspectWindow(
+                            x=cw.x, y=cw.y, w=cw.w, h=classical_y1 - cw.y,
+                            title_h=cw.title_h, source="fused", conf=cw.conf,
+                        )
+                        slots_ext = self._detect_mod_slots(bgr_frame, probe_win, cpx)
+                        upper_slots = [
+                            b for b in slots_ext if b[1] + b[3] <= yolo_y1 + 12
+                        ]
+                        lower_slots = [
+                            b
+                            for b in slots_ext
+                            if b[1] >= yolo_y1 - 8 and b[1] + b[3] > yolo_y1 + int(round(cpx * 0.25))
+                        ]
+                        # 多行武器检视窗（如 SVDS/M4A1）行间水平分隔线会触发 has_yolo_bottom_frame；
+                        # 仅当上下配件槽满足严格几何连续性（行距 0.95..1.50*cpx、>=2 列 X 轴对齐、槽体尺寸一致）
+                        # 且 yolo_y1 并非强外框底边时才外延至经典窗底，彻底杜绝单行检视窗误吞下方仓库物品！
+                        multi_row_continuous = False
+                        if upper_slots and len(lower_slots) >= 2:
+                            up_max_y = max(b[1] for b in upper_slots)
+                            lo_min_y = min(b[1] for b in lower_slots)
+                            row_dy = lo_min_y - up_max_y
+                            x_tol = max(6, int(round(cpx * 0.15)))
+                            aligned_lo = sum(
+                                1
+                                for lx, _ly, _lw, _lh in lower_slots
+                                if any(abs(lx - ux) <= x_tol for ux, _uy, _uw, _uh in upper_slots)
                             )
-                            slots_ext = self._detect_mod_slots(bgr_frame, probe_win, cpx)
-                            if any(sy + sh > yolo_y1 + int(round(cpx * 0.25)) for _, sy, _, sh in slots_ext):
-                                chosen_y1 = classical_y1
+                            up_med_sz = float(np.median([0.5 * (b[2] + b[3]) for b in upper_slots]))
+                            lo_med_sz = float(np.median([0.5 * (b[2] + b[3]) for b in lower_slots]))
+                            if (
+                                int(round(cpx * 0.95)) <= row_dy <= int(round(cpx * 1.45))
+                                and aligned_lo >= 2
+                                and abs(lo_med_sz - up_med_sz) <= 3.0
+                            ):
+                                multi_row_continuous = True
+                        if ((not has_yolo_bottom_frame) and len(lower_slots) >= 1) or multi_row_continuous:
+                            chosen_y1 = classical_y1
                     merged[matched_idx] = DetectedInspectWindow(
                         x=cw.x,
                         y=cw.y,

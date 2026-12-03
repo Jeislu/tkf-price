@@ -23,7 +23,11 @@ from tkf_price.capture.base import CaptureBackend
 from tkf_price.config import AppConfig, _runtime_app_dir, load_config
 from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
 from tkf_price.data.icon_index import IconIndex
-from tkf_price.data.model_registry import ensure_yolo_grid_model
+from tkf_price.data.model_registry import (
+    RTMDET_4CLS_SPEC,
+    ensure_rtmdet_grid_model,
+    verify_model_file,
+)
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import TarkovApiClient
 from tkf_price.overlay.renderer import PriceOverlayWindow
@@ -31,6 +35,7 @@ from tkf_price.overlay.tray import TrayController
 from tkf_price.updater import apply_hot_update, check_for_updates, relaunch_current_process
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline
+from tkf_price.vision.rtmdet_detector import RTMDET_MODEL_FILENAME, RtmDetGridDetector
 from tkf_price.vision.yolo_detector import YOLO_MODEL_FILENAME, YoloGridDetector
 
 logger = logging.getLogger(__name__)
@@ -602,6 +607,8 @@ class TarkovPriceApp(QObject):
         deep_model_path = data_dir / "models" / DINOV2_MODEL_FILENAME
         self.deep_index = DeepVisualIndex.load(deep_idx_path, deep_model_path)
         self._deep_index_mtime = deep_idx_path.stat().st_mtime if deep_idx_path.exists() else 0.0
+        rtmdet_model_path = data_dir / "models" / RTMDET_MODEL_FILENAME
+        self._rtmdet_model_mtime = rtmdet_model_path.stat().st_mtime if rtmdet_model_path.exists() else 0.0
         yolo_model_path = data_dir / "models" / YOLO_MODEL_FILENAME
         self._yolo_model_mtime = yolo_model_path.stat().st_mtime if yolo_model_path.exists() else 0.0
 
@@ -683,25 +690,58 @@ class TarkovPriceApp(QObject):
         self._schedule_next_refresh()
 
     def start(self) -> None:
-        # 后台静默预热 OCR、DINOv2 与 YOLO11n ONNX 模型（若缺失 YOLO11n 则自动补拉校验并热加载）
+        # 后台静默预热 OCR、DINOv2 与 Apache-2.0 RTMDet-tiny 四类 ONNX 模型（SHA-256 自愈校验 + 原子热替换，先热本地回退防 180s 阻塞）
         def _warm_models() -> None:
             self.pipeline.ocr.warm_up()
             self.pipeline._get_ctc_scorer()
             if self.deep_index is not None:
                 self.deep_index.warm_up()
-            if self.pipeline.yolo_detector is None:
+            # 先就地预热已存在的本地旧 YOLO，避免弱网/未发布镜像下载期间 F2 首帧冷启动卡顿
+            init_yolo = self.pipeline.yolo_detector
+            if self.pipeline.rtmdet_detector is None and init_yolo is not None:
+                init_yolo.warm_up()
+
+            models_dir = self._data_dir / "models"
+            rtm_path = models_dir / RTMDET_MODEL_FILENAME
+            cur_rtm = self.pipeline.rtmdet_detector
+            rtm_ok = False
+            if cur_rtm is not None:
+                if verify_model_file(rtm_path, RTMDET_4CLS_SPEC) and cur_rtm.warm_up():
+                    rtm_ok = True
+                else:
+                    logger.warning("本地 RTMDet-tiny 模型未通过 SHA-256 或加载校验，尝试自动修复下载")
+                    with self._reload_lock:
+                        self.pipeline.rtmdet_detector = None
+                        self._rtmdet_model_mtime = cur_rtm.model_mtime
+
+            if not rtm_ok:
                 try:
-                    downloaded = ensure_yolo_grid_model(self._data_dir / "models", timeout_sec=60.0)
-                    if downloaded is not None:
-                        cand = YoloGridDetector(downloaded)
+                    downloaded = ensure_rtmdet_grid_model(models_dir, timeout_sec=60.0)
+                    if downloaded is not None and verify_model_file(downloaded, RTMDET_4CLS_SPEC):
+                        cand = RtmDetGridDetector(downloaded)
                         if cand.warm_up():
-                            self.pipeline.yolo_detector = cand
-                            self._yolo_model_mtime = cand.model_mtime
+                            with self._reload_lock:
+                                self.pipeline.rtmdet_detector = cand
+                                self.pipeline.yolo_detector = None
+                                self._rtmdet_model_mtime = cand.model_mtime
                             self.worker.request_reset()
+                            rtm_ok = True
                 except Exception as exc:
-                    logger.warning("后台补拉 YOLO11n 模型失败（继续沿用经典网格）: %s", exc)
-            elif self.pipeline.yolo_detector is not None:
-                self.pipeline.yolo_detector.warm_up()
+                    logger.warning("后台补拉 RTMDet-tiny 四类检测模型失败（继续沿用本地回退路径）: %s", exc)
+
+            if not rtm_ok:
+                yolo_path = models_dir / YOLO_MODEL_FILENAME
+                with self._reload_lock:
+                    cur_yolo = self.pipeline.yolo_detector
+                if cur_yolo is None and yolo_path.exists():
+                    cand_y = YoloGridDetector(yolo_path)
+                    if cand_y.warm_up():
+                        with self._reload_lock:
+                            if self.pipeline.rtmdet_detector is None:
+                                self.pipeline.yolo_detector = cand_y
+                                self._yolo_model_mtime = cand_y.model_mtime
+                elif cur_yolo is not None:
+                    cur_yolo.warm_up()
 
         threading.Thread(target=_warm_models, daemon=True).start()
         self.worker_thread.start()
@@ -765,14 +805,15 @@ class TarkovPriceApp(QObject):
                         cur_dmtime = deep_path.stat().st_mtime
                         cur_mmtime = model_path.stat().st_mtime
                         old_emb = self.deep_index.embedder if self.deep_index is not None else None
-                        # 若 ONNX 模型损坏已标记失败且模型文件未更新，则不再无限重试
-                        if (
+                        # 若 ONNX 模型损坏已标记失败且模型文件未更新，则仅跳过 DINOv2 段而不中断后续检测器热加载
+                        skip_deep = (
                             old_emb is not None
                             and old_emb.init_failed
                             and abs(cur_mmtime - old_emb.model_mtime) < 1e-6
+                        )
+                        if (not skip_deep) and (
+                            (not self.deep_index.enabled) or cur_dmtime > self._deep_index_mtime + 1e-6
                         ):
-                            return
-                        if (not self.deep_index.enabled) or cur_dmtime > self._deep_index_mtime + 1e-6:
                             reuse = (
                                 old_emb
                                 if (old_emb is not None and abs(cur_mmtime - old_emb.model_mtime) < 1e-6)
@@ -799,26 +840,63 @@ class TarkovPriceApp(QObject):
                     except Exception as exc:
                         logger.warning("热加载 DINOv2 深度视觉索引失败: %s", exc)
 
+                rtmdet_path = self._data_dir / "models" / RTMDET_MODEL_FILENAME
+                if rtmdet_path.exists():
+                    try:
+                        cur_rmtime = rtmdet_path.stat().st_mtime
+                        old_rtm = self.pipeline.rtmdet_detector
+                        skip_rtm = (
+                            old_rtm is not None
+                            and old_rtm.init_failed
+                            and abs(cur_rmtime - old_rtm.model_mtime) < 1e-6
+                        )
+                        if (not skip_rtm) and (
+                            (old_rtm is None and cur_rmtime > self._rtmdet_model_mtime + 1e-6)
+                            or (old_rtm is not None and cur_rmtime > self._rtmdet_model_mtime + 1e-6)
+                            or (old_rtm is None and self._rtmdet_model_mtime <= 0.0)
+                        ):
+                            if verify_model_file(rtmdet_path, RTMDET_4CLS_SPEC):
+                                cand_rtm = RtmDetGridDetector(rtmdet_path)
+                                if cand_rtm.warm_up():
+                                    self.pipeline.rtmdet_detector = cand_rtm
+                                    self.pipeline.yolo_detector = None
+                                    self._rtmdet_model_mtime = cur_rmtime
+                                    self.worker.request_reset()
+                                    logger.info("检测到新增/更新的 Apache-2.0 RTMDet-tiny 四类检测模型并已热加载")
+                                else:
+                                    # 记录损坏文件 mtime 防止 5s 定时无限重试，且绝不覆盖有效旧实例或阻塞 YOLO 回退
+                                    self._rtmdet_model_mtime = cur_rmtime
+                            else:
+                                self._rtmdet_model_mtime = cur_rmtime
+                                logger.warning("跳过热加载未通过 SHA-256 校验的 RTMDet-tiny 模型")
+                    except Exception as exc:
+                        logger.warning("热加载 RTMDet-tiny 模型失败: %s", exc)
+
                 yolo_path = self._data_dir / "models" / YOLO_MODEL_FILENAME
-                if yolo_path.exists():
+                rtm_active = (
+                    self.pipeline.rtmdet_detector is not None
+                    and not self.pipeline.rtmdet_detector.init_failed
+                )
+                if (not rtm_active) and yolo_path.exists():
                     try:
                         cur_ymtime = yolo_path.stat().st_mtime
                         old_yolo = self.pipeline.yolo_detector
-                        if (
+                        skip_yolo = (
                             old_yolo is not None
                             and old_yolo.init_failed
                             and abs(cur_ymtime - old_yolo.model_mtime) < 1e-6
+                        )
+                        if (not skip_yolo) and (
+                            old_yolo is None or cur_ymtime > self._yolo_model_mtime + 1e-6
                         ):
-                            return
-                        if old_yolo is None or cur_ymtime > self._yolo_model_mtime + 1e-6:
                             cand_yolo = YoloGridDetector(yolo_path)
                             if cand_yolo.warm_up():
                                 self.pipeline.yolo_detector = cand_yolo
                                 self._yolo_model_mtime = cur_ymtime
                                 self.worker.request_reset()
                                 logger.info("检测到新增/更新的 YOLO11n 物品格检测模型并已热加载")
-                            elif old_yolo is None:
-                                self.pipeline.yolo_detector = cand_yolo
+                            else:
+                                self._yolo_model_mtime = cur_ymtime
                     except Exception as exc:
                         logger.warning("热加载 YOLO11n 模型失败: %s", exc)
             finally:

@@ -40,6 +40,19 @@ DINOV2_SPEC = ModelSpec(
     description="DINOv2-Small INT8 深度视觉特征模型 (~23MB)",
 )
 
+RTMDET_4CLS_SPEC = ModelSpec(
+    key="rtmdet_tiny_tarkov_4cls",
+    filename="rtmdet_tiny_tarkov_4cls.onnx",
+    sha256="6ff193154e23767df6ed9a7a075be8fdf8b2a0481a5a044d7056d3afdc47ff02",
+    min_bytes=2_000_000,
+    urls=(
+        "https://github.com/Jeislu/tkf-price/releases/download/models-v2/rtmdet_tiny_tarkov_4cls.onnx",
+        "https://ghfast.top/https://github.com/Jeislu/tkf-price/releases/download/models-v2/rtmdet_tiny_tarkov_4cls.onnx",
+        "https://gh-proxy.com/https://github.com/Jeislu/tkf-price/releases/download/models-v2/rtmdet_tiny_tarkov_4cls.onnx",
+    ),
+    description="RTMDet-tiny Apache-2.0 塔科夫四类检测模型（物品格/弹窗/检视窗/简称文本框，FP32 ~22MB）",
+)
+
 YOLO_GRID_SPEC = ModelSpec(
     key="yolo11n_tarkov_grid",
     filename="yolo11n_tarkov_grid.onnx",
@@ -50,11 +63,12 @@ YOLO_GRID_SPEC = ModelSpec(
         "https://ghfast.top/https://github.com/Jeislu/tkf-price/releases/download/models-v1/yolo11n_tarkov_grid.onnx",
         "https://gh-proxy.com/https://github.com/Jeislu/tkf-price/releases/download/models-v1/yolo11n_tarkov_grid.onnx",
     ),
-    description="YOLO11n ONNX 塔科夫物品格/弹窗/检视窗检测模型 (~10.4MB)",
+    description="[Legacy] YOLO11n ONNX 塔科夫物品格检测模型（已由 Apache-2.0 RTMDet-tiny 取代）",
 )
 
 MODEL_SPECS: dict[str, ModelSpec] = {
     DINOV2_SPEC.key: DINOV2_SPEC,
+    RTMDET_4CLS_SPEC.key: RTMDET_4CLS_SPEC,
     YOLO_GRID_SPEC.key: YOLO_GRID_SPEC,
 }
 
@@ -110,7 +124,8 @@ def ensure_model(
             logger.info("正在下载 %s: %s", spec.description, url)
             digest = hashlib.sha256()
             written = 0
-            with httpx.Client(headers=headers, follow_redirects=True, timeout=timeout_sec) as client:
+            timeout_cfg = httpx.Timeout(timeout_sec, connect=min(10.0, float(timeout_sec)))
+            with httpx.Client(headers=headers, follow_redirects=True, timeout=timeout_cfg) as client:
                 with client.stream("GET", url) as resp:
                     resp.raise_for_status()
                     with tmp_path.open("wb") as fh:
@@ -143,6 +158,16 @@ def ensure_model(
                     pass
 
     if had_existing_size_ok and model_path.exists():
+        if spec.sha256 and not verify_model_file(model_path, spec):
+            logger.warning(
+                "本地模型 %s 未通过 SHA-256 完整性校验且镜像不可达，拒绝加载并隔离损坏文件",
+                model_path.name,
+            )
+            try:
+                model_path.unlink()
+            except OSError:
+                pass
+            return None
         logger.warning("离线无法更新 %s，暂时沿用本地已有文件", model_path.name)
         return model_path
     logger.warning("未能下载 %s，将自动降级运行", spec.key)
@@ -154,6 +179,11 @@ def ensure_dinov2_model(models_dir: Path, timeout_sec: float = 120.0) -> Path | 
     return ensure_model(DINOV2_SPEC, models_dir, timeout_sec=timeout_sec)
 
 
+def ensure_rtmdet_grid_model(models_dir: Path, timeout_sec: float = 120.0) -> Path | None:
+    """确保本地存在通过 SHA-256 校验的 Apache-2.0 RTMDet-tiny 四类检测 ONNX 模型。"""
+    return ensure_model(RTMDET_4CLS_SPEC, models_dir, timeout_sec=timeout_sec)
+
+
 def ensure_yolo_grid_model(models_dir: Path, timeout_sec: float = 120.0) -> Path | None:
-    """确保本地存在通过 SHA-256 校验的 YOLO11n 塔科夫物品格 ONNX 检测模型。"""
+    """[Legacy] 兼容旧版调用入口；新安装请优先使用 `ensure_rtmdet_grid_model`。"""
     return ensure_model(YOLO_GRID_SPEC, models_dir, timeout_sec=timeout_sec)

@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import threading
+import time
 from typing import Any
 
 import cv2
@@ -493,6 +494,290 @@ class OcrEngine:
                 # Stage 3 DBNet 使用独立裁剪框与前向通道，严禁将 Stage 1 的旧 CTC 概率矩阵错配给 det_text！
                 return det_text, det_conf, None
         return best_text, best_conf, best_probs
+
+    @staticmethod
+    def _crop_direct_shortname_tight(
+        bgr_frame: np.ndarray,
+        sn_box: tuple[int, int, int, int],
+        cell_box: tuple[int, int, int, int] | None = None,
+    ) -> np.ndarray | None:
+        """基于检测器 `shortname_text` 紧框提取父格内防切字、防右边框串味与防金边污染的紧凑裁剪图。"""
+        fh, fw = bgr_frame.shape[:2]
+        sx, sy, sw, sh = sn_box
+        if sw < 5 or sh < 5:
+            return None
+        # 左侧留足 0.25*h (>=3px) 防首汉字偏旁切字，右侧紧贴父格内侧 [cx+1, cx+cw]（半开格 x+cw-1 保留末字，不碰外框线）；
+        # 绝不向下钳制 y0 切掉检测框顶部的字头笔画（如 snapped 格顶偏下 1~2px 时保护 'F-1短' 顶部）！
+        pad_left = max(3, int(round(sh * 0.25)))
+        pad_right = max(2, int(round(sh * 0.16)))
+        pad_y = max(1, int(round(sh * 0.14)))
+        x0 = max(0, sx - pad_left)
+        y0 = max(0, sy - pad_y)
+        x1 = min(fw, sx + sw + pad_right)
+        y1 = min(fh, sy + sh + pad_y)
+
+        if cell_box is not None:
+            cx, cy, cw, ch = cell_box
+            if cw >= 12 and ch >= 12:
+                if sx >= cx + 1:
+                    x0 = max(x0, max(0, cx + 1))
+                x1 = min(x1, min(fw, cx + cw))
+                y1 = min(y1, min(fh, cy + ch - 1))
+                # 单列窄格左扩时避开左上角快捷栏白/灰数字方框（4~9, 0）
+                is_single_col = cw <= max(92, int(round(ch * 1.18)))
+                if is_single_col and x0 < cx + int(round(cw * 0.28)):
+                    bw = min(cw // 2, max(10, int(round(cw * 0.28))))
+                    bh = min(ch, max(10, int(round(max(cw, ch) * 0.26))))
+                    if bw >= 8 and bh >= 8:
+                        corner = bgr_frame[
+                            max(0, cy + 1) : min(fh, cy + 1 + bh),
+                            max(0, cx + 1) : min(fw, cx + 1 + bw),
+                        ]
+                        if corner.size > 0:
+                            hsv_c = cv2.cvtColor(corner, cv2.COLOR_BGR2HSV)
+                            bright_box = (hsv_c[:, :, 2] >= 145) & (hsv_c[:, :, 1] <= 55)
+                            if float(np.mean(bright_box)) >= 0.35:
+                                cols_b = np.where(np.mean(bright_box, axis=0) >= 0.30)[0]
+                                cut_x = int(cols_b[-1]) + 3 if cols_b.size else bw + 1
+                                x0 = max(x0, min(x1 - 6, cx + cut_x))
+
+        if x1 - x0 < 6 or y1 - y0 < 5:
+            return None
+        tight = bgr_frame[y0:y1, x0:x1]
+        if tight.size == 0:
+            return None
+
+        # 屏蔽紧贴左右 1~2px 的已投保橙金色内边框，避免在白字旁形成竖杠 `|`/`]` 噪符（白/灰字 R-B ≈ 0 不受影响）
+        tw = tight.shape[1]
+        if tw >= 10:
+            rb_diff = tight[:, :, 2].astype(np.int16) - tight[:, :, 0].astype(np.int16)
+            col_rb = rb_diff.mean(axis=0)
+            need_copy = False
+            mask_cols: list[int] = []
+            for c_idx in (0, 1, tw - 2, tw - 1):
+                if float(col_rb[c_idx]) > 65.0:
+                    mask_cols.append(c_idx)
+                    need_copy = True
+            if need_copy:
+                tight = tight.copy()
+                for c_idx in mask_cols:
+                    tight[:, c_idx] = (16, 18, 21)
+
+        gray_t = cv2.cvtColor(tight, cv2.COLOR_BGR2GRAY)
+        if int(np.count_nonzero(gray_t > 105)) < 4:
+            return None
+        return tight
+
+    def read_short_name_from_box(
+        self,
+        bgr_frame: np.ndarray,
+        sn_box: tuple[int, int, int, int],
+        *,
+        allow_inv_pass: bool = True,
+        cell_box: tuple[int, int, int, int] | None = None,
+    ) -> tuple[str, float]:
+        """Step 4B-5：将检测器直接给出的 `shortname_text` 紧框直喂 rec-only（跳过 DBNet）。"""
+        txt, conf, probs = self.read_short_name_from_box_with_probs(
+            bgr_frame, sn_box, allow_inv_pass=allow_inv_pass, cell_box=cell_box
+        )
+        self._tls.last_rec_probs = probs
+        return txt, conf
+
+    def read_short_name_from_box_with_probs(
+        self,
+        bgr_frame: np.ndarray,
+        sn_box: tuple[int, int, int, int],
+        *,
+        allow_inv_pass: bool = True,
+        cell_box: tuple[int, int, int, int] | None = None,
+    ) -> tuple[str, float, np.ndarray | None]:
+        """Step 4B-5：对 `shortname_text` 紧框直跑 rec-only 并同步输出 `(T, V)` CTC 概率矩阵。"""
+        if not self.enabled or bgr_frame is None or bgr_frame.size == 0:
+            return "", 0.0, None
+        tight = self._crop_direct_shortname_tight(bgr_frame, sn_box, cell_box=cell_box)
+        if tight is None:
+            return "", 0.0, None
+
+        scale = 36.0 / float(tight.shape[0])
+        new_w = max(24, min(320, int(round(tight.shape[1] * scale))))
+        up = cv2.resize(tight, (new_w, 36), interpolation=cv2.INTER_CUBIC)
+        padded = cv2.copyMakeBorder(up, 4, 4, 8, 8, cv2.BORDER_CONSTANT, value=(16, 18, 21))
+
+        best_text, best_conf, best_probs = self._run_rec_only_with_probs(padded)
+        best_text = self._fix_shortname_typos(best_text)
+
+        def _is_clean(txt: str, c: float, min_c: float) -> bool:
+            if not txt or c < min_c:
+                return False
+            alnum_cjk = sum(1 for ch in txt if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff"))
+            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in txt)
+            return alnum_cjk >= (1 if has_cjk else 2) and (alnum_cjk / max(1, len(txt))) >= 0.70
+
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in best_text)
+        pass1_thr = 0.84 if (not has_cjk and len(best_text) <= 3) else 0.74
+        if _is_clean(best_text, best_conf, pass1_thr) or (not allow_inv_pass):
+            return best_text, best_conf, best_probs
+
+        # 轻量化白底黑字增强二轮 rec-only（仍零 DBNet，同步返回对应 CTC 概率矩阵）
+        up_hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
+        white_bin = ((up_hsv[:, :, 2] > 125) & (up_hsv[:, :, 1] < 100)).astype(np.uint8) * 255
+        inv_bgr = cv2.cvtColor(255 - white_bin, cv2.COLOR_GRAY2BGR)
+        inv_pad = cv2.copyMakeBorder(
+            inv_bgr, 4, 4, 8, 8, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+        )
+        text2, conf2, probs2 = self._run_rec_only_with_probs(inv_pad)
+        text2 = self._fix_shortname_typos(text2)
+        if conf2 > best_conf + 0.03:
+            best_text, best_conf, best_probs = text2, conf2, probs2
+        return best_text, best_conf, best_probs
+
+    def read_short_names_from_boxes_batch_with_probs(
+        self,
+        bgr_frame: np.ndarray,
+        sn_boxes: list[tuple[int, int, int, int]],
+        *,
+        allow_inv_pass: bool = True,
+        batch_size: int = 8,
+        cell_boxes: list[tuple[int, int, int, int] | None] | None = None,
+        deadline_ts: float | None = None,
+    ) -> list[tuple[str, float, np.ndarray | None]]:
+        """Step 4B-5：对整帧 `shortname_text` 紧框按宽高比分组批量跑 rec-only（提速 ~1.37×，零文本漂移，同步返回 CTC 矩阵与硬预算截止）。"""
+        n = len(sn_boxes)
+        if n == 0:
+            return []
+        if not self.enabled or bgr_frame is None or bgr_frame.size == 0:
+            return [("", 0.0, None)] * n
+
+        engine = self._ensure_loaded()
+        trec = getattr(engine, "text_rec", None) if (engine is not None and self._is_v3_api) else None
+        if (
+            trec is None
+            or not hasattr(trec, "resize_norm_img")
+            or not hasattr(trec, "session")
+            or not hasattr(trec, "postprocess_op")
+        ):
+            out_fb: list[tuple[str, float, np.ndarray | None]] = []
+            for idx, box in enumerate(sn_boxes):
+                if deadline_ts is not None and time.perf_counter() >= deadline_ts:
+                    out_fb.extend([("", 0.0, None)] * (n - idx))
+                    break
+                cbox = cell_boxes[idx] if (cell_boxes is not None and idx < len(cell_boxes)) else None
+                try:
+                    out_fb.append(
+                        self.read_short_name_from_box_with_probs(
+                            bgr_frame, box, allow_inv_pass=allow_inv_pass, cell_box=cbox
+                        )
+                    )
+                except TypeError:
+                    out_fb.append(
+                        self.read_short_name_from_box_with_probs(
+                            bgr_frame, box, allow_inv_pass=allow_inv_pass
+                        )
+                    )
+            return out_fb
+
+        out: list[tuple[str, float, np.ndarray | None]] = [("", 0.0, None)] * n
+        up_imgs: dict[int, np.ndarray] = {}
+        padded_imgs: dict[int, np.ndarray] = {}
+        for idx, snb in enumerate(sn_boxes):
+            cbox = cell_boxes[idx] if (cell_boxes is not None and idx < len(cell_boxes)) else None
+            tight = self._crop_direct_shortname_tight(bgr_frame, snb, cell_box=cbox)
+            if tight is None:
+                continue
+            scale = 36.0 / float(tight.shape[0])
+            new_w = max(24, min(320, int(round(tight.shape[1] * scale))))
+            up = cv2.resize(tight, (new_w, 36), interpolation=cv2.INTER_CUBIC)
+            padded = cv2.copyMakeBorder(up, 4, 4, 8, 8, cv2.BORDER_CONSTANT, value=(16, 18, 21))
+            up_imgs[idx] = up
+            padded_imgs[idx] = padded
+
+        if not padded_imgs:
+            return out
+
+        bsz = max(1, int(batch_size))
+        _, rec_h, rec_w = trec.rec_image_shape[:3]
+        base_wh = rec_w / float(max(1, rec_h))
+
+        def _run_batch(imgs_map: dict[int, np.ndarray]) -> dict[int, tuple[str, float, np.ndarray | None]]:
+            order = sorted(
+                imgs_map.keys(),
+                key=lambda k: imgs_map[k].shape[1] / float(max(1, imgs_map[k].shape[0])),
+            )
+            res_map: dict[int, tuple[str, float, np.ndarray | None]] = {}
+            for start in range(0, len(order), bsz):
+                if deadline_ts is not None and time.perf_counter() >= deadline_ts:
+                    break
+                chunk = order[start : start + bsz]
+                whs = [
+                    imgs_map[k].shape[1] / float(max(1, imgs_map[k].shape[0])) for k in chunk
+                ]
+                max_wh = max(base_wh, max(whs))
+                batch = np.stack(
+                    [trec.resize_norm_img(imgs_map[k], max_wh) for k in chunk], axis=0
+                ).astype(np.float32)
+                try:
+                    with self._infer_lock:
+                        preds = trec.session(batch)
+                    line_results, _ = trec.postprocess_op(
+                        preds,
+                        False,
+                        wh_ratio_list=whs,
+                        max_wh_ratio=max_wh,
+                    )
+                    for j, k in enumerate(chunk):
+                        probs_j = (
+                            np.asarray(preds[j], dtype=np.float32)
+                            if preds is not None and j < len(preds)
+                            else None
+                        )
+                        if line_results and j < len(line_results):
+                            txt_j, sc_j = line_results[j]
+                            res_map[k] = (
+                                self._fix_shortname_typos(str(txt_j).strip()),
+                                float(sc_j),
+                                probs_j,
+                            )
+                        else:
+                            res_map[k] = ("", 0.0, probs_j)
+                except Exception as exc:
+                    logger.debug("批量 rec-only 推理回退单条路径: %s", exc)
+                    for k in chunk:
+                        t_s, c_s, p_s = self._run_rec_only_with_probs(imgs_map[k])
+                        res_map[k] = (self._fix_shortname_typos(t_s), c_s, p_s)
+            return res_map
+
+        def _is_clean(txt: str, c: float, min_c: float) -> bool:
+            if not txt or c < min_c:
+                return False
+            alnum_cjk = sum(1 for ch in txt if ch.isalnum() or ("\u4e00" <= ch <= "\u9fff"))
+            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in txt)
+            return alnum_cjk >= (1 if has_cjk else 2) and (alnum_cjk / max(1, len(txt))) >= 0.70
+
+        pass1 = _run_batch(padded_imgs)
+        inv_imgs: dict[int, np.ndarray] = {}
+        for idx, (txt, conf, probs) in pass1.items():
+            out[idx] = (txt, conf, probs)
+            if not allow_inv_pass:
+                continue
+            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in txt)
+            pass1_thr = 0.84 if (not has_cjk and len(txt) <= 3) else 0.74
+            if not _is_clean(txt, conf, pass1_thr):
+                up = up_imgs[idx]
+                up_hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
+                white_bin = (
+                    ((up_hsv[:, :, 2] > 125) & (up_hsv[:, :, 1] < 100)).astype(np.uint8) * 255
+                )
+                inv_bgr = cv2.cvtColor(255 - white_bin, cv2.COLOR_GRAY2BGR)
+                inv_imgs[idx] = cv2.copyMakeBorder(
+                    inv_bgr, 4, 4, 8, 8, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+                )
+
+        if inv_imgs and (deadline_ts is None or time.perf_counter() < deadline_ts):
+            pass2 = _run_batch(inv_imgs)
+            for idx, (txt2, conf2, probs2) in pass2.items():
+                if conf2 > out[idx][1] + 0.03:
+                    out[idx] = (txt2, conf2, probs2)
+        return out
 
     def read_short_name_precise(
         self,

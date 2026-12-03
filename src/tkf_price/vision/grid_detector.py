@@ -12,6 +12,7 @@ import numpy as np
 from tkf_price.models import GridCellBox
 
 if TYPE_CHECKING:
+    from tkf_price.vision.rtmdet_detector import RtmDetDetectionResult
     from tkf_price.vision.yolo_detector import YoloDetectionResult
 
 # 专注 1080p（~63px）与 2K（~84px）两个主流分辨率，锁定物理单格范围 [56, 96] 提升格距锁定精度
@@ -2176,3 +2177,636 @@ class GridDetector:
 
         deduped = self._deduplicate_boxes(final_boxes)
         return GridDetectionOutput(cell_px=cpx, regions=classical_out.regions, items=deduped)
+
+    def snap_from_detector(
+        self,
+        bgr_frame: np.ndarray,
+        det_out: RtmDetDetectionResult,
+    ) -> GridDetectionOutput:
+        """Step 4B-5 轻量级热路径（~5–8ms）：直接由 Apache-2.0 四类检测器构建亚像素精吸附网格，彻底退役 163ms 经典全屏检测。"""
+        if bgr_frame is None or bgr_frame.size == 0:
+            return GridDetectionOutput(cell_px=63.0, regions=[], items=[])
+
+        fh, fw = bgr_frame.shape[:2]
+        preset_cell = parse_resolution_expected_cell(self.resolution_preset)
+        ref_h = float(np.clip(fh * BASE_CELL_RATIO, MIN_CELL_PX, MAX_CELL_PX))
+        ref_min = float(np.clip(min(fw / 1920.0, fh / 1080.0) * 63.0, MIN_CELL_PX, MAX_CELL_PX))
+        valid_inspects_pre = [
+            ib
+            for ib in det_out.inspects
+            if ib.conf >= 0.50
+            and ib.w >= int(round(min(ref_h, ref_min) * 5.0))
+            and ib.h >= int(round(min(ref_h, ref_min) * 4.5))
+        ]
+        if self.cell_px_override >= MIN_CELL_PX:
+            cpx = float(np.clip(self.cell_px_override, MIN_CELL_PX, MAX_CELL_PX))
+        elif preset_cell is not None:
+            cpx = float(preset_cell)
+        else:
+            aspect = fw / max(1.0, float(fh))
+            is_known_std = (1.25 <= aspect <= 1.90) and any(
+                abs(fh - std_h) <= 12 for std_h in (1080, 1200, 1440, 1600)
+            )
+            single_sides: list[float] = []
+            sq_sides: list[float] = []
+            # 双锚点范围覆盖 16:10 (1920x1200/2560x1600 按宽缩放) 与拉伸 4:3/16:10 (1440x1080/2304x1440 按高缩放)
+            lo_s = min(ref_h, ref_min) * 0.84
+            hi_s = max(ref_h, ref_min) * 1.16
+            for ib in det_out.items:
+                if ib.conf < 0.45:
+                    continue
+                # 排除检视窗内部 1×1 配件槽（比主仓库单格略宽 3–4px），防止拉偏全局 cell_px
+                ib_area = max(1, ib.w * ib.h)
+                if any(
+                    max(0, min(ib.x + ib.w, iv.x + iv.w) - max(ib.x, iv.x))
+                    * max(0, min(ib.y + ib.h, iv.y + iv.h) - max(ib.y, iv.y))
+                    / float(ib_area)
+                    >= 0.15
+                    for iv in valid_inspects_pre
+                ):
+                    continue
+                if lo_s <= ib.w <= hi_s:
+                    single_sides.append(float(ib.w))
+                if lo_s <= ib.h <= hi_s:
+                    single_sides.append(float(ib.h))
+                if (
+                    ib.conf >= 0.55
+                    and MIN_CELL_PX <= ib.w <= MAX_CELL_PX
+                    and MIN_CELL_PX <= ib.h <= MAX_CELL_PX
+                    and 0.86 <= (ib.w / float(max(1, ib.h))) <= 1.16
+                ):
+                    sq_sides.append(0.5 * (float(ib.w) + float(ib.h)))
+            if len(single_sides) >= 6:
+                med_s = float(np.median(single_sides))
+                chosen_ref = (
+                    ref_h
+                    if abs(med_s - ref_h) <= abs(med_s - ref_min)
+                    else ref_min
+                )
+                # 塔科夫物品格外框含两侧 1px 边框（N*cpx + 1，如 1080p 单格 64px 对应 cpx=63.0）
+                if abs((med_s - 1.0) - chosen_ref) < abs(med_s - chosen_ref):
+                    med_s -= 1.0
+                tol_cpx = 2.0 if is_known_std else 3.0
+                cpx = float(np.clip(med_s, chosen_ref - tol_cpx, chosen_ref + tol_cpx))
+            elif (not is_known_std) and len(sq_sides) >= 6:
+                cpx = float(np.clip(float(np.median(sq_sides)) - 1.0, MIN_CELL_PX, MAX_CELL_PX))
+            else:
+                cpx = ref_h
+
+        if not det_out.items:
+            return GridDetectionOutput(cell_px=cpx, regions=[], items=[])
+
+        # 塔科夫固定 UI 禁区（与经典检测器一致）
+        top_nav_y = int(round(fh * 0.048)) if fh >= 700 else 0
+        quickbar_y = int(round(fh * 0.885)) if fh >= 700 else fh
+        footer_y = int(round(fh * 0.915)) if fh >= 700 else fh
+        qb_x_min = 0.18 * fw if (fw / max(1, fh)) < 1.50 else 0.22 * fw
+        qb_x_max = 0.84 * fw if (fw / max(1, fh)) < 1.50 else 0.72 * fw
+        status_hud_y = int(round(fh * 0.815)) if fh >= 700 else fh
+        status_hud_x = int(round(fw * 0.34)) if fw >= 1000 else 0
+
+        valid_inspects = [
+            ib
+            for ib in det_out.inspects
+            if ib.conf >= 0.55 and ib.w >= int(round(cpx * 5.0)) and ib.h >= int(round(cpx * 4.5))
+        ]
+        valid_popups = [
+            pb
+            for pb in det_out.popups
+            if pb.conf >= 0.48 and pb.w >= int(round(cpx * 2.0)) and pb.h >= int(round(cpx * 2.0))
+        ]
+
+        def _inter_area(ax: int, ay: int, aw: int, ah: int, bx: int, by: int, bw: int, bh: int) -> int:
+            ix0 = max(ax, bx)
+            iy0 = max(ay, by)
+            ix1 = min(ax + aw, bx + bw)
+            iy1 = min(ay + ah, by + bh)
+            return max(0, ix1 - ix0) * max(0, iy1 - iy0)
+
+        def _in_inspect(x: int, y: int, w: int, h: int) -> bool:
+            area = max(1, w * h)
+            return any(
+                _inter_area(x, y, w, h, ib.x, ib.y, ib.w, ib.h) / area >= 0.15
+                for ib in valid_inspects
+            )
+
+        def _in_popup_layer(x: int, y: int, w: int, h: int) -> int:
+            area = float(max(1, w * h))
+            return 1 if any(
+                _inter_area(x, y, w, h, pb.x, pb.y, pb.w, pb.h) / area >= 0.65
+                for pb in valid_popups
+            ) else 0
+
+        gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+        shortnames = det_out.shortnames
+
+        def _has_top_shortname(x0: int, y0: int, w: int, h: int) -> bool:
+            top_lim = y0 + min(h, max(24.0, cpx * 0.50))
+            for sb in shortnames:
+                if sb.conf < 0.38:
+                    continue
+                cy = sb.y + sb.h * 0.5
+                if cy < y0 - 2 or cy > top_lim:
+                    continue
+                inter = _inter_area(x0, y0, w, h, sb.x, sb.y, sb.w, sb.h)
+                if inter / float(max(1, sb.w * sb.h)) >= 0.62:
+                    return True
+            return False
+
+        def _score_neutral_axis(
+            band_bgr: np.ndarray,
+            is_start: bool,
+        ) -> np.ndarray:
+            """对 1D 轴带计算中性灰外框脊线分：剔除亮白滚动条 (>142) 与内缩 2px 投保金边 (chroma>30)，并救回金边外侧真实 1px 灰线。"""
+            # band_bgr: (L+2, 3) float32 均值 (B, G, R)
+            b_m = band_bgr[:, 0]
+            g_m = band_bgr[:, 1]
+            r_m = band_bgr[:, 2]
+            gray_m = 0.114 * b_m + 0.587 * g_m + 0.299 * r_m
+            chroma = np.maximum(np.maximum(b_m, g_m), r_m) - np.minimum(np.minimum(b_m, g_m), r_m)
+            is_gold = (chroma > 30.0) & (r_m > g_m + 8.0) & (g_m > b_m + 8.0)
+
+            mid_gray = gray_m[1:-1]
+            mid_chroma = chroma[1:-1]
+            ridge = mid_gray - 0.5 * (gray_m[:-2] + gray_m[2:])
+
+            # 若真实 1px 灰线内侧紧邻亮金投保框，拉普拉斯脊会被金边抵消；用外侧单边阶跃救回真实外框
+            inward_gold = is_gold[2:] if is_start else is_gold[:-2]
+            outward_step = (mid_gray - gray_m[:-2]) if is_start else (mid_gray - gray_m[2:])
+            rescued = np.where(inward_gold, np.maximum(ridge, 0.85 * outward_step), ridge)
+
+            is_neutral = (mid_gray <= 142.0) & (mid_chroma <= 30.0)
+            return np.where(is_neutral, rescued, -1e6)
+
+        def _snap_axis_joint(
+            p0: int,
+            p1: int,
+            limit: int,
+            radius: int,
+            get_band_bgr,
+            enforce_span: bool,
+        ) -> tuple[int, int]:
+            """双边联合 1D 吸附：优先锁住匹配 N*cpx 步长的中性灰外框对，杜绝 63px -> 59~61px 内缩截字！"""
+            lo0, hi0 = max(1, p0 - radius), min(limit - 2, p0 + radius)
+            lo1, hi1 = max(1, p1 - radius), min(limit - 2, p1 + radius)
+            if hi0 < lo0 or hi1 < lo1:
+                return p0, p1
+            sc0 = _score_neutral_axis(get_band_bgr(lo0 - 1, hi0 + 2), is_start=True)
+            sc1 = _score_neutral_axis(get_band_bgr(lo1 - 1, hi1 + 2), is_start=False)
+
+            cands0: list[tuple[int, float]] = [(p0, 0.0)]
+            for idx in np.where(sc0 >= 8.0)[0]:
+                cands0.append((lo0 + int(idx), float(sc0[int(idx)])))
+            cands1: list[tuple[int, float]] = [(p1, 0.0)]
+            for idx in np.where(sc1 >= 8.0)[0]:
+                cands1.append((lo1 + int(idx), float(sc1[int(idx)])))
+
+            raw_span = float(p1 - p0)
+            exp_cells = max(1, int(round(raw_span / cpx)))
+            exp_span = float(exp_cells) * cpx
+            raw_err = abs(raw_span - exp_span)
+            use_span = enforce_span and raw_err <= cpx * 0.28
+
+            best_pair = (p0, p1)
+            best_obj = -1e9
+            for q0, s0 in cands0:
+                for q1, s1 in cands1:
+                    span = float(q1 - q0)
+                    if span < 20.0:
+                        continue
+                    if use_span:
+                        # 禁止在原框已贴合 N*cpx 时把物品框向内缩水超过 1.5px（彻底消除 59~61px 缩框）
+                        if span < exp_span - 1.5 and span < raw_span - 1.0:
+                            continue
+                        err_px = abs(span - exp_span)
+                        obj = s0 + s1 - 14.0 * err_px
+                    else:
+                        obj = s0 + s1
+                    if obj > best_obj:
+                        best_obj = obj
+                        best_pair = (q0, q1)
+            return best_pair
+
+        def _snap_edge_1d(
+            x0: int, y0: int, x1: int, y1: int, radius: int = 4, enforce_h_span: bool = True
+        ) -> tuple[int, int, int, int]:
+            """~0.03ms/框轻量 BGR 中性灰双边联合吸附：免疫亮白滚动条与内缩金边，保持亚像素 N*cpx 对齐。"""
+            dx = max(4, (x1 - x0) // 6)
+            dy = max(4, (y1 - y0) // 6)
+            sx0, sx1 = min(x1 - 1, x0 + dx), max(x0 + 1, x1 - dx)
+            sy0, sy1 = min(y1 - 1, y0 + dy), max(y0 + 1, y1 - dy)
+
+            nx0, ny0, nx1, ny1 = x0, y0, x1, y1
+            if sx1 - sx0 >= 8:
+                ny0, ny1 = _snap_axis_joint(
+                    y0,
+                    y1,
+                    fh,
+                    radius,
+                    lambda a, b: bgr_frame[a:b, sx0:sx1].mean(axis=1, dtype=np.float32),
+                    enforce_span=enforce_h_span,
+                )
+            if sy1 - sy0 >= 8:
+                nx0, nx1 = _snap_axis_joint(
+                    x0,
+                    x1,
+                    fw,
+                    radius,
+                    lambda a, b: bgr_frame[sy0:sy1, a:b].mean(axis=0, dtype=np.float32),
+                    enforce_span=True,
+                )
+            if nx1 - nx0 >= 20 and ny1 - ny0 >= 20:
+                return nx0, ny0, nx1, ny1
+            return x0, y0, x1, y1
+
+        scroll_top_lim = max(top_nav_y + int(round(cpx * 0.35)), int(fh * 0.082))
+        scroll_bot_lim = int(fh * 0.86)
+
+        def _grid_dims(
+            bw_i: int,
+            bh_i: int,
+            x0_i: int = -1,
+            y0_i: int = -1,
+            y1_i: int = -1,
+            det_conf: float = 0.0,
+        ) -> tuple[int, int, float, float, bool]:
+            # 半开网格区间 [x0, x1) 与经典 GridDetector / IconIndex 完全像素对齐（N 格宽即 N*cpx）
+            eff_w = max(1.0, float(bw_i))
+            eff_h = max(1.0, float(bh_i))
+            cols_f = eff_w / cpx
+            rows_f = eff_h / cpx
+            cols_i = int(round(cols_f))
+            xc_i = (x0_i + bw_i * 0.5) if x0_i >= 0 else fw * 0.5
+            # 严格收紧顶/底滚动边界范围（排除左侧独立装备栏），且仅当真有高度截短时才置 is_clip，
+            # 绝不放行完整顶/底行的纵向越界合并框绕过 Pass 2 裁齐！
+            at_scroll_edge = (
+                det_conf >= 0.65
+                and xc_i >= fw * 0.26
+                and y0_i >= 0
+                and y1_i >= 0
+                and (y0_i <= scroll_top_lim or y1_i >= scroll_bot_lim)
+            )
+            single_clipped = 0.40 <= rows_f < 0.78
+            rows_i = 1 if single_clipped else max(1, int(round(rows_f)))
+            err_w_f = abs(eff_w - cols_i * cpx) / cpx
+            err_h_f = abs(eff_h - rows_i * cpx) / cpx
+            is_clip = single_clipped or (
+                at_scroll_edge and 0.40 <= rows_f <= 4.75 and (rows_f < 0.82 or err_h_f > 0.18)
+            )
+            return cols_i, rows_i, err_w_f, err_h_f, is_clip
+
+        def _validate_and_pack(
+            det_conf: float, x0: int, y0: int, x1: int, y1: int
+        ) -> tuple[int, float, GridCellBox] | None:
+            bw_i = x1 - x0
+            bh_i = y1 - y0
+            if bw_i < 24 or bh_i < 24:
+                return None
+            if _in_inspect(x0, y0, bw_i, bh_i):
+                return None
+            cols_i, rows_i, err_w_f, err_h_f, is_clip = _grid_dims(
+                bw_i, bh_i, x0_i=x0, y0_i=y0, y1_i=y1, det_conf=det_conf
+            )
+            if not (1 <= cols_i <= 10 and 1 <= rows_i <= 7):
+                return None
+            if min(cols_i, rows_i) > 5 or (min(cols_i, rows_i) > 2 and max(cols_i, rows_i) > 7):
+                return None
+            max_err = 0.24 if (cols_i == 1 and rows_i == 1) else 0.28
+            if err_w_f > max_err or ((not is_clip) and err_h_f > max_err):
+                return None
+
+            crop = bgr_frame[y0:y1, x0:x1]
+            ch, cw = crop.shape[:2]
+            gray_c = gray[y0:y1, x0:x1]
+            margin = max(4, int(round(min(cw, ch) * 0.14)))
+            inner_g = gray_c[
+                margin : max(margin + 4, ch - margin), margin : max(margin + 4, cw - margin)
+            ]
+            if inner_g.size < 16:
+                return None
+            has_sn = _has_top_shortname(x0, y0, bw_i, bh_i)
+            xc_box = x0 + bw_i * 0.5
+            # 角色左侧独立装备栏（带 `[>]` 空槽图标）严格位于屏幕最左 26% 以内；中部胸挂/背包（0.30..0.48）绝不按空装备槽强杀暗色黑枪/握把！
+            is_left_equip_area = xc_box < fw * 0.26
+            if (not has_sn) or is_left_equip_area:
+                tr_h = max(8, min(ch // 2, int(round(cpx * 0.26))))
+                tr_g = gray_c[2:tr_h, int(cw * 0.25) : max(int(cw * 0.25) + 4, cw - 2)]
+                if (not has_sn) and self._is_empty_cell(inner_g, tr_g):
+                    return None
+                inner_bgr = crop[
+                    margin : max(margin + 4, ch - margin), margin : max(margin + 4, cw - margin)
+                ]
+                inner_v = cv2.cvtColor(inner_bgr, cv2.COLOR_BGR2HSV)[:, :, 2]
+                v_floor = 65.0 if is_left_equip_area else 40.0
+                if float(np.percentile(inner_v, 95)) < v_floor:
+                    return None
+
+            in_popup = _in_popup_layer(x0, y0, bw_i, bh_i)
+            return (
+                in_popup,
+                det_conf,
+                GridCellBox(x=x0, y=y0, w=bw_i, h=bh_i, cols=cols_i, rows=rows_i),
+            )
+
+        wider_r = max(7, int(round(cpx * 0.14)))
+        cand_boxes: list[tuple[int, float, GridCellBox]] = []
+        bleed_candidates: list[tuple[int, float, int, int, int, int]] = []
+        for det_b in det_out.items:
+            if det_b.conf < 0.40:
+                continue
+            xc = det_b.x + det_b.w * 0.5
+            yc = det_b.y + det_b.h * 0.5
+            if yc < top_nav_y or yc > footer_y:
+                continue
+            if yc >= quickbar_y and qb_x_min <= xc <= qb_x_max:
+                continue
+            if yc >= status_hud_y and xc <= status_hud_x:
+                continue
+            if _in_inspect(det_b.x, det_b.y, det_b.w, det_b.h):
+                continue
+
+            x0 = max(0, det_b.x)
+            y0 = max(0, det_b.y)
+            x1 = min(fw, det_b.x + det_b.w)
+            y1 = min(fh, det_b.y + det_b.h)
+            if x1 - x0 < 24 or y1 - y0 < 24:
+                continue
+
+            _, _, _, _, pre_clip = _grid_dims(
+                x1 - x0, y1 - y0, x0_i=x0, y0_i=y0, y1_i=y1, det_conf=det_b.conf
+            )
+            x0, y0, x1, y1 = _snap_edge_1d(x0, y0, x1, y1, radius=4, enforce_h_span=(not pre_clip))
+            cols_i, rows_i, err_w_f, err_h_f, is_clip = _grid_dims(
+                x1 - x0, y1 - y0, x0_i=x0, y0_i=y0, y1_i=y1, det_conf=det_b.conf
+            )
+            # 若 4px 轻吸附仍有 >0.09 格误差（如大箱右缘偏 6–8px），尝试 ±0.14*cpx 扩径仅当显著降低整格误差时采纳
+            if err_w_f > 0.09 or ((not is_clip) and err_h_f > 0.09):
+                wx0, wy0, wx1, wy1 = _snap_edge_1d(
+                    x0, y0, x1, y1, radius=wider_r, enforce_h_span=(not is_clip)
+                )
+                _, _, w_ew, w_eh, w_clip = _grid_dims(
+                    wx1 - wx0, wy1 - wy0, x0_i=wx0, y0_i=wy0, y1_i=wy1, det_conf=det_b.conf
+                )
+                cur_err = err_w_f + (0.0 if is_clip else err_h_f)
+                new_err = w_ew + (0.0 if w_clip else w_eh)
+                if new_err + 0.02 < cur_err:
+                    x0, y0, x1, y1 = wx0, wy0, wx1, wy1
+                    cols_i, rows_i, err_w_f, err_h_f, is_clip = _grid_dims(
+                        x1 - x0, y1 - y0, x0_i=x0, y0_i=y0, y1_i=y1, det_conf=det_b.conf
+                    )
+
+            max_err = 0.24 if (cols_i == 1 and rows_i == 1) else 0.28
+            # 即使处于滚动顶/底边界，只要高置信多格框纵向误差超阈，仍先送入 Pass 2 做同层邻格越界裁齐（避免向下吞噬下方真格）
+            needs_bleed_check = err_w_f > max_err or err_h_f > max_err
+            if needs_bleed_check:
+                if det_b.conf >= 0.65 and (
+                    (x1 - x0) >= int(cpx * 1.45) or (y1 - y0) >= int(cpx * 1.45)
+                ):
+                    bleed_candidates.append(
+                        (_in_popup_layer(x0, y0, x1 - x0, y1 - y0), det_b.conf, x0, y0, x1, y1)
+                    )
+                    continue
+                if err_w_f > max_err or (not is_clip):
+                    continue
+
+            packed = _validate_and_pack(det_b.conf, x0, y0, x1, y1)
+            if packed is not None:
+                cand_boxes.append(packed)
+
+        # Pass 2：高置信多格框同层邻格越界修正（如 4×4 大箱边缘渗入相邻 2×2/1×1 格，或左侧装备槽含标题头）
+        if bleed_candidates:
+            pass1_clean = [(ip, b) for ip, _, b in cand_boxes]
+            inward_max = max(12, int(round(cpx * 0.62)))
+            for cand_ip, b_conf, x0, y0, x1, y1 in bleed_candidates:
+                rx0, ry0, rx1, ry1 = x0, y0, x1, y1
+                # A) 严格仅在同一图层（弹窗 vs 背景仓库）沿已确认清晰邻格共享网格边裁齐轻微渗入侧
+                for nb_ip, nb in pass1_clean:
+                    if nb_ip != cand_ip:
+                        continue
+                    nb_x1 = nb.x + nb.w
+                    nb_y1 = nb.y + nb.h
+                    ix0 = max(rx0, nb.x)
+                    iy0 = max(ry0, nb.y)
+                    ix1 = min(rx1, nb_x1)
+                    iy1 = min(ry1, nb_y1)
+                    if ix1 <= ix0 or iy1 <= iy0:
+                        continue
+                    v_ov = (iy1 - iy0) / float(max(1, min(ry1 - ry0, nb.h)))
+                    h_ov = (ix1 - ix0) / float(max(1, min(rx1 - rx0, nb.w)))
+                    if v_ov >= 0.45:
+                        if nb.x < rx0 < nb_x1 < rx1 and (nb_x1 - rx0) <= 0.48 * (rx1 - rx0):
+                            rx0 = max(rx0, nb_x1)
+                        elif rx0 < nb.x < rx1 < nb_x1 and (rx1 - nb.x) <= 0.48 * (rx1 - rx0):
+                            rx1 = min(rx1, nb.x)
+                    if h_ov >= 0.45:
+                        if nb.y < ry0 < nb_y1 < ry1 and (nb_y1 - ry0) <= 0.48 * (ry1 - ry0):
+                            ry0 = max(ry0, nb_y1)
+                        elif ry0 < nb.y < ry1 < nb_y1 and (ry1 - nb.y) <= 0.48 * (ry1 - ry0):
+                            ry1 = min(ry1, nb.y)
+                if rx1 - rx0 < 24 or ry1 - ry0 < 24:
+                    continue
+                _, _, _, _, post_clip = _grid_dims(
+                    rx1 - rx0, ry1 - ry0, x0_i=rx0, y0_i=ry0, y1_i=ry1, det_conf=b_conf
+                )
+                rx0, ry0, rx1, ry1 = _snap_edge_1d(
+                    rx0, ry0, rx1, ry1, radius=wider_r, enforce_h_span=(not post_clip)
+                )
+                cols_i, rows_i, err_w_f, err_h_f, is_clip = _grid_dims(
+                    rx1 - rx0, ry1 - ry0, x0_i=rx0, y0_i=ry0, y1_i=ry1, det_conf=b_conf
+                )
+                max_err = 0.24 if (cols_i == 1 and rows_i == 1) else 0.28
+
+                # B) 若裁齐邻格后某轴仍有整格偏差（含左侧穿戴槽 20px 标题栏），沿向内中性灰网格脊线精吸附
+                if err_w_f > max_err and (rx1 - rx0) >= int(cpx * 1.45):
+                    dy = max(4, (ry1 - ry0) // 6)
+                    sy0, sy1 = min(ry1 - 1, ry0 + dy), max(ry0 + 1, ry1 - dy)
+                    if sy1 - sy0 >= 8:
+                        best_w_fix: tuple[float, int, int] | None = None
+                        for side in ("left", "right"):
+                            if side == "left":
+                                lo, hi = max(1, rx0), min(rx1 - int(cpx * 0.8), rx0 + inward_max)
+                            else:
+                                lo, hi = max(rx0 + int(cpx * 0.8), rx1 - inward_max), min(fw - 2, rx1)
+                            if hi < lo:
+                                continue
+                            band_bgr = bgr_frame[sy0:sy1, lo - 1 : hi + 2].mean(axis=0, dtype=np.float32)
+                            valid_r = _score_neutral_axis(band_bgr, is_start=(side == "left"))
+                            for oi in np.where(valid_r >= 8.0)[0]:
+                                pos = lo + int(oi)
+                                cx0, cx1 = (pos, rx1) if side == "left" else (rx0, pos)
+                                _, _, c_ew, _, _ = _grid_dims(
+                                    cx1 - cx0, ry1 - ry0, x0_i=cx0, y0_i=ry0, y1_i=ry1, det_conf=b_conf
+                                )
+                                if c_ew <= 0.16:
+                                    sc = float(valid_r[int(oi)]) - 20.0 * c_ew
+                                    if best_w_fix is None or sc > best_w_fix[0]:
+                                        best_w_fix = (sc, cx0, cx1)
+                        if best_w_fix is not None:
+                            rx0, rx1 = best_w_fix[1], best_w_fix[2]
+                            cols_i, rows_i, err_w_f, err_h_f, is_clip = _grid_dims(
+                                rx1 - rx0, ry1 - ry0, x0_i=rx0, y0_i=ry0, y1_i=ry1, det_conf=b_conf
+                            )
+
+                if (not is_clip) and err_h_f > max_err and (ry1 - ry0) >= int(cpx * 1.25):
+                    dx = max(4, (rx1 - rx0) // 6)
+                    sx0, sx1 = min(rx1 - 1, rx0 + dx), max(rx0 + 1, rx1 - dx)
+                    if sx1 - sx0 >= 8:
+                        best_h_fix: tuple[float, int, int] | None = None
+                        for side in ("top", "bottom"):
+                            if side == "top":
+                                lo, hi = max(1, ry0), min(ry1 - int(cpx * 0.8), ry0 + inward_max)
+                            else:
+                                lo, hi = max(ry0 + int(cpx * 0.8), ry1 - inward_max), min(fh - 2, ry1)
+                            if hi < lo:
+                                continue
+                            band_bgr = bgr_frame[lo - 1 : hi + 2, sx0:sx1].mean(axis=1, dtype=np.float32)
+                            valid_r = _score_neutral_axis(band_bgr, is_start=(side == "top"))
+                            for oi in np.where(valid_r >= 6.0)[0]:
+                                pos = lo + int(oi)
+                                cy0, cy1 = (pos, ry1) if side == "top" else (ry0, pos)
+                                _, _, _, c_eh, c_cl = _grid_dims(
+                                    rx1 - rx0, cy1 - cy0, x0_i=rx0, y0_i=cy0, y1_i=cy1, det_conf=b_conf
+                                )
+                                if (not c_cl) and c_eh <= 0.16:
+                                    sc = float(valid_r[int(oi)]) - 20.0 * c_eh
+                                    if best_h_fix is None or sc > best_h_fix[0]:
+                                        best_h_fix = (sc, cy0, cy1)
+                        if best_h_fix is not None:
+                            ry0, ry1 = best_h_fix[1], best_h_fix[2]
+
+                packed = _validate_and_pack(b_conf, rx0, ry0, rx1, ry1)
+                if packed is not None:
+                    cand_boxes.append(packed)
+
+        # 优先保留弹窗内顶层格与高置信框，再做防重框去重；
+        # 若高置信多格框（如 4×4 大箱）仅单侧轻微渗入同层更高置信邻格，先沿共享边界裁齐重验而非直接丢弃！
+        cand_boxes.sort(key=lambda t: (t[0], t[1], t[2].w * t[2].h), reverse=True)
+        kept_entries: list[tuple[int, GridCellBox]] = []
+        for in_pop, conf_b, box in cand_boxes:
+            b_area = max(1, box.w * box.h)
+            dup = False
+            conflict_same_layer: list[GridCellBox] = []
+            has_cross_layer_conflict = False
+            for prev_ip, prev in kept_entries:
+                inter = _inter_area(box.x, box.y, box.w, box.h, prev.x, prev.y, prev.w, prev.h)
+                if inter <= 0:
+                    continue
+                min_a = max(1, min(b_area, prev.w * prev.h))
+                if inter / float(min_a) > 0.28:
+                    dup = True
+                    if prev_ip == in_pop:
+                        conflict_same_layer.append(prev)
+                    else:
+                        has_cross_layer_conflict = True
+            if not dup:
+                kept_entries.append((in_pop, box))
+                continue
+            if (
+                (not has_cross_layer_conflict)
+                and conf_b >= 0.65
+                and (box.cols * box.rows) >= 2
+                and conflict_same_layer
+            ):
+                tx0, ty0, tx1, ty1 = box.x, box.y, box.x + box.w, box.y + box.h
+                for prev in conflict_same_layer:
+                    px1, py1 = prev.x + prev.w, prev.y + prev.h
+                    ix0, iy0 = max(tx0, prev.x), max(ty0, prev.y)
+                    ix1, iy1 = min(tx1, px1), min(ty1, py1)
+                    if ix1 <= ix0 or iy1 <= iy0:
+                        continue
+                    v_ov = (iy1 - iy0) / float(max(1, min(ty1 - ty0, prev.h)))
+                    h_ov = (ix1 - ix0) / float(max(1, min(tx1 - tx0, prev.w)))
+                    if v_ov >= 0.45:
+                        if prev.x < tx0 < px1 < tx1 and (px1 - tx0) <= 0.45 * (tx1 - tx0):
+                            tx0 = max(tx0, px1)
+                        elif tx0 < prev.x < tx1 < px1 and (tx1 - prev.x) <= 0.45 * (tx1 - tx0):
+                            tx1 = min(tx1, prev.x)
+                    if h_ov >= 0.45:
+                        if prev.y < ty0 < py1 < ty1 and (py1 - ty0) <= 0.45 * (ty1 - ty0):
+                            ty0 = max(ty0, py1)
+                        elif ty0 < prev.y < ty1 < py1 and (ty1 - prev.y) <= 0.45 * (ty1 - ty0):
+                            ty1 = min(ty1, prev.y)
+                if (tx0, ty0, tx1, ty1) != (box.x, box.y, box.x + box.w, box.y + box.h):
+                    tx0, ty0, tx1, ty1 = _snap_edge_1d(tx0, ty0, tx1, ty1, radius=wider_r)
+                    repacked = _validate_and_pack(conf_b, tx0, ty0, tx1, ty1)
+                    if repacked is not None:
+                        r_ip, _, rbox = repacked
+                        r_area = max(1, rbox.w * rbox.h)
+                        if not any(
+                            _inter_area(rbox.x, rbox.y, rbox.w, rbox.h, prev.x, prev.y, prev.w, prev.h)
+                            / float(max(1, min(r_area, prev.w * prev.h)))
+                            > 0.28
+                            for _, prev in kept_entries
+                        ):
+                            kept_entries.append((r_ip, rbox))
+
+        kept: list[GridCellBox] = [b for _, b in kept_entries]
+
+        # 构造轻量级面板外接区域（弹窗独立建区；中部按纵向间距拆开胸挂/口袋/背包/安全箱防 Gamma 误触发滚动截半；
+        # 左侧装备按单格紧包避免把 3D 呼吸人物纳入静态帧差分掩码！）
+        regions: list[DetectedGridRegion] = []
+        for pb in valid_popups:
+            p_cols = max(1, int(round(pb.w / cpx)))
+            p_rows = max(1, int(round(pb.h / cpx)))
+            regions.append(
+                DetectedGridRegion(
+                    x=pb.x, y=pb.y, w=pb.w, h=pb.h, cols=p_cols, rows=p_rows, xs=[], ys=[]
+                )
+            )
+        if kept_entries:
+            stash_grp: list[GridCellBox] = []
+            mid_grp: list[GridCellBox] = []
+            left_grp: list[GridCellBox] = []
+            for in_pop, b in kept_entries:
+                if in_pop:
+                    continue
+                xc = b.x + b.w * 0.5
+                if xc >= fw * 0.52:
+                    stash_grp.append(b)
+                elif xc >= fw * 0.28:
+                    mid_grp.append(b)
+                else:
+                    left_grp.append(b)
+
+            def _emit_region(grp: list[GridCellBox]) -> None:
+                if not grp:
+                    return
+                rx0 = min(b.x for b in grp)
+                ry0 = min(b.y for b in grp)
+                rx1 = max(b.x + b.w for b in grp)
+                ry1 = max(b.y + b.h for b in grp)
+                rw, rh = rx1 - rx0, ry1 - ry0
+                regions.append(
+                    DetectedGridRegion(
+                        x=rx0,
+                        y=ry0,
+                        w=rw,
+                        h=rh,
+                        cols=max(1, int(round(rw / cpx))),
+                        rows=max(1, int(round(rh / cpx))),
+                        xs=[],
+                        ys=[],
+                    )
+                )
+
+            _emit_region(stash_grp)
+            # 中部面板（胸挂 / 口袋 / 背包 / 安全箱）按 >1.2*cpx 垂直空隙拆分为独立紧凑容器区
+            if mid_grp:
+                mid_sorted = sorted(mid_grp, key=lambda b: b.y)
+                cur_cluster: list[GridCellBox] = [mid_sorted[0]]
+                cur_bot = mid_sorted[0].y + mid_sorted[0].h
+                gap_thr = int(round(cpx * 1.2))
+                for b in mid_sorted[1:]:
+                    if b.y - cur_bot > gap_thr:
+                        _emit_region(cur_cluster)
+                        cur_cluster = [b]
+                        cur_bot = b.y + b.h
+                    else:
+                        cur_cluster.append(b)
+                        cur_bot = max(cur_bot, b.y + b.h)
+                _emit_region(cur_cluster)
+            # 左侧装备槽直接各自建区，绝不把中间 3D 人物预览框包进静态帧差分区域！
+            for b in left_grp:
+                _emit_region([b])
+
+        return GridDetectionOutput(cell_px=cpx, regions=regions, items=kept)

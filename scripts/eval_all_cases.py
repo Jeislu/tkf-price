@@ -110,6 +110,13 @@ def main() -> int:
     )
     parser.add_argument("--disable-ctc", action="store_true", help="消融开关：禁用 Step 4B-3A 混合闭集 CTC 打分")
     parser.add_argument("--disable-lab", action="store_true", help="消融开关：禁用 Step 4B-3B 对齐 Lab 重排")
+    parser.add_argument(
+        "--detector",
+        choices=["auto", "rtmdet", "yolo", "classical"],
+        default="auto",
+        help="检测器选择（auto=优先 Apache-2.0 RTMDet-tiny 四类模型，否则兼容旧 YOLO/经典网格）",
+    )
+    parser.add_argument("--rtmdet-model", type=Path, default=None, help="可选：自定义 RTMDet-tiny ONNX 模型路径（用于 FP32 vs INT8 A/B）")
     parser.add_argument("--cold-start-check", action="store_true", help="额外记录全新冷启动首帧耗时（不缓存 CTC/Lab）")
     parser.add_argument("--no-renders", action="store_true", help="不写出调试框渲染图（加速纯回归评测）")
     args = parser.parse_args()
@@ -145,7 +152,7 @@ def main() -> int:
     cfg = load_config()
     cfg.game.mode = args.mode
     cfg.vision.scan_timeout_sec = args.budget_sec
-    data_dir = cfg.data.resolved_data_dir()
+    data_dir = cfg.data.resolved_data_dir(base_dir=Path(__file__).resolve().parent.parent)
 
     db = PriceDatabase(data_dir / "tarkov_prices.db", mode=cfg.game.mode)
     icon_idx = IconIndex.load(data_dir / "icon_index.npz")
@@ -156,6 +163,30 @@ def main() -> int:
     ocr = OcrEngine(enabled=True, rec_model_type=args.rec_model_type)
     ocr.warm_up()
 
+    from tkf_price.vision.rtmdet_detector import RTMDET_MODEL_FILENAME, RtmDetGridDetector
+    from tkf_price.vision.yolo_detector import YOLO_MODEL_FILENAME, YoloGridDetector
+
+    rtmdet_det = None
+    yolo_det = None
+    if args.detector in ("auto", "rtmdet"):
+        r_path = args.rtmdet_model or (data_dir / "models" / RTMDET_MODEL_FILENAME)
+        cand_r = RtmDetGridDetector(r_path)
+        if cand_r.available:
+            cand_r.warm_up()
+            rtmdet_det = cand_r
+    if (args.detector == "yolo") or (args.detector == "auto" and rtmdet_det is None):
+        y_path = data_dir / "models" / YOLO_MODEL_FILENAME
+        cand_y = YoloGridDetector(y_path)
+        if cand_y.available:
+            cand_y.warm_up()
+            yolo_det = cand_y
+
+    active_detector = (
+        f"rtmdet:{rtmdet_det.model_path.name}"
+        if rtmdet_det is not None
+        else (f"yolo:{yolo_det.model_path.name}" if yolo_det is not None else "classical")
+    )
+
     enable_ctc = not args.disable_ctc
     enable_lab = not args.disable_lab
     pipeline_e2e = HybridVisionPipeline(
@@ -165,6 +196,8 @@ def main() -> int:
         deep_index=deep_idx,
         ocr=ocr,
         skip_state_gate=False,
+        yolo_detector=yolo_det,
+        rtmdet_detector=rtmdet_det,
         enable_ctc=enable_ctc,
         enable_lab_reranker=enable_lab,
     )
@@ -175,13 +208,19 @@ def main() -> int:
         deep_index=deep_idx,
         ocr=ocr,
         skip_state_gate=True,
+        yolo_detector=yolo_det,
+        rtmdet_detector=rtmdet_det,
         enable_ctc=enable_ctc,
         enable_lab_reranker=enable_lab,
     )
-    # 共享已加载的 YOLO 检测器避免重复占内存与重复预热
-    if pipeline_e2e.yolo_detector is not None:
-        pipeline_e2e.yolo_detector.warm_up()
-        pipeline_skip.yolo_detector = pipeline_e2e.yolo_detector
+    if args.detector == "classical":
+        pipeline_e2e.rtmdet_detector = None
+        pipeline_e2e.yolo_detector = None
+        pipeline_skip.rtmdet_detector = None
+        pipeline_skip.yolo_detector = None
+    elif args.detector == "yolo":
+        pipeline_e2e.rtmdet_detector = None
+        pipeline_skip.rtmdet_detector = None
     sd = InventoryStateDetector()
 
     # 可选冷启动首帧评测（在预热 CTC Trie 与 Lab 缓存前实测全新进程首帧耗时）
@@ -406,6 +445,7 @@ def main() -> int:
             "db_mode": args.mode,
             "requested_rec_model_type": args.rec_model_type,
             "active_rec_model_type": getattr(ocr, "active_rec_model", ""),
+            "active_detector": active_detector,
             "enable_ctc": enable_ctc,
             "enable_lab_reranker": enable_lab,
             "manifest_path": str(manifest_path),
