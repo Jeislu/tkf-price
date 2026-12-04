@@ -1497,35 +1497,41 @@ class OcrEngine:
         cursor_y: int,
         cell_px: float = 63.0,
     ) -> tuple[str, float]:
-        """读取鼠标悬停时弹出的塔科夫原生黑色半透明物品全名 Tooltip。"""
-        if not self.enabled:
+        """读取鼠标悬停时弹出的塔科夫原生纯黑细框物品全名 Tooltip（绝不回退扫描相邻仓库格）。"""
+        if not self.enabled or bgr_frame is None or bgr_frame.size == 0:
             return "", 0.0
 
         fh, fw = bgr_frame.shape[:2]
         scale = max(0.75, cell_px / 63.0)
 
-        x0 = max(0, int(round(cursor_x - 180 * scale)))
-        x1 = min(fw, int(round(cursor_x + 440 * scale)))
-        y0 = max(0, int(round(cursor_y - 110 * scale)))
-        y1 = min(fh, int(round(cursor_y + 95 * scale)))
+        # 塔科夫 Tooltip 在屏幕右侧会自动左翻，左右对称搜索并留足上方/下方余量
+        x0 = max(0, int(round(cursor_x - 480 * scale)))
+        x1 = min(fw, int(round(cursor_x + 480 * scale)))
+        y0 = max(0, int(round(cursor_y - 160 * scale)))
+        y1 = min(fh, int(round(cursor_y + 120 * scale)))
         if x1 - x0 < 40 or y1 - y0 < 20:
             return "", 0.0
 
         roi = bgr_frame[y0:y1, x0:x1]
-        tooltip_crop = self._locate_tooltip_bar(roi, scale)
-        if tooltip_crop is not None:
-            # 精确定位到单行 Tooltip 后，优先直跑 rec-only（< 10ms！）
-            th, tw = tooltip_crop.shape[:2]
-            if th >= 10 and tw >= 30:
-                new_w = max(48, int(round(tw * (40.0 / th))))
-                up = cv2.resize(tooltip_crop, (new_w, 40), interpolation=cv2.INTER_CUBIC)
-                t_rec, c_rec = self._run_rec_only(up)
-                if len(t_rec) >= 2 and c_rec >= 0.72:
-                    return t_rec, c_rec
+        rel_cx = float(cursor_x - x0)
+        rel_cy = float(cursor_y - y0)
+        tooltip_crop = self._locate_tooltip_bar(roi, scale, rel_cursor=(rel_cx, rel_cy))
+        if tooltip_crop is None or tooltip_crop.size == 0:
+            # 未定位到真实纯黑灰框 Tooltip 时立即返回空，严禁回退扫描周围仓库格把邻格 "40/40" 误读成物品全名！
+            return "", 0.0
 
-        target = tooltip_crop if tooltip_crop is not None else roi
+        # 精确定位到单行 Tooltip 后，优先直跑 rec-only（< 10ms！）
+        th, tw = tooltip_crop.shape[:2]
+        if th >= 10 and tw >= 30:
+            new_w = max(48, min(960, int(round(tw * (40.0 / th)))))
+            up = cv2.resize(tooltip_crop, (new_w, 40), interpolation=cv2.INTER_CUBIC)
+            t_rec, c_rec = self._run_rec_only(up)
+            t_clean = t_rec.strip()
+            if len(t_clean) >= 2 and c_rec >= 0.72:
+                return t_clean, float(c_rec)
+
         factor = 2.0 if scale < 1.25 else 1.5
-        up = cv2.resize(target, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
+        up = cv2.resize(tooltip_crop, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
         lines = self._run_ocr(up)
         if not lines:
             return "", 0.0
@@ -1535,41 +1541,66 @@ class OcrEngine:
         return chosen[1].strip(), float(chosen[2])
 
     @staticmethod
-    def _locate_tooltip_bar(roi: np.ndarray, scale: float) -> np.ndarray | None:
-        """定位塔科夫深黑细框 Tooltip 横条，减少周围物品文字干扰。"""
+    def _locate_tooltip_bar(
+        roi: np.ndarray,
+        scale: float,
+        rel_cursor: tuple[float, float] | None = None,
+    ) -> np.ndarray | None:
+        """定位塔科夫纯黑细灰框 Tooltip 横条（RETR_EXTERNAL 纯黑轮廓 + 四边灰框校验，彻底防止与暗色仓库底粘连）。"""
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        dark = (gray < 34).astype(np.uint8) * 255
-        k = max(5, int(round(9 * scale)) | 1)
-        closed = cv2.morphologyEx(
-            dark,
-            cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (k, k)),
-        )
-        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        rh, rw = gray.shape[:2]
+        min_h = max(14, int(round(18 * scale)))
+        max_h = max(min_h + 12, int(round(62 * scale)))
+        min_w = max(44, int(round(52 * scale)))
 
-        min_h = int(round(16 * scale))
-        max_h = int(round(46 * scale))
-        min_w = int(round(50 * scale))
         best_box: tuple[int, int, int, int] | None = None
-        best_area = 0
+        best_rank: tuple[int, float, int] = (-1, -1e9, 0)
 
-        for i in range(1, num_labels):
-            bx = int(stats[i, cv2.CC_STAT_LEFT])
-            by = int(stats[i, cv2.CC_STAT_TOP])
-            bw = int(stats[i, cv2.CC_STAT_WIDTH])
-            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
-            area = int(stats[i, cv2.CC_STAT_AREA])
-            if not (min_h <= bh <= max_h and bw >= min_w):
-                continue
-            rect_fill = area / max(1, bw * bh)
-            if rect_fill < 0.72:
-                continue
-            inner = gray[by : by + bh, bx : bx + bw]
-            if float(np.mean(inner > 150)) < 0.015:
-                continue
-            if area > best_area:
-                best_area = area
-                best_box = (bx, by, bw, bh)
+        for dark_thr in (12, 20):
+            dark = (gray <= dark_thr).astype(np.uint8) * 255
+            contours, _ = cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cnt in contours:
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                if not (min_h <= bh <= max_h and bw >= min_w):
+                    continue
+                if bw < bh * 1.4:
+                    continue
+                inner = gray[by : by + bh, bx : bx + bw]
+                if inner.size == 0:
+                    continue
+                dark_ratio = float(np.mean(inner <= dark_thr + 4))
+                if dark_ratio < 0.55:
+                    continue
+                # 塔科夫中文 Tooltip 灰白字亮度常见于 105..160，使用 >=95 兼顾所有清晰度
+                text_ratio = float(np.mean(inner >= 95))
+                if text_ratio < 0.012 or text_ratio > 0.45:
+                    continue
+                # 校验上下细灰边框（塔科夫原生 Tooltip 外框亮度约 60..115），彻底排除普通纯黑背景洞
+                top_strip = gray[max(0, by - 2) : by, bx : bx + bw] if by >= 1 else np.empty((0,), dtype=np.uint8)
+                bot_strip = (
+                    gray[by + bh : min(rh, by + bh + 2), bx : bx + bw]
+                    if (by + bh + 1) <= rh
+                    else np.empty((0,), dtype=np.uint8)
+                )
+                top_b = float(np.percentile(top_strip, 70)) if top_strip.size > 0 else 0.0
+                bot_b = float(np.percentile(bot_strip, 70)) if bot_strip.size > 0 else 0.0
+                if top_b < 42.0 or bot_b < 42.0:
+                    continue
+
+                # 优先选择紧邻光标的真实 Tooltip 框（若未传光标则按面积优先）
+                if rel_cursor is not None:
+                    rcx, rcy = rel_cursor
+                    box_cx = bx + bw * 0.5
+                    box_cy = by + bh * 0.5
+                    dist = abs(box_cx - rcx) * 0.5 + abs(box_cy - rcy)
+                    rank = (1 if dark_thr == 12 else 0, -dist, bw * bh)
+                else:
+                    rank = (1 if dark_thr == 12 else 0, 0.0, bw * bh)
+                if rank > best_rank:
+                    best_rank = rank
+                    best_box = (bx, by, bw, bh)
+            if best_box is not None:
+                break
 
         if best_box is None:
             return None

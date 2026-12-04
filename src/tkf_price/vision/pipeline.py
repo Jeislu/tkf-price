@@ -776,16 +776,38 @@ class HybridVisionPipeline:
 
         # 非背包界面极速守卫：
         # 1) ~1.5ms 纯几何状态检测直接秒拒 3D 跑图/跳蚤列表/改枪界面；
-        #    若 Canny 因暗夜/双检视弹窗覆盖率过高返回 False，仅再花 ~0.3~6ms 校验顶栏是否正处于激活态『装备』页；
+        #    若 Canny 因暗夜/双检视弹窗/Scav 战局结束大武器检视窗覆盖导致 hd/vd 偏高而返回 False，
+        #    先用 ~6ms 顶栏『装备』页核验；若仍为 False，则先跑 ~10ms 负界面守卫（拦截跳蚤/商人/改枪），
+        #    再复用 30ms RTMDet-tiny 预检（检测到高置信检视窗 >=0.65 或 >=4 个高置信物品格即放行且复用检测结果，零重复开销！）；
         # 2) ~10ms 单行 rec-only 顶栏标签检查拦截商人交易/跳蚤市场/武器构建界面；
         #    仅对低分辨率合成单测帧（fh < 640）跳过实机全屏门控。
+        rtm_det = self.rtmdet_detector
+        yolo_det = self.yolo_detector
+        preflight_rtm: RtmDetDetectionResult | None = None
+        preflight_rtm_ms: float = 0.0
         t_stage = time.perf_counter()
         if (not self.skip_state_gate) and fh >= 640 and fw >= 1000:
             sd_ok = self.state_detector.detect_raw(bgr_frame, already_active=False)
             if not sd_ok:
                 sd_ok = bool(self.ocr.enabled and self.ocr.is_active_gear_screen(bgr_frame))
+            neg_ui: str | None = None
+            neg_checked = False
+            if not sd_ok:
+                if self.ocr.enabled:
+                    neg_ui = self.ocr.detect_negative_ui_screen(bgr_frame)
+                    neg_checked = True
+                if neg_ui is None and rtm_det is not None and rtm_det.available:
+                    t_pre = time.perf_counter()
+                    preflight_rtm = rtm_det.detect(bgr_frame)
+                    preflight_rtm_ms = round((time.perf_counter() - t_pre) * 1000.0, 2)
+                    has_hi_inspect = any(ib.conf >= 0.65 for ib in preflight_rtm.inspects)
+                    hi_item_cnt = sum(1 for b in preflight_rtm.items if b.conf >= 0.60)
+                    if has_hi_inspect or hi_item_cnt >= 4:
+                        sd_ok = True
             if not sd_ok:
                 stage_ms["state_gate"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
+                if neg_ui is not None:
+                    logger.info("F2 快照跳过非背包界面: %s", neg_ui)
                 return FrameOutput(
                     inventory_open=False,
                     cell_px=0.0,
@@ -795,7 +817,7 @@ class HybridVisionPipeline:
                     stage_ms=stage_ms,
                     circuit_breakers=circuit_breakers,
                 )
-            if self.ocr.enabled:
+            if self.ocr.enabled and not neg_checked:
                 neg_ui = self.ocr.detect_negative_ui_screen(bgr_frame)
                 if neg_ui is not None:
                     stage_ms["state_gate"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
@@ -815,17 +837,19 @@ class HybridVisionPipeline:
         # 单帧一次性原子快照检测器引用，彻底杜绝后台热替换线程并发置空导致的 AttributeError 竞态崩溃！
         yolo_out: YoloDetectionResult | None = None
         rtm_out: RtmDetDetectionResult | None = None
-        rtm_det = self.rtmdet_detector
-        yolo_det = self.yolo_detector
         if (
             rtm_det is not None
             and rtm_det.available
             and fh >= 640
             and fw >= 1000
         ):
-            t_stage = time.perf_counter()
-            rtm_out = rtm_det.detect(bgr_frame)
-            stage_ms["rtmdet"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
+            if preflight_rtm is not None:
+                rtm_out = preflight_rtm
+                stage_ms["rtmdet"] = preflight_rtm_ms
+            else:
+                t_stage = time.perf_counter()
+                rtm_out = rtm_det.detect(bgr_frame)
+                stage_ms["rtmdet"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
             self._last_rtmdet_out = rtm_out
 
             t_stage = time.perf_counter()
@@ -897,7 +921,11 @@ class HybridVisionPipeline:
                 inspect_budget_s = (
                     (budget_ms - 250.0) / 1000.0
                     if outside_grid_cnt <= 5
-                    else min(1.50, (budget_ms - 650.0) / 1000.0)
+                    else (
+                        min(1.85, (budget_ms - 550.0) / 1000.0)
+                        if outside_grid_cnt <= 12
+                        else min(1.50, (budget_ms - 650.0) / 1000.0)
+                    )
                 )
                 inspect_summaries, inspect_results = self.weapon_inspector.inspect_windows(
                     bgr_frame=bgr_frame,
@@ -1678,9 +1706,12 @@ class HybridVisionPipeline:
                         results[idx_i] = fb
 
         # 2.45) 四门控零误拆内缝反拆（仅对低置信/未识别的多列合并框检查连续中性灰 1px 竖格线，救回相邻同类 1×2 如并排牛奶！）
-        if (time.perf_counter() - t0) * 1000.0 < (budget_ms - 220.0):
+        if (time.perf_counter() - t0) * 1000.0 < (budget_ms - 260.0):
             seam_recovered: list[tuple[RecognitionResult, np.ndarray]] = []
+            seam_tried = 0
             for idx_i, rec in enumerate(results):
+                if seam_tried >= 4:
+                    break
                 cell = rec.cell
                 if cell.cols < 2 or cell.cols > 4 or cell.rows > 4:
                     continue
@@ -1693,7 +1724,7 @@ class HybridVisionPipeline:
                 vc_whole = merged_cands[idx_i] if idx_i < len(merged_cands) else []
                 if vc_whole and vc_whole[0].score >= 0.72:
                     continue
-                if (time.perf_counter() - t0) * 1000.0 >= (budget_ms - 180.0):
+                if (time.perf_counter() - t0) * 1000.0 >= (budget_ms - 240.0):
                     break
                 # Gate 3：检验内部整数列边界是否存在连续 1px 中性灰网格线（>=72% 纵向覆盖且 chroma<=24, ridge>=4.0）
                 best_k = -1
@@ -1720,6 +1751,7 @@ class HybridVisionPipeline:
                             best_split_x = cand_x
                 if best_k <= 0 or best_split_x <= cell.x + 20 or best_split_x >= cell.x + cell.w - 20:
                     continue
+                seam_tried += 1
                 # Gate 4：双侧子格独立极速识别（零 DBNet），仅当左右子格均高置信命中且库内尺寸与子格匹配时才提交拆分！
                 left_cell = GridCellBox(
                     x=cell.x,
@@ -1964,7 +1996,7 @@ class HybridVisionPipeline:
         locked_out: FrameOutput,
         cursor_pos: tuple[int, int] | None,
     ) -> bool:
-        """快捷键锁屏状态下，鼠标悬停到未识别格时触发一次按需 Tooltip 精查并刷新价签（零全屏重扫）。"""
+        """快捷键锁屏状态下，鼠标驻留于未识别/低置信格时触发一次按需 Tooltip 精查并刷新价签（绝不覆盖高置信已标格）。"""
         if cursor_pos is None or not locked_out.results:
             return False
         before_ids = [(r.item.uid if r.item else None, r.is_low_confidence) for r in locked_out.results]
@@ -1973,7 +2005,7 @@ class HybridVisionPipeline:
             results=locked_out.results,
             cursor_pos=cursor_pos,
             cell_px=locked_out.cell_px,
-            force=True,
+            force=False,
             now=time.monotonic(),
         )
         after_ids = [(r.item.uid if r.item else None, r.is_low_confidence) for r in locked_out.results]
@@ -3077,6 +3109,8 @@ class HybridVisionPipeline:
             it_v = self.db.get(vc_i.uid)
             if it_v is not None and any(t in ("keys", "ammo", "ammoBox") for t in it_v.tags):
                 return True
+        if not matches:
+            return True
         if matches:
             if matches[0][1] < 98.0:
                 return True
@@ -3737,7 +3771,10 @@ class HybridVisionPipeline:
                     and ctc_res.has_runner_up
                     and ctc_best_norm
                     and ctc_res.margin >= 2.2
-                    and ctc_res.best_logp > -6.5
+                    and (
+                        ctc_res.best_logp > -6.5
+                        or (not matches and ctc_res.best_logp > -14.0 and ctc_res.margin >= 8.0)
+                    )
                     and ctc_best_norm != norm_ocr_raw
                     and len(ctc_best_norm) >= max(2, len(norm_ocr_raw) - 1)
                 ):
@@ -4140,12 +4177,37 @@ class HybridVisionPipeline:
         self._hover_scanned_key = cell_key
         if not tooltip_text:
             return
+        # 拦截耐久/装弹/纯数字等非物品全名噪音（如 "40/40"、"30/30"、"100/100"），杜绝误匹配 "400毫升WD-40"！
+        tt_clean = tooltip_text.strip()
+        if all(ch in "0123456789 ./:%+-" for ch in tt_clean):
+            return
+        meaningful_chars = sum(
+            1 for ch in tt_clean if ch.isalpha() or ("\u4e00" <= ch <= "\u9fff")
+        )
+        if meaningful_chars < 2:
+            return
 
-        matches = self.db.match_full_name(tooltip_text, limit=1, min_score=70.0)
+        matches = self.db.match_full_name(tt_clean, limit=5, min_score=84.0)
         if not matches:
             return
 
-        matched_item, text_score = matches[0]
+        # 物理尺寸一致性校验：1×1 格（如钥匙卡）绝不能被邻格滞后 Tooltip 误覆写成 1×2/2×2 等不同尺寸物品！
+        c = target.cell
+        is_equip_2x2 = c.cols == 2 and c.rows == 2
+        chosen_hit: tuple[ItemRecord, float] | None = None
+        for cand_it, cand_sc in matches:
+            if cand_it.width <= 0 or cand_it.height <= 0 or is_equip_2x2 or ("gun" in cand_it.tags):
+                chosen_hit = (cand_it, cand_sc)
+                break
+            if (cand_it.width == c.cols and cand_it.height == c.rows) or (
+                cand_it.width == c.rows and cand_it.height == c.cols
+            ):
+                chosen_hit = (cand_it, cand_sc)
+                break
+        if chosen_hit is None:
+            return
+
+        matched_item, text_score = chosen_hit
         qty = 1
         if matched_item.stack_max_size > 1 and self.ocr.enabled:
             c = target.cell

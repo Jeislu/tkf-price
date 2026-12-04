@@ -100,15 +100,23 @@ def compute_best_price(
         else:
             flea = avg24h if avg24h > 0 else last_low
 
-    # Tier S-3 PvE 低流动性配件防虚标护栏：仅 1~2 笔孤单挂单的廉价原厂/基础配件（底价/商价 < 5,000₽）
-    # 若跳蚤价虚高超过基准价 15 倍（如 500₽ 枪口/照门被 1 单标 3万~10万₽），自动回退商人价避免虚高污染估价。
+    # Tier S-3 通用 PvE 低流动性/亏税天价虚标护栏（覆盖全部物品类型，不限于枪械配件）：
+    # 1) 挂单手续费 >= 售价（或 >=10万且税超售价 1.1 倍）属于经济学不可能的亏税虚标单（如 1500₽ 盔罩 1 单标 53 万、光手续费 71 万）；
+    # 2) 仅 1~2 笔孤单挂单且跳蚤价超基准价 15 倍，同时为低价配件 (<5,000₽) 或跳蚤税吞噬 >=55% 售价（如 7100 万假钥匙卡/113 万消焰器），
+    #    自动回退商人收购价，杜绝 PvE 孤单挂单制造假大红。
     anchor = max(base, trader)
+    fee0 = estimate_flea_fee(flea, base, intel_center_level=0) if (flea > 0 and base > 0) else 0
+    if trader > 0 and flea > 0 and base > 0:
+        if (0 < int(last_offer_count) <= 3 and fee0 >= flea) or (
+            flea >= 100_000 and fee0 >= int(round(flea * 1.10))
+        ):
+            return flea, trader, PriceSource.TRADER
     if (
-        is_mod
-        and 0 < int(last_offer_count) <= 2
-        and 0 < anchor < 5_000
+        0 < int(last_offer_count) <= 2
+        and anchor > 0
         and flea > anchor * 15
         and trader > 0
+        and ((is_mod and anchor < 5_000) or (base > 0 and fee0 >= int(round(flea * 0.55))))
     ):
         return flea, trader, PriceSource.TRADER
 
@@ -176,6 +184,30 @@ def build_overlay_tag(
         unit_price = max(0, int(item.best_price))
         total_price = unit_price * qty
     if total_price < display_cfg.min_display_price:
+        if (
+            total_price <= 0
+            and result.matched_via == "inspect_item"
+            and (not result.is_low_confidence)
+        ):
+            return OverlayTag(
+                x=cell.x,
+                y=cell.y,
+                w=cell.w,
+                h=cell.h,
+                price=0,
+                price_text="不可售",
+                tier=ValueTier.WHITE,
+                source=PriceSource.NONE,
+                badge_text="",
+                is_low_confidence=False,
+                confidence=result.confidence,
+                item_name=item.name,
+                matched_via=result.matched_via,
+                stack_count=qty,
+                unit_price=0,
+                anchor="bottom_left",
+                detail_text=result.detail_text,
+            )
         return None
 
     # 堆叠物品（子弹/现金等）仅显示紧凑单价并统一放左下角（绝不遮挡右上角名称与右下角原生数量），

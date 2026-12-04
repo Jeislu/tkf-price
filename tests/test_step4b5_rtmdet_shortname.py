@@ -657,3 +657,191 @@ def test_scroll_clipped_branch_b_suppresses_cross_height_price_ambiguity(tmp_pat
         d_idx=None,
     )
     assert res_intact is None
+
+
+def test_locked_snapshot_resists_tooltip_vanish_and_compatible_glow() -> None:
+    """v0.4.1 回归：锁屏变动检测屏蔽初始 Tooltip 消失、左右 450px 宽 Tooltip 与绿/黄兼容高亮，但真取走物品必触发清空。"""
+    from tkf_price.main import build_locked_snapshot, has_locked_frame_changed
+    from tkf_price.models import OverlayTag, RecognitionResult, ValueTier
+    from tkf_price.vision.pipeline import FrameOutput
+
+    base = np.full((1080, 1920, 3), 22, dtype=np.uint8)
+    cells = [
+        GridCellBox(x=1260 + i * 64, y=200, w=63, h=63, cols=1, rows=1) for i in range(6)
+    ]
+    for c in cells:
+        # 模拟真实塔科夫物品：暗色槽底 + 中央高对比结构化图标剪影
+        base[c.y + 14 : c.y + 46, c.x + 14 : c.x + 36] = (155, 165, 175)
+        base[c.y + 24 : c.y + 50, c.x + 32 : c.x + 52] = (110, 120, 130)
+
+    it = ItemRecord(uid="k1", name="Test", short_name="T", slots=1, width=1, height=1, best_price=50_000)
+    out = FrameOutput(
+        inventory_open=True,
+        cell_px=63.0,
+        tags=[
+            OverlayTag(
+                x=c.x,
+                y=c.y,
+                w=c.w,
+                h=c.h,
+                price=50_000,
+                price_text="5万",
+                tier=ValueTier.BLUE,
+                source=PriceSource.FLEA,
+                badge_text="市",
+                is_low_confidence=False,
+                confidence=0.95,
+                item_name="Test",
+                matched_via="icon+ocr",
+            )
+            for c in cells
+        ],
+        results=[
+            RecognitionResult(
+                cell=c,
+                item=it,
+                confidence=0.95,
+                is_low_confidence=False,
+                matched_via="icon+ocr",
+            )
+            for c in cells
+        ],
+        elapsed_ms=100.0,
+    )
+
+    # 1) 初始截帧时 cell[0] 上有悬停 Tooltip，随后鼠标移走 Tooltip 消失 -> 不得误报 item_moved
+    f_init = base.copy()
+    f_init[195:235, 1260:1440] = (0, 0, 0)
+    snap = build_locked_snapshot(f_init, out, cursor_pos=(1290, 230))
+    changed_vanish, rsn_vanish = has_locked_frame_changed(snap, base, cursor_pos=(500, 500))
+    assert not changed_vanish, f"Old tooltip vanishing must not clear overlay, got {rsn_vanish}"
+
+    # 2) 悬停其他件触发右侧 cell[5] 绿色兼容高亮（同物体整体加亮/偏绿，结构相关 >=0.72）-> 不得误报
+    snap2 = build_locked_snapshot(base, out, cursor_pos=(500, 500))
+    f_glow = base.copy().astype(np.int32)
+    c5 = cells[5]
+    f_glow[c5.y : c5.y + c5.h, c5.x : c5.x + c5.w, 1] += 42  # 塔科夫绿色兼容光晕
+    f_glow_u8 = np.clip(f_glow, 0, 255).astype(np.uint8)
+    changed_glow, rsn_glow = has_locked_frame_changed(snap2, f_glow_u8, cursor_pos=(500, 500))
+    assert not changed_glow, f"Compatible-slot green glow must not clear overlay, got {rsn_glow}"
+
+    # 3) 真实移走 cell[5] 物品（变为纯空暗底）-> 必须触发 item_moved
+    f_removed = base.copy()
+    f_removed[c5.y : c5.y + c5.h, c5.x : c5.x + c5.w] = (20, 22, 24)
+    changed_rm, rsn_rm = has_locked_frame_changed(snap2, f_removed, cursor_pos=(500, 500))
+    assert changed_rm and rsn_rm.startswith("item_moved")
+
+
+def test_hover_tooltip_bar_locator_and_anti_overwrite_guards(tmp_path: Path) -> None:
+    """v0.4.1 回归：纯黑灰框 Tooltip 定位器拒识裸仓库邻格 '40/40'，且锁屏悬停精查绝不覆写高置信已标格。"""
+    # 1) 裸仓库暗底无 Tooltip 细灰边框 -> _locate_tooltip_bar 返回 None
+    plain_stash = np.full((120, 220, 3), 24, dtype=np.uint8)
+    plain_stash[80:95, 150:195] = (220, 40, 40)  # 类似邻格 40/40 红字
+    assert OcrEngine._locate_tooltip_bar(plain_stash, scale=1.0) is None
+
+    # 2) 标准塔科夫纯黑细灰框 Tooltip -> 精准裁出该矩形条
+    with_tip = plain_stash.copy()
+    with_tip[10:44, 30:180] = (88, 88, 88)  # 1px 灰边框
+    with_tip[11:43, 31:179] = (0, 0, 0)     # 纯黑底
+    with_tip[20:34, 55:155:4] = (145, 145, 145)  # 模拟中文灰白字
+    crop_tip = OcrEngine._locate_tooltip_bar(with_tip, scale=1.0, rel_cursor=(60.0, 70.0))
+    assert crop_tip is not None
+    assert 28 <= crop_tip.shape[0] <= 36 and 140 <= crop_tip.shape[1] <= 152
+
+    # 3) refine_locked_output_on_hover 绝不覆盖高置信已标格，且拦截纯数字 '40/40' 与跨尺寸物品误覆写
+    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    rfid = ItemRecord(uid="rfid", name="空白 RFID 钥匙卡", short_name="空白", slots=1, width=1, height=1, best_price=493_333)
+    wd40 = ItemRecord(uid="wd40", name="400毫升WD-40", short_name="WD-40", slots=2, width=1, height=2, best_price=11_167)
+    db.save_sync_payload(
+        SyncPayload(items=[rfid, wd40], usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-04", source_endpoint="test"),
+        mode="pve",
+    )
+    from tkf_price.config import DataConfig
+    from tkf_price.models import RecognitionResult
+    from tkf_price.vision.pipeline import FrameOutput
+
+    fake_ocr = SimpleNamespace(enabled=True, read_hover_tooltip=lambda *a, **k: ("400毫升WD-40", 0.99), read_stack_count=lambda *a, **k: 1)
+    pipe = HybridVisionPipeline(cfg=AppConfig(data=DataConfig(data_dir=tmp_path)), db=db, icon_index=IconIndex({}), ocr=fake_ocr)  # type: ignore[arg-type]
+
+    cell_1x1 = GridCellBox(x=10, y=50, w=63, h=63, cols=1, rows=1)
+    # 3a) 已高置信识别 -> 永不覆写
+    out_hi = FrameOutput(
+        inventory_open=True,
+        cell_px=63.0,
+        tags=[],
+        results=[RecognitionResult(cell=cell_1x1, item=rfid, confidence=0.92, is_low_confidence=False, matched_via="icon+ocr")],
+        elapsed_ms=10.0,
+    )
+    pipe._last_cursor = (40, 80)
+    pipe._hover_since_ts = 0.0
+    assert pipe.refine_locked_output_on_hover(with_tip, out_hi, (40, 80)) is False
+    assert out_hi.results[0].item.uid == "rfid"
+
+    # 3b) 低置信 1x1 格遇到 1x2 异尺寸 Tooltip ('400毫升WD-40') -> 尺寸不匹配，拒绝覆写
+    out_lo = FrameOutput(
+        inventory_open=True,
+        cell_px=63.0,
+        tags=[],
+        results=[RecognitionResult(cell=cell_1x1, item=None, confidence=0.3, is_low_confidence=True, matched_via="unknown")],
+        elapsed_ms=10.0,
+    )
+    pipe._hover_scanned_key = None
+    assert pipe.refine_locked_output_on_hover(with_tip, out_lo, (40, 80)) is False
+    assert out_lo.results[0].item is None
+
+
+def test_state_gate_rtmdet_preflight_rescues_scav_inspect_but_blocks_negatives(tmp_path: Path) -> None:
+    """v0.4.1 回归：Scav 战局结束大检视窗（Canny 返回 False 且无装备顶栏）由 RTMDet 预检安全放行且零重复推理；跳蚤/3D 跑图仍 100% 拦截。"""
+    from tkf_price.config import DataConfig
+
+    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    cfg = AppConfig(data=DataConfig(data_dir=tmp_path))
+    icon_idx = IconIndex(buckets={})
+    blank_frame = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+
+    detect_calls = [0]
+
+    def _fake_detect(_bgr: np.ndarray) -> RtmDetDetectionResult:
+        detect_calls[0] += 1
+        return RtmDetDetectionResult(
+            items=[],
+            inspects=[DetBox(x=560, y=80, w=780, h=940, conf=0.95, cls_id=2)],
+            elapsed_ms=25.0,
+        )
+
+    # 1) 跳蚤市场负界面：detect_negative_ui_screen 先拦，连 RTMDet 预检都不触发
+    fake_ocr_flea = SimpleNamespace(
+        enabled=True,
+        is_active_gear_screen=lambda _f: False,
+        detect_negative_ui_screen=lambda _f: "flea_market",
+    )
+    pipe_flea = HybridVisionPipeline(
+        cfg=cfg,
+        db=db,
+        icon_index=icon_idx,
+        ocr=fake_ocr_flea,  # type: ignore[arg-type]
+        skip_state_gate=False,
+        rtmdet_detector=SimpleNamespace(available=True, detect=_fake_detect),  # type: ignore[arg-type]
+    )
+    out_flea = pipe_flea.scan_snapshot_high_precision(blank_frame)
+    assert out_flea.inventory_open is False
+    assert detect_calls[0] == 0
+
+    # 2) Scav 战局结束检视窗：detect_negative_ui_screen=None，RTMDet 预检高置信检视窗放行且仅调用 1 次（复用到主路径！）
+    fake_ocr_scav = SimpleNamespace(
+        enabled=True,
+        is_active_gear_screen=lambda _f: False,
+        detect_negative_ui_screen=lambda _f: None,
+        read_inspect_title=lambda _c: ("", 0.0),
+    )
+    pipe_scav = HybridVisionPipeline(
+        cfg=cfg,
+        db=db,
+        icon_index=icon_idx,
+        ocr=fake_ocr_scav,  # type: ignore[arg-type]
+        skip_state_gate=False,
+        rtmdet_detector=SimpleNamespace(available=True, detect=_fake_detect),  # type: ignore[arg-type]
+    )
+    out_scav = pipe_scav.scan_snapshot_high_precision(blank_frame)
+    assert detect_calls[0] == 1, "Preflight RTMDet result must be reused without duplicate inference!"
+    assert "rtmdet" in out_scav.stage_ms

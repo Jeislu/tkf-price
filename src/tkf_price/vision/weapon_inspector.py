@@ -129,7 +129,10 @@ _INSPECT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-_WEIGHT_TAG_RE = re.compile(r"\d+\.\d{2,3}\s*(?:千克|千|kg)\b|\d+\.\d{2,3}\s*(?:千克|千)", re.IGNORECASE)
+_WEIGHT_TAG_RE = re.compile(
+    r"\d+\.\d{2,3}\s*(?:千克|千|k[gq9e])\b|\d+\.\d{2,3}\s*(?:千克|千)",
+    re.IGNORECASE,
+)
 _INSPECT_CAT_PREFIX_KW: tuple[str, ...] = (
     "武器",
     "装备",
@@ -743,7 +746,33 @@ class WeaponInspector:
 
         if not is_weapon:
             if base_item.best_price <= 0:
-                return None, []
+                if title_is_low:
+                    return None, []
+                summary = InspectWindowSummary(
+                    x=win.x,
+                    y=win.y,
+                    w=win.w,
+                    h=win.h,
+                    is_weapon=False,
+                    title_text=title_stripped,
+                    base_item=base_item,
+                    base_price=0,
+                    mods=[],
+                    total_price=0,
+                    detail_text="不可出售",
+                )
+                rec = RecognitionResult(
+                    cell=preview_box,
+                    item=base_item,
+                    confidence=title_conf_fused,
+                    is_low_confidence=False,
+                    matched_via="inspect_item",
+                    ocr_text=title_stripped,
+                    ocr_conf=title_conf,
+                    override_price=0,
+                    detail_text="不可出售",
+                )
+                return summary, [rec]
             summary = InspectWindowSummary(
                 x=win.x,
                 y=win.y,
@@ -946,11 +975,12 @@ class WeaponInspector:
                     else:
                         adj -= 16.0
                 else:
-                    # 单品检视窗（如防弹衣/头盔/钥匙）：优先可交易本体，严防 0₽ 活动克隆或奇怪预设抢占
+                    # 单品检视窗（如防弹衣/头盔/钥匙）：优先可交易本体，严防 0₽ 活动克隆抢占同名可交易品，
+                    # 但仅施加小幅平局惩罚 (-4.0)，确保纯不可售任务/活动单品（如蓝图与技术文档）仍可正确匹配并提示“不可售”
                     if "preset" in it.tags and "默认" not in it.name and "默认" not in it.short_name:
                         adj -= 8.0
                     if it.best_price == 0 and "noFlea" in it.tags:
-                        adj -= 20.0
+                        adj -= 4.0
                     # 非武器标题但命中武器时仍偏好裸枪本体而非昂贵预设
                     if is_gun_base:
                         adj += 3.0
@@ -1148,10 +1178,11 @@ class WeaponInspector:
         else:
             ocr_results = [self.ocr.read_short_name(crop, cols=1, rows=1) for _, crop in crops]
 
-        # 对漏字槽位补跑一次批量 CLAHE+锐化增强拼图精读；若仍为空（塔科夫在武器检视窗中会把不可拆卸的核心部件如机匣/枪管/握把/护木
-        # 的右上角简称渲染为低对比度暗灰字），对顶条做线性对比度拉伸 (min-max stretch) 后直跑极速 rec-only（~4ms/槽）救回！
+        # 对漏字槽位按剩余预算决定是否补跑批量 CLAHE+锐化增强拼图精读（剩余 <550ms 时跳过慢速二轮 DBNet，
+        # 直接走下方 ~4ms/槽的极速对比度拉伸 rec-only，防止 25+ 槽长枪超预算被截断返回 0 配件！）
         empty_idxs = [i for i, (txt, _) in enumerate(ocr_results) if not txt.strip()]
-        if empty_idxs and hasattr(self.ocr, "read_short_names_batch_precise"):
+        has_enh_budget = deadline_ts is None or (deadline_ts - time.perf_counter()) >= 0.55
+        if empty_idxs and has_enh_budget and hasattr(self.ocr, "read_short_names_batch_precise"):
             enh_queries = [(crops[i][1], 1, 1) for i in empty_idxs]
             enh_res = self.ocr.read_short_names_batch_precise(
                 enh_queries, enhanced=True, chunk_size=24
@@ -1164,11 +1195,12 @@ class WeaponInspector:
         populated_indices: list[int] = []
         slot_texts: list[tuple[str, float]] = []
         for idx, ((_, crop), (txt, cf)) in enumerate(zip(crops, ocr_results, strict=True)):
-            if not txt:
+            allow_slot_fb = deadline_ts is None or (deadline_ts - time.perf_counter()) >= 0.14
+            if not txt and allow_slot_fb:
                 t2, c2 = self.ocr.read_short_name(crop, cols=1, rows=1, allow_det_fallback=False)
                 if t2 and c2 > cf:
                     txt, cf = t2, c2
-            if not txt and hasattr(self.ocr, "_run_rec_only"):
+            if not txt and allow_slot_fb and hasattr(self.ocr, "_run_rec_only"):
                 ch, cw = crop.shape[:2]
                 strip = crop[1 : max(10, int(round(ch * 0.29))), 2 : max(12, cw - 1)]
                 if strip.size > 0:
@@ -1192,7 +1224,11 @@ class WeaponInspector:
         # 2) 一次批量 DINOv2 跨尺寸视觉向量提取（~35~55ms，无视仓库占格 1×1/2×1/1×2/3×1 差异！）
         eff_deep = deep_index if deep_index is not None else self.deep_index
         q_vecs: dict[int, np.ndarray] = {}
-        if eff_deep is not None and eff_deep.enabled:
+        if (
+            eff_deep is not None
+            and eff_deep.enabled
+            and (deadline_ts is None or (deadline_ts - time.perf_counter()) >= 0.08)
+        ):
             pop_crops = [crops[i][1] for i in populated_indices]
             emb_mat = eff_deep.embed_bgr_crops(pop_crops, batch_size=32)
             for pos, orig_idx in enumerate(populated_indices):
@@ -1216,8 +1252,10 @@ class WeaponInspector:
 
         recognized: list[InspectModEntry] = []
         chamber_ammo_count = 0
+        # 单槽匹配仅需 ~1~2ms：已付出 OCR + DINOv2 成本后给予 150ms 宽限，绝不临门一脚把整枪配件清零
+        match_deadline_ts = (deadline_ts + 0.15) if deadline_ts is not None else None
         for idx in populated_indices:
-            if deadline_ts is not None and time.perf_counter() >= deadline_ts:
+            if match_deadline_ts is not None and time.perf_counter() >= match_deadline_ts:
                 break
             (sx, sy, sw, sh), crop = crops[idx]
             ocr_txt, ocr_cf = slot_texts[idx]

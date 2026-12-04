@@ -139,6 +139,35 @@ class LockedFrameSnapshot:
     cell_refs: list[tuple[tuple[int, int, int, int], np.ndarray, float]] = field(
         default_factory=list
     )  # ((x, y, w, h), inner_12x12_f32, std_f32)
+    initial_tip_rect: tuple[int, int, int, int] | None = None
+
+
+def _build_cursor_tooltip_rect(
+    cursor_pos: tuple[int, int] | None,
+    fw: int,
+    fh: int,
+) -> tuple[int, int, int, int] | None:
+    """构造宽对称鼠标 + 塔科夫中文长 Tooltip 屏蔽框，兼容向左/右/上/下弹出且防止移动鼠标误清锁屏。"""
+    if cursor_pos is None:
+        return None
+    cx, cy = cursor_pos
+    scale = max(0.75, fh / 1080.0)
+    tx0 = max(0, int(round(cx - 520 * scale)))
+    tx1 = min(fw, int(round(cx + 520 * scale)))
+    ty0 = max(0, int(round(cy - 220 * scale)))
+    ty1 = min(fh, int(round(cy + 220 * scale)))
+    return (tx0, ty0, tx1, ty1)
+
+
+def _rect_intersects(
+    box: tuple[int, int, int, int],
+    rect: tuple[int, int, int, int] | None,
+) -> bool:
+    if rect is None:
+        return False
+    x, y, w, h = box
+    tx0, ty0, tx1, ty1 = rect
+    return not (x + w <= tx0 or x >= tx1 or y + h <= ty0 or y >= ty1)
 
 
 def _extract_cell_inner_patch(
@@ -165,8 +194,9 @@ def _extract_cell_inner_patch(
 def build_locked_snapshot(
     bgr_frame: np.ndarray,
     out: FrameOutput,
+    cursor_pos: tuple[int, int] | None = None,
 ) -> LockedFrameSnapshot:
-    """在 F2 锁屏成功时构建下采样网格指纹与已标格内部缩略块。"""
+    """在 F2 锁屏成功时构建下采样网格指纹与已标格内部缩略块（记录初始光标 Tooltip 区域以防移开后误判）。"""
     fh, fw = bgr_frame.shape[:2]
     gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
     thumb = cv2.resize(gray, (40, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -203,6 +233,7 @@ def build_locked_snapshot(
         grid_thumb_gray=thumb,
         grid_mask=grid_mask,
         cell_refs=cell_refs,
+        initial_tip_rect=_build_cursor_tooltip_rect(cursor_pos, fw, fh),
     )
 
 
@@ -211,7 +242,7 @@ def has_locked_frame_changed(
     cur_bgr: np.ndarray,
     cursor_pos: tuple[int, int] | None = None,
 ) -> tuple[bool, str]:
-    """检测锁屏期间背包是否发生滚动、弹窗切换或单个物品挪动/移除（屏蔽鼠标悬停高亮与 Tooltip）。"""
+    """检测锁屏期间背包是否发生滚动、弹窗切换或单个物品挪动/移除（屏蔽宽 Tooltip 与悬停兼容槽高亮）。"""
     if cur_bgr is None or cur_bgr.size == 0:
         return False, ""
     fh, fw = cur_bgr.shape[:2]
@@ -222,22 +253,17 @@ def has_locked_frame_changed(
     cur_thumb = cv2.resize(gray, (40, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
     block_diff = np.abs(cur_thumb - snapshot.grid_thumb_gray)
 
-    # 构造鼠标 + 塔科夫悬停 Tooltip 屏蔽框，防止悬停未标格精查或移动指针误清锁屏
-    tip_rect: tuple[int, int, int, int] | None = None
+    # 构造当前与建快照时的双鼠标 Tooltip 屏蔽框，避免旧 Tooltip 消散或宽中文 Tooltip 扫过时误清全屏价签
+    tip_rect = _build_cursor_tooltip_rect(cursor_pos, fw, fh)
     unmasked_grid = snapshot.grid_mask.copy()
-    if cursor_pos is not None:
-        cx, cy = cursor_pos
-        scale = max(0.75, fh / 1080.0)
-        tx0 = max(0, int(round(cx - (360 if cx > fw * 0.72 else 80) * scale)))
-        tx1 = min(fw, int(round(cx + (80 if cx > fw * 0.72 else 360) * scale)))
-        ty0 = max(0, int(round(cy - (160 if cy > fh * 0.78 else 60) * scale)))
-        ty1 = min(fh, int(round(cy + (60 if cy > fh * 0.78 else 160) * scale)))
-        tip_rect = (tx0, ty0, tx1, ty1)
-        bx0 = max(0, int(tx0 * 40 / max(1, fw)))
-        by0 = max(0, int(ty0 * 24 / max(1, fh)))
-        bx1 = min(40, int(tx1 * 40 / max(1, fw)) + 1)
-        by1 = min(24, int(ty1 * 24 / max(1, fh)) + 1)
-        unmasked_grid[by0:by1, bx0:bx1] = False
+    for mask_rect in (tip_rect, snapshot.initial_tip_rect):
+        if mask_rect is not None:
+            tx0, ty0, tx1, ty1 = mask_rect
+            bx0 = max(0, int(tx0 * 40 / max(1, fw)))
+            by0 = max(0, int(ty0 * 24 / max(1, fh)))
+            bx1 = min(40, int(tx1 * 40 / max(1, fw)) + 1)
+            by1 = min(24, int(ty1 * 24 / max(1, fh)) + 1)
+            unmasked_grid[by0:by1, bx0:bx1] = False
 
     # 1) 宏观区域变化检测：滚动条上下滚动、打开/关闭容器弹窗、切换页签
     if int(np.count_nonzero(unmasked_grid)) >= 4:
@@ -245,7 +271,7 @@ def has_locked_frame_changed(
         if changed_frac >= 0.18:
             return True, f"grid_scroll_or_layout({changed_frac:.0%})"
 
-    # 2) 单格结构变化检测：零均值结构差抗悬停提亮，精准捕获拖走/Ctrl+点击/替换单个物品
+    # 2) 单格结构变化检测：结合零均值 MAD + 归一化相关系数（抗悬停提亮与塔科夫兼容配件绿/黄高亮）
     for box, ref_patch, ref_std in snapshot.cell_refs:
         x, y, w, h = box
         extracted = _extract_cell_inner_patch(gray, box)
@@ -261,17 +287,21 @@ def has_locked_frame_changed(
         if struct_mad < 9.0:
             continue
 
-        in_tip = False
+        # 归一化结构相关性：同物品因悬停或兼容槽绿/黄高亮变亮时相关性仍 >=0.72，绝不误判为挪动物品！
+        corr = 0.0
+        if ref_std >= 4.0 and cur_std >= 4.5:
+            denom = float(np.linalg.norm(ref_zm) * np.linalg.norm(cur_zm))
+            if denom > 1e-6:
+                corr = float(np.dot(ref_zm.ravel(), cur_zm.ravel()) / denom)
+
         cursor_inside = False
         if cursor_pos is not None:
             cx, cy = cursor_pos
             cursor_inside = x <= cx <= x + w and y <= cy <= y + h
-        if tip_rect is not None:
-            tx0, ty0, tx1, ty1 = tip_rect
-            in_tip = not (x + w <= tx0 or x >= tx1 or y + h <= ty0 or y >= ty1)
+        in_tip = _rect_intersects(box, tip_rect) or _rect_intersects(box, snapshot.initial_tip_rect)
 
-        if not in_tip and struct_mad >= 11.0 and raw_mad >= 11.0:
-            return True, f"item_moved(struct={struct_mad:.1f},raw={raw_mad:.1f})"
+        if not in_tip and struct_mad >= 14.0 and raw_mad >= 14.0 and (cur_std < 4.5 or corr < 0.72):
+            return True, f"item_moved(struct={struct_mad:.1f},raw={raw_mad:.1f},corr={corr:.2f})"
         # 若玩家在光标正下方把物品 Ctrl+点击收走/丢弃，原格内直接变回低方差暗灰空格
         if cursor_inside and ref_std >= 10.0 and cur_std < 4.5 and struct_mad >= 9.0:
             return True, f"item_removed_under_cursor(std={ref_std:.1f}->{cur_std:.1f})"
@@ -320,6 +350,8 @@ class VisionWorker(QObject):
         locked_out: FrameOutput | None = None
         locked_snapshot: LockedFrameSnapshot | None = None
         locked_close_streak = 0
+        locked_fg_miss_streak = 0
+        locked_item_move_streak = 0
         locked_err_streak = 0
         last_close_check_ts = 0.0
         try:
@@ -358,15 +390,21 @@ class VisionWorker(QObject):
 
                     if rect is None or not rect.is_foreground:
                         if locked_active:
-                            locked_active = False
-                            locked_out = None
-                            locked_snapshot = None
-                            locked_close_streak = 0
-                            locked_err_streak = 0
-                            self.frame_ready.emit(rect, None)
-                            self.status_banner.emit(None, "", 0)
+                            locked_fg_miss_streak += 1
+                            # 3 拍 (~360ms) 前台防抖，防止后台程序/系统通知瞬时抢焦点导致悬浮价签闪烁消失
+                            if locked_fg_miss_streak >= 3:
+                                locked_active = False
+                                locked_out = None
+                                locked_snapshot = None
+                                locked_close_streak = 0
+                                locked_fg_miss_streak = 0
+                                locked_item_move_streak = 0
+                                locked_err_streak = 0
+                                self.frame_ready.emit(rect, None)
+                                self.status_banner.emit(None, "", 0)
                         self._stop_event.wait(0.12)
                         continue
+                    locked_fg_miss_streak = 0
 
                     if clear_pressed:
                         locked_active = False
@@ -411,8 +449,36 @@ class VisionWorker(QObject):
                         if out.tags:
                             locked_active = True
                             locked_out = out
-                            locked_snapshot = build_locked_snapshot(grab.frame_bgr, out)
+                            # 扫描耗时 ~2s 期间鼠标或 Tooltip 可能已变化：优先用刚结束时的最新帧建锁屏基准，
+                            # 避免 0.45s 后对比 2s 前旧帧导致不移动鼠标也秒清价签！
+                            snap_frame = grab.frame_bgr
+                            snap_cursor = grab.cursor_rel_pos
+                            initial_snap = build_locked_snapshot(
+                                snap_frame, out, cursor_pos=snap_cursor
+                            )
+                            try:
+                                post_grab = self.capture.grab_single_frame()
+                                if (
+                                    post_grab is not None
+                                    and post_grab.window_rect.is_foreground
+                                    and post_grab.frame_bgr.shape == snap_frame.shape
+                                ):
+                                    macro_chg, macro_rsn = has_locked_frame_changed(
+                                        initial_snap,
+                                        post_grab.frame_bgr,
+                                        cursor_pos=post_grab.cursor_rel_pos,
+                                    )
+                                    if not (macro_chg and macro_rsn.startswith("grid_scroll")):
+                                        snap_frame = post_grab.frame_bgr
+                                        snap_cursor = post_grab.cursor_rel_pos
+                            except Exception:
+                                pass
+                            locked_snapshot = build_locked_snapshot(
+                                snap_frame, out, cursor_pos=snap_cursor
+                            )
                             locked_close_streak = 0
+                            locked_fg_miss_streak = 0
+                            locked_item_move_streak = 0
                             locked_err_streak = 0
                             last_close_check_ts = time.monotonic()
                             self.frame_ready.emit(grab.window_rect, out)
@@ -451,6 +517,13 @@ class VisionWorker(QObject):
                                 f"未检测到可标价物品（请打开背包/仓库后按 {scan_hk}）",
                                 2200,
                             )
+                            logger.info(
+                                "快捷键扫描未检出可标价物品: inventory_open=%s, results=%d, 耗时 %.0f ms | stages=%s",
+                                out.inventory_open,
+                                len(out.results),
+                                out.elapsed_ms,
+                                getattr(out, "stage_ms", {}),
+                            )
                         self._stop_event.wait(0.05)
                         continue
 
@@ -475,26 +548,54 @@ class VisionWorker(QObject):
                                         still_inv = self.pipeline.ocr.is_active_gear_screen(
                                             chk.frame_bgr
                                         )
+                                    pre_changed: tuple[bool, str] | None = None
+                                    if (not still_inv) and locked_snapshot is not None:
+                                        # Scav 战局结束 / 大幅武器检视窗遮挡导致 Canny 比例越界时：
+                                        # 只要锁屏基准画面像素未发生滚动或变动，说明玩家仍停留在当前检视/结算界面，绝不误清！
+                                        pre_changed = has_locked_frame_changed(
+                                            locked_snapshot,
+                                            chk.frame_bgr,
+                                            cursor_pos=chk.cursor_rel_pos,
+                                        )
+                                        if not pre_changed[0]:
+                                            still_inv = True
                                     if still_inv:
                                         locked_close_streak = 0
                                         if locked_snapshot is not None:
-                                            changed, reason = has_locked_frame_changed(
-                                                locked_snapshot,
-                                                chk.frame_bgr,
-                                                cursor_pos=chk.cursor_rel_pos,
+                                            changed, reason = (
+                                                pre_changed
+                                                if pre_changed is not None
+                                                else has_locked_frame_changed(
+                                                    locked_snapshot,
+                                                    chk.frame_bgr,
+                                                    cursor_pos=chk.cursor_rel_pos,
+                                                )
                                             )
                                             if changed:
-                                                logger.info(
-                                                    "检测到背包滚动/物品变动 (%s)，已自动清空锁屏旧价签",
-                                                    reason,
+                                                is_macro = reason.startswith(
+                                                    ("grid_scroll", "resolution_changed")
                                                 )
-                                                locked_active = False
-                                                locked_out = None
-                                                locked_snapshot = None
-                                                locked_close_streak = 0
-                                                self.frame_ready.emit(chk.window_rect, None)
-                                                self.status_banner.emit(None, "", 0)
-                                                continue
+                                                if is_macro:
+                                                    locked_item_move_streak = 2
+                                                else:
+                                                    # 单格变化需连续 2 拍 (~0.9s) 确认，彻底消除鼠标扫过/Tooltip 瞬时遮挡误清全屏
+                                                    locked_item_move_streak += 1
+                                                if locked_item_move_streak >= 2:
+                                                    logger.info(
+                                                        "检测到背包滚动/物品变动 (%s)，已自动清空锁屏旧价签",
+                                                        reason,
+                                                    )
+                                                    locked_active = False
+                                                    locked_out = None
+                                                    locked_snapshot = None
+                                                    locked_close_streak = 0
+                                                    locked_fg_miss_streak = 0
+                                                    locked_item_move_streak = 0
+                                                    self.frame_ready.emit(chk.window_rect, None)
+                                                    self.status_banner.emit(None, "", 0)
+                                                    continue
+                                            else:
+                                                locked_item_move_streak = 0
                                         if locked_out is not None and chk.cursor_rel_pos is not None:
                                             if self.pipeline.refine_locked_output_on_hover(
                                                 chk.frame_bgr, locked_out, chk.cursor_rel_pos
@@ -502,8 +603,11 @@ class VisionWorker(QObject):
                                                 from dataclasses import replace as _dc_replace
 
                                                 locked_snapshot = build_locked_snapshot(
-                                                    chk.frame_bgr, locked_out
+                                                    chk.frame_bgr,
+                                                    locked_out,
+                                                    cursor_pos=chk.cursor_rel_pos,
                                                 )
+                                                locked_item_move_streak = 0
                                                 self.frame_ready.emit(
                                                     chk.window_rect,
                                                     _dc_replace(

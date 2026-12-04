@@ -349,16 +349,103 @@ def test_compute_best_price_low_liquidity_mod_guard() -> None:
     )
     assert best_rare == 180_000 and src_rare == PriceSource.FLEA
 
-    # 3) 非配件物品（如 1 单稀缺神秘钥匙）绝不拦截
+    # 3) 真实高底价稀缺神秘钥匙（如 RB-PKPM base=250,000, offers=1, 300万手续费远低于售价）绝不拦截
     _, best_key, src_key = compute_best_price(
         flea_avg24h=3_000_000,
         flea_last_low=2_900_000,
-        trader_price_rub=2_000,
-        base_price=3_000,
+        trader_price_rub=127_500,
+        base_price=250_000,
         last_offer_count=1,
         is_mod=False,
     )
     assert best_key == 3_000_000 and src_key == PriceSource.FLEA
+
+
+def test_compute_best_price_universal_pve_impossible_fee_spike_guard() -> None:
+    """v0.4.1 回归：全品类 PvE 亏税孤单天价虚标护栏，拦截假大红同时 100% 保护真实高价钥匙卡。"""
+    # 1) Team Wendy EXFIL 盔罩：base=1,500, trader=750, 1 单标 529,444₽ (光手续费 714,478₽ > 售价!) -> 必须回退商人 750₽
+    _, best_exfil, src_exfil = compute_best_price(
+        flea_avg24h=529_444,
+        flea_last_low=888_888,
+        trader_price_rub=750,
+        base_price=1_500,
+        last_offer_count=1,
+        is_mod=False,
+    )
+    assert best_exfil == 750 and src_exfil == PriceSource.TRADER
+
+    # 2) C-3 舱室钥匙卡：base=660,000, trader=336,600, 2 单标 7100 万 (手续费 4197 万占 59%) -> 回退商人 336,600₽
+    _, best_c3, src_c3 = compute_best_price(
+        flea_avg24h=70_999_999,
+        flea_last_low=55_555_555,
+        trader_price_rub=336_600,
+        base_price=660_000,
+        last_offer_count=2,
+        is_mod=False,
+    )
+    assert best_c3 == 336_600 and src_c3 == PriceSource.TRADER
+
+    # 3) 真实空白 RFID 钥匙卡：base=700,000, trader=357,000, 56 单均价 493,333₽ (手续费仅 37,160₽) -> 完整保留跳蚤价
+    _, best_rfid, src_rfid = compute_best_price(
+        flea_avg24h=493_333,
+        flea_last_low=495_000,
+        trader_price_rub=357_000,
+        base_price=700_000,
+        last_offer_count=56,
+        is_mod=False,
+    )
+    assert best_rfid == 493_333 and src_rfid == PriceSource.FLEA
+
+    # 4) 真实 RB-PKPM 符号钥匙：base=250,000, trader=127,500, 1 单 1723 万 (手续费占比 44% < 55%) -> 保留跳蚤价
+    _, best_pkpm, src_pkpm = compute_best_price(
+        flea_avg24h=17_238_955,
+        flea_last_low=12_500_000,
+        trader_price_rub=127_500,
+        base_price=250_000,
+        last_offer_count=1,
+        is_mod=False,
+    )
+    assert best_pkpm == 17_238_955 and src_pkpm == PriceSource.FLEA
+
+
+def test_build_overlay_tag_unsellable_inspect_item() -> None:
+    """v0.4.1 回归：单品检视窗命中不可售活动/任务物品 (best_price=0) 时显式输出“不可售”提示，普通仓库格不受影响。"""
+    cfg = DisplayConfig()
+    unsellable = ItemRecord(
+        uid="bp_event",
+        name="蓝图与技术文档",
+        short_name="蓝图",
+        slots=4,
+        width=2,
+        height=2,
+        best_price=0,
+        best_source=PriceSource.NONE,
+        tags=["noFlea"],
+    )
+    cell = GridCellBox(x=572, y=324, w=774, h=198, cols=6, rows=3)
+    rec_inspect = RecognitionResult(
+        cell=cell,
+        item=unsellable,
+        confidence=0.92,
+        is_low_confidence=False,
+        matched_via="inspect_item",
+        override_price=0,
+        detail_text="不可出售",
+    )
+    tag_inspect = build_overlay_tag(rec_inspect, cfg)
+    assert tag_inspect is not None
+    assert tag_inspect.price == 0
+    assert tag_inspect.price_text == "不可售"
+
+    # 普通仓库格仍不给 0₽ 物品贴标
+    rec_grid = RecognitionResult(
+        cell=GridCellBox(x=100, y=100, w=126, h=126, cols=2, rows=2),
+        item=unsellable,
+        confidence=0.92,
+        is_low_confidence=False,
+        matched_via="icon+ocr",
+    )
+    assert build_overlay_tag(rec_grid, cfg) is None
 
 
 def test_estimate_flea_fee_and_optional_net_price_deduction() -> None:
