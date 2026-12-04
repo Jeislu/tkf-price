@@ -247,3 +247,208 @@ def test_model_registry_verifies_sha256_and_rejects_tampered_mirror(tmp_path: Pa
     assert out is not None
     assert out.read_bytes() == good_bytes
     assert verify_model_file(out, spec) is True
+
+
+def test_frozen_check_for_updates_compares_release_semver_and_parses_sha256() -> None:
+    """v0.4.2 回归：独立打包版 (.exe) 严格按 GitHub Releases 语义版本号比对，并提取 SHA-256 摘要。"""
+    from tkf_price.updater import _extract_release_sha256, _is_newer_version
+
+    assert _is_newer_version("v0.4.2", "0.4.1") is True
+    assert _is_newer_version("v0.4.2", "0.4.2") is False
+    assert _is_newer_version("v0.4.1", "0.4.2") is False
+    assert _is_newer_version("v0.10.0", "0.4.9") is True
+
+    sha = "a" * 64
+    assert _extract_release_sha256({"digest": f"sha256:{sha}"}, "") == sha
+    assert _extract_release_sha256(None, f"- SHA-256：`{sha}`") == sha
+
+    with patch(
+        "tkf_price.updater._fetch_latest_release",
+        return_value=(
+            "v0.4.2",
+            "tkf-price v0.4.2",
+            "2026-12-04T15:00:00Z",
+            "https://github.com/Jeislu/tkf-price/releases/download/v0.4.2/tkf-price-windows-x64.zip",
+            sha,
+        ),
+    ):
+        r_new = check_for_updates(is_frozen=True, current_version="0.4.1")
+        assert r_new.has_update is True
+        assert r_new.is_release_update is True
+        assert r_new.short_remote == "v0.4.2"
+        assert r_new.asset_sha256 == sha
+
+        r_same = check_for_updates(is_frozen=True, current_version="0.4.2")
+        assert r_same.has_update is False
+
+
+def test_download_frozen_release_zip_enforces_official_host_and_sha256(tmp_path: Path) -> None:
+    """v0.4.2 安全回归：独立更新包拒绝非官方域名，校验 SHA-256 拦截被篡改的回退镜像。"""
+    import hashlib
+
+    import pytest
+
+    from tkf_price.updater import _download_frozen_release_zip
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("tkf-price.exe", b"MZ_NEW_EXE" * 200)
+    good_zip = buf.getvalue()
+    good_sha = hashlib.sha256(good_zip).hexdigest()
+
+    # 1) 非官方域名直接拒绝
+    with pytest.raises(ValueError):
+        _download_frozen_release_zip(
+            "https://evil.example/tkf-price-windows-x64.zip",
+            tmp_path / "evil.zip",
+            expected_sha256=good_sha,
+            min_bytes=100,
+        )
+
+    # 2) 官方直连失败 + 镜像 SHA-256 被篡改 -> 必须拒绝并清理 .part
+    class _StreamResp:
+        def __init__(self, status: int, data: bytes) -> None:
+            self._status = status
+            self._data = data
+
+        def __enter__(self) -> _StreamResp:
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            if self._status >= 400:
+                raise RuntimeError(f"HTTP {self._status}")
+
+        def iter_bytes(self, chunk_size: int = 131072):
+            yield self._data
+
+    seen_urls: list[str] = []
+
+    class _FakeTamperedClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self) -> _FakeTamperedClient:
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def stream(self, method: str, url: str) -> _StreamResp:
+            seen_urls.append(url)
+            if url.startswith("https://github.com/"):
+                return _StreamResp(502, b"")
+            return _StreamResp(200, b"TAMPERED_DATA" * 200)
+
+    with patch("tkf_price.updater.httpx.Client", _FakeTamperedClient):
+        with pytest.raises(RuntimeError, match="SHA-256"):
+            _download_frozen_release_zip(
+                "https://github.com/Jeislu/tkf-price/releases/download/v0.4.2/tkf-price-windows-x64.zip",
+                tmp_path / "bad.zip",
+                expected_sha256=good_sha,
+                min_bytes=100,
+            )
+    assert len(seen_urls) == 2
+    assert not (tmp_path / "bad.zip").exists()
+    assert not (tmp_path / "bad.zip.part").exists()
+
+    # 3) 镜像 SHA-256 一致 -> 校验通过落盘
+    class _FakeGoodMirrorClient(_FakeTamperedClient):
+        def stream(self, method: str, url: str) -> _StreamResp:
+            if url.startswith("https://github.com/"):
+                return _StreamResp(502, b"")
+            return _StreamResp(200, good_zip)
+
+    with patch("tkf_price.updater.httpx.Client", _FakeGoodMirrorClient):
+        out_sha = _download_frozen_release_zip(
+            "https://github.com/Jeislu/tkf-price/releases/download/v0.4.2/tkf-price-windows-x64.zip",
+            tmp_path / "good.zip",
+            expected_sha256=good_sha,
+            min_bytes=100,
+        )
+    assert out_sha == good_sha
+    assert (tmp_path / "good.zip").read_bytes() == good_zip
+
+
+def test_frozen_exe_self_update_powershell_swap_preserves_data_and_config(tmp_path: Path) -> None:
+    """v0.4.2 端到端实测：独立版生成 PowerShell 助手并在含中文路径目录真实完成替换、保留 data/config.yaml 与清理暂存。"""
+    import shutil
+    import subprocess
+    import sys
+
+    from tkf_price.updater import _prepare_frozen_exe_update
+
+    if sys.platform != "win32":
+        return
+
+    app_dir = tmp_path / "逃离塔科夫 tkf-price"
+    (app_dir / "_internal").mkdir(parents=True)
+    (app_dir / "data").mkdir(parents=True)
+    (app_dir / "tkf-price.exe").write_bytes(b"OLD_EXE_V041")
+    (app_dir / "tkf-sync.exe").write_bytes(b"OLD_SYNC_V041")
+    (app_dir / "_internal" / "old_lib.dll").write_bytes(b"OLD_DLL")
+    (app_dir / "config.yaml").write_text("user_hotkey: F4\n", encoding="utf-8")
+    (app_dir / "data" / "tarkov_prices.db").write_bytes(b"USER_PRICES_DB")
+
+    # 构造模拟新版 Release ZIP（含新 exe、新 _internal、默认 config.yaml 与 config.default.yaml）
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("tkf-price.exe", b"NEW_EXE_V042")
+        zf.writestr("tkf-sync.exe", b"NEW_SYNC_V042")
+        zf.writestr("_internal/new_lib.dll", b"NEW_DLL_V042")
+        zf.writestr("config.yaml", "default_should_not_overwrite: true\n")
+        zf.writestr("config.default.yaml", "default_template: v042\n")
+    fake_zip_bytes = zip_buf.getvalue()
+
+    def _fake_dl(asset_url: str, dest_zip: Path, expected_sha256: str = "", min_bytes: int = 0) -> str:
+        dest_zip.write_bytes(fake_zip_bytes)
+        return "0" * 64
+
+    with patch("tkf_price.updater._download_frozen_release_zip", side_effect=_fake_dl):
+        res = _prepare_frozen_exe_update(
+            app_dir=app_dir,
+            target_tag="v0.4.2",
+            asset_url="https://github.com/Jeislu/tkf-price/releases/download/v0.4.2/tkf-price-windows-x64.zip",
+            min_bytes=10,
+        )
+
+    assert res.updated is True
+    assert res.new_sha == "v0.4.2"
+    helper = Path(res.helper_script)
+    assert helper.exists()
+    stage_root = helper.parent
+
+    ps_exe = shutil.which("powershell.exe") or "powershell.exe"
+    proc = subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(helper),
+            "-ParentPid",
+            "0",
+            "-SkipRelaunch",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Helper failed: stdout={proc.stdout} stderr={proc.stderr}"
+
+    # 校验程序与 _internal 已完整替换、旧目录已清理、用户配置与数据库毫发无损！
+    assert (app_dir / "tkf-price.exe").read_bytes() == b"NEW_EXE_V042"
+    assert (app_dir / "tkf-sync.exe").read_bytes() == b"NEW_SYNC_V042"
+    assert (app_dir / "_internal" / "new_lib.dll").read_bytes() == b"NEW_DLL_V042"
+    assert not (app_dir / "_internal" / "old_lib.dll").exists()
+    assert not (app_dir / "_internal.old_update").exists()
+    assert (app_dir / "config.default.yaml").read_text(encoding="utf-8") == "default_template: v042\n"
+    assert (app_dir / "config.yaml").read_text(encoding="utf-8") == "user_hotkey: F4\n"
+    assert (app_dir / "data" / "tarkov_prices.db").read_bytes() == b"USER_PRICES_DB"
+    assert (app_dir / "data" / "update_helper.log").exists()
+    assert not stage_root.exists()

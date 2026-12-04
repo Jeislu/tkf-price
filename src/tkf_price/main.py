@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import logging
+import os
 import random
 import sys
 import threading
@@ -32,7 +33,12 @@ from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import TarkovApiClient
 from tkf_price.overlay.renderer import PriceOverlayWindow
 from tkf_price.overlay.tray import TrayController
-from tkf_price.updater import apply_hot_update, check_for_updates, relaunch_current_process
+from tkf_price.updater import (
+    apply_hot_update,
+    check_for_updates,
+    launch_frozen_update_helper,
+    relaunch_current_process,
+)
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline
 from tkf_price.vision.rtmdet_detector import RTMDET_MODEL_FILENAME, RtmDetGridDetector
@@ -681,7 +687,7 @@ class TarkovPriceApp(QObject):
 
     sync_finished = Signal(str)  # 后台物价刷新完成后通知 Qt 主线程刷新托盘状态
     update_notice = Signal(str, str, str)  # (title, body, tray_menu_label)
-    update_restart_ready = Signal(str)  # 代码热更新完成后触发主线程安全重启生效
+    update_restart_ready = Signal(str, str)  # (new_version_or_sha, helper_script_or_empty)
 
     def __init__(self, cfg: AppConfig, config_path: str | None = None) -> None:
         super().__init__()
@@ -1229,14 +1235,19 @@ class TarkovPriceApp(QObject):
                 if not chk.has_update:
                     self.update_notice.emit(
                         "已是最新版本",
-                        f"当前代码已是最新 ({chk.short_remote})，无需更新。",
+                        f"当前已是最新版本 ({chk.short_remote or chk.short_local})，无需更新。",
                         "检查并热更新程序",
                     )
                     return
 
+                dl_tip = (
+                    f"发现新版本 {chk.short_remote}，正在下载独立更新包（完成后自动替换重启，保留 data 与配置）..."
+                    if chk.is_release_update
+                    else f"发现新版本 {chk.short_remote}，正在下载并增量替换代码（保留本地物价与索引）..."
+                )
                 self.update_notice.emit(
                     "正在热更新",
-                    f"发现新版本 {chk.short_remote}，正在下载并增量替换代码（保留本地物价与索引）...",
+                    dl_tip,
                     "正在下载热更新...",
                 )
                 applied = apply_hot_update(
@@ -1246,11 +1257,16 @@ class TarkovPriceApp(QObject):
                     repo=ucfg.repo,
                     branch=ucfg.branch,
                     github_token=ucfg.github_token,
+                    asset_url=chk.asset_url,
+                    asset_sha256=chk.asset_sha256,
                 )
                 if not applied.updated:
                     self.update_notice.emit("更新提示", applied.message, "检查并热更新程序")
                     return
-                self.update_restart_ready.emit(applied.new_sha or chk.remote_sha)
+                self.update_restart_ready.emit(
+                    applied.new_sha or chk.remote_sha,
+                    applied.helper_script or "",
+                )
             except Exception as exc:
                 logger.warning("热更新失败: %s", exc)
                 self.update_notice.emit("热更新失败", f"下载或应用更新失败：{exc}", "检查并热更新程序")
@@ -1265,8 +1281,35 @@ class TarkovPriceApp(QObject):
         if body:
             self.tray.show_message(title, body, duration_ms=4000)
 
-    def _on_update_restart_ready(self, new_sha: str) -> None:
-        short = new_sha[:7] if new_sha else "latest"
+    def _on_update_restart_ready(self, new_sha: str, helper_script: str = "") -> None:
+        short = (
+            new_sha
+            if (new_sha and new_sha.lower().startswith("v"))
+            else (new_sha[:7] if new_sha else "latest")
+        )
+        if helper_script:
+            logger.info("独立版更新包已就绪 (%s)，正在释放互斥锁并移交后台助手替换重启...", short)
+            self.tray.show_message(
+                "更新包已就绪",
+                f"正在升级至 {short}，程序将自动退出替换并重启生效...",
+                duration_ms=2500,
+            )
+            self.shutdown(quit_app=False)
+            _release_single_instance_mutex()
+            try:
+                launch_frozen_update_helper(helper_script, parent_pid=os.getpid())
+            except Exception as exc:
+                logger.exception("启动独立版更新助手失败: %s", exc)
+                _show_win_dialog(
+                    "自动更新失败",
+                    f"新版 {short} 已下载但未能启动替换助手（{exc}）。\n请从 GitHub Releases 手动下载覆盖。",
+                    is_error=True,
+                )
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+            return
+
         logger.info("热更新完成 (%s)，正在释放互斥锁并自动重启生效...", short)
         self.tray.show_message("热更新完成", f"已更新至 {short}，正在自动重启生效...", duration_ms=2000)
         self.shutdown(quit_app=False)

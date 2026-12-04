@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import logging
 import os
@@ -16,15 +17,28 @@ import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 
+from tkf_price import __version__ as _LOCAL_APP_VERSION
 from tkf_price.config import _runtime_app_dir, load_config
 
 logger = logging.getLogger(__name__)
 
 GITHUB_REPO = "Jeislu/tkf-price"
 GITHUB_BRANCH = "main"
+FROZEN_ASSET_NAME = "tkf-price-windows-x64.zip"
+_OFFICIAL_RELEASE_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+)
+_SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
 
 _SYNC_ROOT_FILES: tuple[str, ...] = (
     "config.default.yaml",
@@ -43,14 +57,25 @@ class UpdateCheckResult:
     remote_message: str = ""
     remote_date: str = ""
     error: str = ""
+    asset_url: str = ""
+    asset_sha256: str = ""
+    is_release_update: bool = False
 
     @property
     def short_remote(self) -> str:
-        return self.remote_sha[:7] if self.remote_sha else ""
+        if not self.remote_sha:
+            return ""
+        if self.is_release_update or self.remote_sha.lower().startswith("v"):
+            return self.remote_sha
+        return self.remote_sha[:7]
 
     @property
     def short_local(self) -> str:
-        return self.local_sha[:7] if self.local_sha else "unknown"
+        if not self.local_sha:
+            return "unknown"
+        if self.is_release_update or self.local_sha.lower().startswith("v"):
+            return self.local_sha
+        return self.local_sha[:7]
 
 
 @dataclass
@@ -59,6 +84,99 @@ class UpdateApplyResult:
     new_sha: str = ""
     deps_changed: bool = False
     message: str = ""
+    helper_script: str = ""
+
+
+def _parse_semver(version_text: str) -> tuple[int, ...]:
+    """解析语义化版本号（如 'v0.4.2' / '0.4.2' -> (0, 4, 2)），无法解析时返回空元组。"""
+    cleaned = (version_text or "").strip().lstrip("vV")
+    m = re.match(r"^(\d+(?:\.\d+)*)", cleaned)
+    if not m:
+        return ()
+    return tuple(int(p) for p in m.group(1).split("."))
+
+
+def _is_newer_version(remote_ver: str, local_ver: str) -> bool:
+    rv = _parse_semver(remote_ver)
+    lv = _parse_semver(local_ver)
+    if not rv or not lv:
+        return False
+    max_len = max(len(rv), len(lv))
+    rv_pad = rv + (0,) * (max_len - len(rv))
+    lv_pad = lv + (0,) * (max_len - len(lv))
+    return rv_pad > lv_pad
+
+
+def _extract_release_sha256(asset_obj: dict | None, release_body: str = "") -> str:
+    """优先读取 GitHub Asset 原生 digest 字段，其次从 Release 说明中的 SHA-256 校验行提取 64 位摘要。"""
+    if isinstance(asset_obj, dict):
+        digest = str(asset_obj.get("digest") or "").strip().lower()
+        if digest.startswith("sha256:") and re.fullmatch(r"[0-9a-f]{64}", digest[7:]):
+            return digest[7:]
+    if release_body:
+        for line in release_body.splitlines():
+            if "sha-256" in line.lower() or "sha256" in line.lower():
+                m = _SHA256_RE.search(line)
+                if m:
+                    return m.group(1).lower()
+    return ""
+
+
+def _fetch_latest_release(
+    repo: str = GITHUB_REPO,
+    github_token: str = "",
+    timeout_sec: float = 6.0,
+    asset_name: str = FROZEN_ASSET_NAME,
+) -> tuple[str, str, str, str, str]:
+    """查询 GitHub Releases 最新正式版本，返回 (tag, title, published_at, asset_url, asset_sha256)。"""
+    repo = _validate_repo_slug(repo)
+    token = _resolve_token(github_token)
+    base_headers = {"User-Agent": "tkf-price-updater/0.4"}
+    api_headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        api_headers["Authorization"] = f"Bearer {token}"
+
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    with httpx.Client(timeout=timeout_sec, follow_redirects=True, headers=base_headers) as client:
+        # 1. 官方 Releases API（仅对 api.github.com 携带可选 Token）
+        try:
+            resp = client.get(api_url, headers=api_headers)
+            if resp.status_code == 200:
+                payload = resp.json()
+                tag = str(payload.get("tag_name") or "").strip()
+                title = str(payload.get("name") or tag).strip()
+                pub = str(payload.get("published_at") or "").strip()
+                body = str(payload.get("body") or "")
+                assets = payload.get("assets") or []
+                matched_asset: dict | None = None
+                for a in assets:
+                    if isinstance(a, dict) and str(a.get("name") or "") == asset_name:
+                        matched_asset = a
+                        break
+                asset_url = str((matched_asset or {}).get("browser_download_url") or "").strip()
+                if tag and not asset_url:
+                    asset_url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
+                sha256 = _extract_release_sha256(matched_asset, body)
+                if tag and _parse_semver(tag):
+                    return tag, title, pub, asset_url, sha256
+        except Exception:
+            pass
+
+        # 2. 免 API 限流兜底：跟随 github.com/releases/latest 302 跳转解析最新 Tag（绝不发 Token）
+        try:
+            latest_web = f"https://github.com/{repo}/releases/latest"
+            resp = client.get(latest_web)
+            final_url = str(resp.url)
+            m_tag = re.search(r"/releases/tag/([^/?#]+)", final_url)
+            if m_tag:
+                tag = m_tag.group(1).strip()
+                if _parse_semver(tag):
+                    asset_url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
+                    return tag, f"tkf-price {tag}", "", asset_url, ""
+        except Exception:
+            pass
+
+    raise RuntimeError("无法连接 GitHub Releases 查询最新打包版本（请检查网络或稍后重试）")
 
 
 def _resolve_token(github_token: str = "") -> str:
@@ -239,8 +357,41 @@ def check_for_updates(
     repo: str = GITHUB_REPO,
     branch: str = GITHUB_BRANCH,
     github_token: str = "",
+    *,
+    is_frozen: bool | None = None,
+    current_version: str | None = None,
 ) -> UpdateCheckResult:
-    """检查远端是否有更新。断网或超时安全返回 has_update=False，绝不抛错阻塞启动。"""
+    """检查远端是否有更新。独立打包版 (.exe) 对比 GitHub Releases 版本号；源码版对比分支 Commit SHA。"""
+    frozen = getattr(sys, "frozen", False) if is_frozen is None else bool(is_frozen)
+    if frozen:
+        local_ver = (current_version or _LOCAL_APP_VERSION).strip()
+        local_tag = local_ver if local_ver.lower().startswith("v") else f"v{local_ver}"
+        try:
+            tag, title, pub, asset_url, asset_sha = _fetch_latest_release(
+                repo=repo,
+                github_token=github_token,
+                timeout_sec=max(timeout_sec, 6.0),
+            )
+        except Exception as exc:
+            return UpdateCheckResult(
+                has_update=False,
+                local_sha=local_tag,
+                remote_sha="",
+                error=str(exc),
+                is_release_update=True,
+            )
+        has_upd = _is_newer_version(tag, local_ver)
+        return UpdateCheckResult(
+            has_update=has_upd,
+            local_sha=local_tag,
+            remote_sha=tag,
+            remote_message=title,
+            remote_date=pub,
+            asset_url=asset_url,
+            asset_sha256=asset_sha,
+            is_release_update=True,
+        )
+
     root = (app_dir or _runtime_app_dir()).resolve()
     ddir = (data_dir or (root / "data")).resolve()
     local_sha = get_local_commit(root, ddir)
@@ -445,6 +596,308 @@ def _try_git_fast_forward(app_dir: Path, branch: str = GITHUB_BRANCH) -> tuple[b
         return False, ""
 
 
+def _download_frozen_release_zip(
+    asset_url: str,
+    dest_zip: Path,
+    expected_sha256: str = "",
+    min_bytes: int = 10_000_000,
+    timeout_sec: float = 300.0,
+) -> str:
+    """流式下载独立打包版 Release ZIP 并执行完整性/SHA-256 校验（无已验证摘要时严禁走第三方代理）。"""
+    parsed = urlparse(asset_url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _OFFICIAL_RELEASE_HOSTS:
+        raise ValueError(f"拒绝从非官方域名下载独立更新包: {asset_url}")
+
+    exp_sha = (expected_sha256 or "").strip().lower()
+    if exp_sha and not re.fullmatch(r"[0-9a-f]{64}", exp_sha):
+        exp_sha = ""
+
+    candidate_urls: list[str] = [asset_url]
+    # 仅在官方 API 已提供 64 位 SHA-256 强校验摘要时，允许直连失败后回退国内镜像（校验不通过立即删除拒收！）
+    if exp_sha and asset_url.startswith("https://github.com/"):
+        candidate_urls.append(f"https://ghfast.top/{asset_url}")
+
+    headers = {"User-Agent": "tkf-price-updater/0.4"}
+    dest_zip.parent.mkdir(parents=True, exist_ok=True)
+    last_err: Exception | None = None
+
+    with httpx.Client(timeout=timeout_sec, follow_redirects=True, headers=headers) as client:
+        for url in candidate_urls:
+            part_path = dest_zip.with_suffix(".zip.part")
+            try:
+                logger.info("正在流式下载独立版更新包: %s", url)
+                hasher = hashlib.sha256()
+                total_bytes = 0
+                with client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    with part_path.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=131072):
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            hasher.update(chunk)
+                            total_bytes += len(chunk)
+                if total_bytes < min_bytes:
+                    raise RuntimeError(f"更新包体积异常 ({total_bytes} bytes < {min_bytes})")
+                actual_sha = hasher.hexdigest().lower()
+                if exp_sha and actual_sha != exp_sha:
+                    raise RuntimeError(
+                        f"更新包 SHA-256 校验失败: got {actual_sha[:12]} != expected {exp_sha[:12]}"
+                    )
+                with zipfile.ZipFile(part_path, "r") as zf:
+                    if zf.testzip() is not None:
+                        raise RuntimeError("ZIP 压缩包 CRC 校验损坏")
+                os.replace(part_path, dest_zip)
+                return actual_sha
+            except Exception as exc:
+                last_err = exc
+                logger.warning("独立更新包下载/校验失败 (%s): %s", url, _redact_url_query(str(exc)))
+                try:
+                    if part_path.exists():
+                        part_path.unlink()
+                except OSError:
+                    pass
+
+    raise RuntimeError(f"独立版更新包下载失败: {_redact_url_query(str(last_err))}")
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _write_frozen_swap_helper_script(
+    stage_root: Path,
+    payload_dir: Path,
+    target_dir: Path,
+    exe_name: str = "tkf-price.exe",
+) -> Path:
+    """生成独立静默 PowerShell 替换脚本：等待旧进程退出解锁 -> 原子备份替换 _internal 与 exe -> 保留 data/config.yaml -> 重启新版。"""
+    script_path = stage_root / "_apply_update.ps1"
+    log_path = target_dir / "data" / "update_helper.log"
+    ps_script = f"""param(
+    [int]$ParentPid = 0,
+    [switch]$SkipRelaunch
+)
+$ErrorActionPreference = 'Stop'
+$StageRoot = {_ps_quote(str(stage_root))}
+$PayloadDir = {_ps_quote(str(payload_dir))}
+$TargetDir = {_ps_quote(str(target_dir))}
+$ExeName = {_ps_quote(exe_name)}
+$LogPath = {_ps_quote(str(log_path))}
+
+function Write-UpdateLog([string]$Msg) {{
+    try {{
+        $logDir = Split-Path -Parent $LogPath
+        if (-not (Test-Path -LiteralPath $logDir)) {{ New-Item -ItemType Directory -Path $logDir -Force | Out-Null }}
+        $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        Add-Content -LiteralPath $LogPath -Value "[$ts] $Msg" -Encoding UTF8
+    }} catch {{}}
+}}
+
+Write-UpdateLog "开始执行独立版自动更新 (ParentPid=$ParentPid, TargetDir=$TargetDir)"
+
+if ($ParentPid -gt 0) {{
+    for ($i = 0; $i -lt 100; $i++) {{
+        $p = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
+        if ($null -eq $p) {{ break }}
+        Start-Sleep -Milliseconds 250
+    }}
+}}
+Start-Sleep -Milliseconds 700
+
+$targetExe = Join-Path $TargetDir $ExeName
+for ($w = 0; $w -lt 30; $w++) {{
+    if (-not (Test-Path -LiteralPath $targetExe)) {{ break }}
+    try {{
+        $fs = [System.IO.File]::Open($targetExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $fs.Close()
+        break
+    }} catch {{
+        Start-Sleep -Milliseconds 300
+    }}
+}}
+
+$curInternal = Join-Path $TargetDir '_internal'
+$bakInternal = Join-Path $TargetDir '_internal.old_update'
+$newInternal = Join-Path $PayloadDir '_internal'
+$swappedInternal = $false
+
+try {{
+    if (Test-Path -LiteralPath $newInternal) {{
+        if (Test-Path -LiteralPath $bakInternal) {{
+            Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+        if (Test-Path -LiteralPath $curInternal) {{
+            Move-Item -LiteralPath $curInternal -Destination $bakInternal -Force
+            $swappedInternal = $true
+        }}
+        Copy-Item -LiteralPath $newInternal -Destination $curInternal -Recurse -Force
+    }}
+
+    $skipNames = @('_internal', 'data', '.venv', 'maps')
+    $existingCfg = Test-Path -LiteralPath (Join-Path $TargetDir 'config.yaml')
+    foreach ($entry in Get-ChildItem -LiteralPath $PayloadDir) {{
+        if ($skipNames -contains $entry.Name.ToLower()) {{ continue }}
+        if ($entry.Name.ToLower() -eq 'config.yaml' -and $existingCfg) {{ continue }}
+        $dst = Join-Path $TargetDir $entry.Name
+        for ($retry = 0; $retry -lt 8; $retry++) {{
+            try {{
+                Copy-Item -LiteralPath $entry.FullName -Destination $dst -Recurse -Force
+                break
+            }} catch {{
+                if ($retry -eq 7) {{ throw }}
+                Start-Sleep -Milliseconds 350
+            }}
+        }}
+    }}
+
+    if (Test-Path -LiteralPath $bakInternal) {{
+        Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+    Write-UpdateLog "文件替换完成，准备拉起新版 $targetExe"
+    if ((-not $SkipRelaunch) -and (Test-Path -LiteralPath $targetExe)) {{
+        Start-Process -FilePath $targetExe -WorkingDirectory $TargetDir
+    }}
+}} catch {{
+    $errMsg = $_.Exception.Message
+    Write-UpdateLog "更新失败，尝试回滚: $errMsg"
+    if ($swappedInternal -and (Test-Path -LiteralPath $bakInternal)) {{
+        try {{
+            if (Test-Path -LiteralPath $curInternal) {{
+                Remove-Item -LiteralPath $curInternal -Recurse -Force -ErrorAction SilentlyContinue
+            }}
+            Move-Item -LiteralPath $bakInternal -Destination $curInternal -Force
+            Write-UpdateLog "已回滚 _internal 目录"
+        }} catch {{
+            Write-UpdateLog "回滚失败: $($_.Exception.Message)"
+        }}
+    }}
+    try {{
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show("独立版自动更新失败：$errMsg`n已尝试恢复旧版本，日志见 $LogPath", "tkf-price 更新失败") | Out-Null
+    }} catch {{}}
+    exit 1
+}} finally {{
+    Start-Sleep -Seconds 1
+    Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
+}}
+"""
+    script_path.write_text(ps_script, encoding="utf-8-sig")
+    return script_path
+
+
+def launch_frozen_update_helper(helper_script: str | Path, parent_pid: int | None = None) -> None:
+    """无黑框后台拉起独立版文件替换与重启助手（调用前应先停止工作线程并释放单实例互斥锁）。"""
+    script = Path(helper_script)
+    if not script.exists():
+        raise FileNotFoundError(f"更新助手脚本不存在: {script}")
+    pid = int(parent_pid if parent_pid is not None else os.getpid())
+    ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+    cmd = [
+        ps_exe,
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        str(script),
+        "-ParentPid",
+        str(pid),
+    ]
+    kwargs: dict = {"cwd": str(script.parent)}
+    if sys.platform == "win32":
+        # CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        kwargs["creationflags"] = 0x08000000 | 0x00000008 | 0x00000200
+        kwargs["close_fds"] = True
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+
+def _prepare_frozen_exe_update(
+    app_dir: Path,
+    target_tag: str = "",
+    asset_url: str = "",
+    asset_sha256: str = "",
+    repo: str = GITHUB_REPO,
+    github_token: str = "",
+    min_bytes: int = 10_000_000,
+) -> UpdateApplyResult:
+    """独立打包版 (.exe) 自更新：下载 Release ZIP -> 安全解压校验 -> 生成后台静默替换重启脚本。"""
+    if sys.platform != "win32":
+        return UpdateApplyResult(
+            updated=False,
+            message="独立打包版自动更新仅支持 Windows 平台。",
+        )
+
+    tag = target_tag.strip()
+    url = asset_url.strip()
+    sha = asset_sha256.strip()
+    if not url or not tag:
+        fetched_tag, _title, _pub, fetched_url, fetched_sha = _fetch_latest_release(
+            repo=repo,
+            github_token=github_token,
+            timeout_sec=10.0,
+        )
+        tag = tag or fetched_tag
+        url = url or fetched_url
+        sha = sha or fetched_sha
+    if not url:
+        raise RuntimeError(f"Release {tag} 缺少 {FROZEN_ASSET_NAME} 安装包资产")
+
+    stage_root = Path(tempfile.mkdtemp(prefix="tkf_exe_update_"))
+    zip_path = stage_root / FROZEN_ASSET_NAME
+    extract_dir = stage_root / "extracted"
+    try:
+        _download_frozen_release_zip(
+            asset_url=url,
+            dest_zip=zip_path,
+            expected_sha256=sha,
+            min_bytes=min_bytes,
+        )
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            _safe_extract_zip(zf, extract_dir)
+
+        payload_dir = extract_dir
+        if not (payload_dir / "tkf-price.exe").exists():
+            sub_dirs = [p for p in extract_dir.iterdir() if p.is_dir()]
+            if len(sub_dirs) == 1 and (sub_dirs[0] / "tkf-price.exe").exists():
+                payload_dir = sub_dirs[0]
+            else:
+                raise RuntimeError("更新包结构异常，缺少 tkf-price.exe")
+
+        # 若本地已存在用户自定义 config.yaml，从暂存包中移除避免覆盖用户配置
+        staged_cfg = payload_dir / "config.yaml"
+        if staged_cfg.exists() and (app_dir / "config.yaml").exists():
+            staged_cfg.unlink()
+
+        exe_name = Path(sys.executable).name if getattr(sys, "frozen", False) else "tkf-price.exe"
+        if not exe_name.lower().endswith(".exe"):
+            exe_name = "tkf-price.exe"
+        helper_script = _write_frozen_swap_helper_script(
+            stage_root=stage_root,
+            payload_dir=payload_dir,
+            target_dir=app_dir,
+            exe_name=exe_name,
+        )
+        try:
+            zip_path.unlink()
+        except OSError:
+            pass
+        return UpdateApplyResult(
+            updated=True,
+            new_sha=tag,
+            message=f"独立版 {tag} 已下载校验就绪，正在退出并自动替换重启...",
+            helper_script=str(helper_script),
+        )
+    except Exception:
+        shutil.rmtree(stage_root, ignore_errors=True)
+        raise
+
+
 def apply_hot_update(
     app_dir: Path | None = None,
     data_dir: Path | None = None,
@@ -452,16 +905,24 @@ def apply_hot_update(
     repo: str = GITHUB_REPO,
     branch: str = GITHUB_BRANCH,
     github_token: str = "",
+    *,
+    is_frozen: bool | None = None,
+    asset_url: str = "",
+    asset_sha256: str = "",
 ) -> UpdateApplyResult:
-    """下载并热替换代码文件（绝对保留 data/、.venv/ 与 config.yaml）。"""
-    if getattr(sys, "frozen", False):
-        return UpdateApplyResult(
-            updated=False,
-            message="当前为独立打包版 (.exe)，请从 GitHub Releases 下载新版覆盖（保留 data 文件夹即可）。",
-        )
-
+    """下载并热替换程序（源码版增量更新 src/；独立打包版 .exe 下载 Release 并在退出后自动替换重启，严格保留 data/ 与 config.yaml）。"""
     root = (app_dir or _runtime_app_dir()).resolve()
     ddir = (data_dir or (root / "data")).resolve()
+    frozen = getattr(sys, "frozen", False) if is_frozen is None else bool(is_frozen)
+    if frozen:
+        return _prepare_frozen_exe_update(
+            app_dir=root,
+            target_tag=target_sha,
+            asset_url=asset_url,
+            asset_sha256=asset_sha256,
+            repo=repo,
+            github_token=github_token,
+        )
     pyproject_path = root / "pyproject.toml"
     old_pyproject = pyproject_path.read_text(encoding="utf-8") if pyproject_path.exists() else ""
 
