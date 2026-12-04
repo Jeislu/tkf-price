@@ -106,8 +106,17 @@ uv run ruff check src/ tests/ scripts/
 
 ---
 
+## 随附高清中文地图合集
+
+项目在 [`maps/`](maps/README.md) 目录中随附了全套 **44 张**《逃离塔科夫》高清中文地图与任务流程图（按 **中心区 / 工厂 / 海关 / 森林 / 海岸线 / 立交桥 / 储备站 / 灯塔 / 实验室 / 塔科夫街区 / 任务指南** 分类整理，均为规范中文命名，开箱查阅）。
+
+* 地图合集整理来源：[**takefu.cn**](https://takefu.cn/)（原图绘制与汉化版权归各社区作者及 takefu.cn 所有，仅供个人游戏参考）。
+
+---
+
 ## 致谢与免责声明
 
 * 物品数据与实时 PvE / PvP 市场物价来源于开源社区项目 [**tarkov.dev**](https://tarkov.dev/)。
+* 随附中文地图合集（[`maps/`](maps/README.md)）来源于 [**takefu.cn**](https://takefu.cn/) 及各社区地图制作与汉化作者。
 * 本项目仅供学习交流与个人游戏辅助查价使用，与 Battlestate Games 无任何关联；游戏相关素材与商标归 Battlestate Games 所有。
-* 开源协议：[MIT License](LICENSE)。
+* 开源协议：[MIT License](LICENSE)（仅适用于本项目源代码，不包含 `maps/` 目录中的第三方地图图片）。

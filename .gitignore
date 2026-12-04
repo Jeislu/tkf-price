@@ -42,6 +42,10 @@ config.local.yaml
 *.jpeg
 *.webp
 *.bmp
+!maps/
+!maps/**
+!maps/**/*.png
+!maps/**/*.jpg
 *.zip
 *.exe
 *.spec
