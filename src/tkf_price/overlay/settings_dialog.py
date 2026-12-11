@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -339,6 +340,10 @@ class SettingsDialog(QDialog):
         self._map_hk_combo = QComboBox(hk_box)
         _populate_hotkey_combo(self._map_hk_combo, allow_empty=True)
         hk_form.addRow("呼出/隐藏中文地图：", self._map_hk_combo)
+
+        self._assistant_hk_combo = QComboBox(hk_box)
+        _populate_hotkey_combo(self._assistant_hk_combo, allow_empty=True)
+        hk_form.addRow("呼出/隐藏查价助手：", self._assistant_hk_combo)
         layout.addWidget(hk_box)
 
         layout.addStretch(1)
@@ -449,6 +454,26 @@ class SettingsDialog(QDialog):
         badge_layout.addWidget(self._hideout_fir_cb)
         layout.addWidget(badge_box)
 
+        wl_box = QGroupBox("自定义愿望单高亮（命中叠加金框 + ★ 角标）", tab)
+        wl_layout = QVBoxLayout(wl_box)
+        wl_layout.setSpacing(6)
+
+        self._wl_enabled_cb = QCheckBox("启用愿望单金框高亮（亦可在 F5 查价窗一键添加/移除）", wl_box)
+        self._wl_enabled_cb.toggled.connect(
+            lambda checked: self._wl_text.setEnabled(bool(checked))
+        )
+        wl_layout.addWidget(self._wl_enabled_cb)
+
+        self._wl_text = QPlainTextEdit(wl_box)
+        self._wl_text.setFixedHeight(68)
+        self._wl_text.setPlaceholderText("每行或用逗号分隔关键字，支持中文/简称/英文，如：显卡, LEDX, 软管, 东316")
+        self._wl_text.setStyleSheet(
+            "background-color: #0F172A; color: #FEF08A; border: 1px solid #334155; "
+            "border-radius: 4px; padding: 4px 6px; font-size: 12px;"
+        )
+        wl_layout.addWidget(self._wl_text)
+        layout.addWidget(wl_box)
+
         map_box = QGroupBox("悬浮中文地图查阅器（图源：takefu.cn）", tab)
         map_form = QFormLayout(map_box)
         map_form.setSpacing(8)
@@ -461,6 +486,15 @@ class SettingsDialog(QDialog):
         browse_btn.clicked.connect(self._browse_maps_dir)
         map_form.addRow("地图目录：", self._hbox(self._maps_dir_edit, browse_btn))
 
+        self._ss_dir_edit = QLineEdit(map_box)
+        self._ss_dir_edit.setPlaceholderText("留空自动探测 我的文档\\Escape from Tarkov\\Screenshots")
+        browse_ss_btn = QPushButton("浏览...", map_box)
+        browse_ss_btn.clicked.connect(self._browse_screenshots_dir)
+        map_form.addRow("PrtScr 截屏目录：", self._hbox(self._ss_dir_edit, browse_ss_btn))
+
+        self._auto_clean_ss_cb = QCheckBox("解析完 PrtScr 局内坐标后自动清理该临时截图（防占空间）", map_box)
+        map_form.addRow("", self._auto_clean_ss_cb)
+
         self._map_opacity_slider = QSlider(Qt.Orientation.Horizontal, map_box)
         self._map_opacity_slider.setRange(30, 100)
         self._map_opacity_lbl = QLabel("92%", map_box)
@@ -472,6 +506,9 @@ class SettingsDialog(QDialog):
 
         self._map_excl_cb = QCheckBox("防截屏隐藏保护（开地图时按 F2 也不会扫到地图，推荐）", map_box)
         map_form.addRow("", self._map_excl_cb)
+
+        self._assistant_enabled_cb = QCheckBox("启用 F5 悬浮战局助手窗（离线查价、跳蚤税费净赚与扫描历史）", map_box)
+        map_form.addRow("", self._assistant_enabled_cb)
         layout.addWidget(map_box)
 
         upd_box = QGroupBox("更新检查", tab)
@@ -500,6 +537,13 @@ class SettingsDialog(QDialog):
         if chosen:
             self._maps_dir_edit.setText(chosen)
 
+    def _browse_screenshots_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择塔科夫官方截屏目录 (Screenshots)", self._ss_dir_edit.text().strip()
+        )
+        if chosen:
+            self._ss_dir_edit.setText(chosen)
+
     def load_from_config(self, cfg: AppConfig) -> None:
         self._base_cfg = copy.deepcopy(cfg)
 
@@ -515,6 +559,7 @@ class SettingsDialog(QDialog):
         _select_combo_data(self._scan_hk_combo, scan_hk)
         _select_combo_data(self._clear_hk_combo, cfg.vision.clear_hotkey or "")
         _select_combo_data(self._map_hk_combo, cfg.maps.hotkey or "")
+        _select_combo_data(self._assistant_hk_combo, cfg.assistant.hotkey or "")
 
         _select_combo_data(self._strategy_combo, cfg.data.flea_price_strategy or "avg24h")
         self._deduct_fee_cb.setChecked(bool(cfg.data.flea_deduct_fee))
@@ -542,12 +587,19 @@ class SettingsDialog(QDialog):
         self._hideout_fir_cb.setChecked(bool(cfg.display.hideout_fir_only))
         self._hideout_fir_cb.setEnabled(bool(cfg.display.show_hideout_badge))
 
+        self._wl_enabled_cb.setChecked(bool(cfg.display.wishlist_enabled))
+        self._wl_text.setPlainText("\n".join(cfg.display.wishlist_items))
+        self._wl_text.setEnabled(bool(cfg.display.wishlist_enabled))
+
         self._map_enabled_cb.setChecked(bool(cfg.maps.enabled))
         self._maps_dir_edit.setText(cfg.maps.maps_dir or "maps")
+        self._ss_dir_edit.setText(cfg.maps.screenshots_dir or "")
+        self._auto_clean_ss_cb.setChecked(bool(cfg.maps.auto_clean_screenshots))
         op_pct = int(round(max(0.30, min(1.0, float(cfg.maps.opacity))) * 100))
         self._map_opacity_slider.setValue(op_pct)
         self._map_opacity_lbl.setText(f"{op_pct}%")
         self._map_excl_cb.setChecked(bool(cfg.maps.exclude_from_capture))
+        self._assistant_enabled_cb.setChecked(bool(cfg.assistant.enabled))
         self._update_enabled_cb.setChecked(bool(cfg.update.enabled))
 
     def build_config(self) -> AppConfig:
@@ -587,11 +639,29 @@ class SettingsDialog(QDialog):
         cfg.display.show_hideout_badge = bool(self._show_hideout_cb.isChecked())
         cfg.display.hideout_fir_only = bool(self._hideout_fir_cb.isChecked())
 
+        cfg.display.wishlist_enabled = bool(self._wl_enabled_cb.isChecked())
+        raw_wl_text = self._wl_text.toPlainText()
+        parsed_wl: list[str] = []
+        seen_wl: set[str] = set()
+        for chunk in raw_wl_text.replace("，", ",").replace("；", ",").replace(";", ",").splitlines():
+            for part in chunk.split(","):
+                kw = part.strip()
+                low = kw.lower()
+                if kw and low not in seen_wl:
+                    seen_wl.add(low)
+                    parsed_wl.append(kw)
+        cfg.display.wishlist_items = parsed_wl
+
         cfg.maps.enabled = bool(self._map_enabled_cb.isChecked())
         cfg.maps.hotkey = str(self._map_hk_combo.currentData() or "")
         cfg.maps.maps_dir = self._maps_dir_edit.text().strip() or "maps"
+        cfg.maps.screenshots_dir = self._ss_dir_edit.text().strip()
+        cfg.maps.auto_clean_screenshots = bool(self._auto_clean_ss_cb.isChecked())
         cfg.maps.opacity = round(self._map_opacity_slider.value() / 100.0, 2)
         cfg.maps.exclude_from_capture = bool(self._map_excl_cb.isChecked())
+
+        cfg.assistant.enabled = bool(self._assistant_enabled_cb.isChecked())
+        cfg.assistant.hotkey = str(self._assistant_hk_combo.currentData() or "")
 
         cfg.update.enabled = bool(self._update_enabled_cb.isChecked())
         return cfg
@@ -607,6 +677,8 @@ class SettingsDialog(QDialog):
             used_keys.append(("隐藏键", cfg.vision.clear_hotkey.upper()))
         if cfg.maps.enabled and cfg.maps.hotkey:
             used_keys.append(("地图键", cfg.maps.hotkey.upper()))
+        if cfg.assistant.enabled and cfg.assistant.hotkey:
+            used_keys.append(("查价助手键", cfg.assistant.hotkey.upper()))
         seen: dict[str, str] = {}
         for label, key in used_keys:
             if key in seen:

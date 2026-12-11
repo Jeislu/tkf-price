@@ -140,6 +140,8 @@ class OverlayTag:
     per_slot_price: int = 0  # 单格价值（total_price / slots）
     need_quest: bool = False  # 是否显示任务所需「任」角标
     need_hideout: bool = False  # 是否显示藏身处所需「藏」角标
+    is_wishlist: bool = False  # 是否命中玩家自定义愿望单（金框 + 「★」角标）
+    uid: str = ""  # 对应物品 UID（用于扫描历史与愿望单精准追踪）
 
 
 @dataclass(slots=True)
@@ -156,3 +158,37 @@ class RegionValueSummary:
     avg_per_slot: int = 0
     tier: ValueTier = ValueTier.WHITE
     label: str = ""
+
+
+@dataclass(slots=True)
+class ScanHistoryItem:
+    """单次 F2 扫描记录中的单件高置信识别物品摘要。"""
+
+    uid: str
+    name: str
+    price: int
+    per_slot_price: int
+    slots: int
+    tier: ValueTier
+    source: PriceSource
+    stack_count: int = 1
+    is_wishlist: bool = False
+    need_quest: bool = False
+    need_hideout: bool = False
+    is_weapon_base_estimate: bool = False
+
+
+@dataclass(slots=True)
+class ScanHistoryEntry:
+    """单次 F2 高精度扫描的结构化历史快照（供 F5 战局助手回顾与一键复制）。"""
+
+    timestamp: str
+    mode: str
+    total_price: int
+    item_count: int
+    total_slots: int
+    elapsed_ms: float
+    wishlist_hits: int
+    red_hits: int
+    region_labels: list[str] = field(default_factory=list)
+    items: list[ScanHistoryItem] = field(default_factory=list)

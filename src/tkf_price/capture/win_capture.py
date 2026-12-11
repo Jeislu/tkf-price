@@ -68,6 +68,7 @@ class WindowsCaptureBackend(CaptureBackend):
         manual_hotkey: str = "F2",
         clear_hotkey: str = "F3",
         map_hotkey: str = "",
+        assistant_hotkey: str = "",
     ) -> None:
         if sys.platform != "win32":
             raise RuntimeError("WindowsCaptureBackend 仅支持在 Windows 系统运行")
@@ -76,9 +77,11 @@ class WindowsCaptureBackend(CaptureBackend):
         self.vk_code = VK_MAP.get(manual_hotkey.upper().strip(), 0)
         self.clear_vk_code = VK_MAP.get(clear_hotkey.upper().strip(), 0)
         self.map_vk_code = VK_MAP.get(map_hotkey.upper().strip(), 0)
+        self.assistant_vk_code = VK_MAP.get(assistant_hotkey.upper().strip(), 0)
         self._prev_hotkey_down = False
         self._prev_clear_down = False
         self._prev_map_down = False
+        self._prev_assistant_down = False
 
         self._user32 = ctypes.windll.user32
         self._configure_win32_signatures()
@@ -89,6 +92,8 @@ class WindowsCaptureBackend(CaptureBackend):
             self._user32.GetAsyncKeyState(self.clear_vk_code)
         if self.map_vk_code:
             self._user32.GetAsyncKeyState(self.map_vk_code)
+        if self.assistant_vk_code:
+            self._user32.GetAsyncKeyState(self.assistant_vk_code)
 
         self._dxcam_camera = None
         self._dxcam_size: tuple[int, int] | None = None
@@ -233,8 +238,9 @@ class WindowsCaptureBackend(CaptureBackend):
         scan_hotkey: str,
         clear_hotkey: str,
         map_hotkey: str | None = None,
+        assistant_hotkey: str | None = None,
     ) -> None:
-        """热更新配置时在线切换触发键、清空键与地图呼出键。"""
+        """热更新配置时在线切换触发键、清空键、地图呼出键与战局助手呼出键。"""
         self.vk_code = VK_MAP.get(scan_hotkey.upper().strip(), 0)
         self.clear_vk_code = VK_MAP.get(clear_hotkey.upper().strip(), 0)
         self._prev_hotkey_down = False
@@ -248,6 +254,11 @@ class WindowsCaptureBackend(CaptureBackend):
             self._prev_map_down = False
             if self.map_vk_code:
                 self._user32.GetAsyncKeyState(self.map_vk_code)
+        if assistant_hotkey is not None:
+            self.assistant_vk_code = VK_MAP.get(assistant_hotkey.upper().strip(), 0)
+            self._prev_assistant_down = False
+            if self.assistant_vk_code:
+                self._user32.GetAsyncKeyState(self.assistant_vk_code)
 
     def _poll_hotkey_edge(self) -> bool:
         if not self.vk_code:
@@ -279,6 +290,17 @@ class WindowsCaptureBackend(CaptureBackend):
         was_tapped = bool(state & 0x0001)
         triggered = (is_down or was_tapped) and not self._prev_map_down
         self._prev_map_down = is_down
+        return triggered
+
+    def poll_assistant_hotkey(self) -> bool:
+        """边缘检测战局助手窗（离线查价/扫描记录）呼出/隐藏快捷键（如 F5）。"""
+        if not self.assistant_vk_code:
+            return False
+        state = self._user32.GetAsyncKeyState(self.assistant_vk_code)
+        is_down = bool(state & 0x8000)
+        was_tapped = bool(state & 0x0001)
+        triggered = (is_down or was_tapped) and not self._prev_assistant_down
+        self._prev_assistant_down = is_down
         return triggered
 
     def poll_hotkeys(self) -> tuple[bool, bool]:

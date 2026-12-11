@@ -66,6 +66,9 @@ def paint_overlay_tags(
     quest_fg = _parse_color(display_cfg.colors.badge_quest_fg)
     hideout_bg = _parse_color(display_cfg.colors.badge_hideout_bg)
     hideout_fg = _parse_color(display_cfg.colors.badge_hideout_fg)
+    wishlist_color = _parse_color(display_cfg.colors.wishlist)
+    wishlist_bg = _parse_color(display_cfg.colors.badge_wishlist_bg)
+    wishlist_fg = _parse_color(display_cfg.colors.badge_wishlist_fg)
 
     req_font = QFont("Microsoft YaHei UI" if sys.platform == "win32" else "PingFang SC")
     req_font.setPixelSize(max(8, int(round(8.8 * scale))))
@@ -80,6 +83,16 @@ def paint_overlay_tags(
             painter.setPen(QPen(pen_color, 1.0, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(QRectF(tag.x + 0.5, tag.y + 0.5, tag.w - 1, tag.h - 1))
+        elif tag.is_wishlist and not tag.is_low_confidence and tag.w >= 20 and tag.h >= 20:
+            # 愿望单命中物品叠加金色高亮外框（内缩 1px 防相邻格子互相遮挡）
+            wl_pen = QPen(QColor(wishlist_color.red(), wishlist_color.green(), wishlist_color.blue(), 235), max(1.6, 1.9 * scale))
+            painter.setPen(wl_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(
+                QRectF(tag.x + 1.0, tag.y + 1.0, max(2.0, tag.w - 2.0), max(2.0, tag.h - 2.0)),
+                3.0 * scale,
+                3.0 * scale,
+            )
 
         # 动态微调字号，保证 1x1 格子绝不溢出且尽量避开右下角耐久/数量
         is_inspect_card = bool(tag.detail_text) and tag.matched_via == "inspect_weapon"
@@ -159,8 +172,10 @@ def paint_overlay_tags(
 
         painter.fillPath(path, pill_bg)
 
-        # 大红物品增加微红描边，视觉一眼锁定
-        if tag.tier == ValueTier.RED and not tag.is_low_confidence:
+        # 愿望单金边 / 大红物品微红描边，视觉一眼锁定
+        if tag.is_wishlist and not tag.is_low_confidence:
+            border_pen = QPen(wishlist_color, 1.25)
+        elif tag.tier == ValueTier.RED and not tag.is_low_confidence:
             border_pen = QPen(tier_qcolor(ValueTier.RED, display_cfg), 1.1)
         elif tag.tier == ValueTier.PURPLE and not tag.is_low_confidence:
             c = tier_qcolor(ValueTier.PURPLE, display_cfg)
@@ -226,9 +241,11 @@ def paint_overlay_tags(
             info = f"{tag.item_name[:8]} ({tag.matched_via}:{tag.confidence:.2f})"
             painter.drawText(QPointF(tag.x + 2, tag.y + 11 * scale), info)
 
-        # 左上角超紧凑任务「任」/ 藏身处「藏」需求微角标（绝不侵占右上角简称与右下角耐久/数量）
-        if (tag.need_quest or tag.need_hideout) and not debug_boxes:
+        # 左上角超紧凑愿望单「★」/ 任务「任」/ 藏身处「藏」微角标（绝不侵占右上角简称与右下角耐久/数量）
+        if (tag.is_wishlist or tag.need_quest or tag.need_hideout) and not debug_boxes:
             req_items: list[tuple[str, QColor, QColor]] = []
+            if tag.is_wishlist and display_cfg.badges.wishlist:
+                req_items.append((display_cfg.badges.wishlist, wishlist_bg, wishlist_fg))
             if tag.need_quest and display_cfg.badges.quest:
                 req_items.append((display_cfg.badges.quest, quest_bg, quest_fg))
             if tag.need_hideout and display_cfg.badges.hideout:

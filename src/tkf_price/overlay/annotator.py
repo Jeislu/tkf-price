@@ -74,6 +74,9 @@ def render_tags_on_bgr(
     quest_fg = _hex_to_rgba(display_cfg.colors.badge_quest_fg, 255)
     hideout_bg = _hex_to_rgba(display_cfg.colors.badge_hideout_bg, 235)
     hideout_fg = _hex_to_rgba(display_cfg.colors.badge_hideout_fg, 255)
+    wishlist_rgba = _hex_to_rgba(display_cfg.colors.wishlist, 240)
+    wishlist_bg = _hex_to_rgba(display_cfg.colors.badge_wishlist_bg, 240)
+    wishlist_fg = _hex_to_rgba(display_cfg.colors.badge_wishlist_fg, 255)
     low_fg = _hex_to_rgba(display_cfg.colors.low_confidence, 230)
     req_font = _load_cjk_font(max(8, int(round(9.0 * scale))))
 
@@ -84,6 +87,13 @@ def render_tags_on_bgr(
                 [tag.x, tag.y, tag.x + tag.w - 1, tag.y + tag.h - 1],
                 outline=box_col,
                 width=1,
+            )
+        elif tag.is_wishlist and not tag.is_low_confidence and tag.w >= 20 and tag.h >= 20:
+            draw.rounded_rectangle(
+                [tag.x + 1, tag.y + 1, tag.x + tag.w - 2, tag.y + tag.h - 2],
+                radius=max(2, int(round(3 * scale))),
+                outline=wishlist_rgba,
+                width=max(2, int(round(2 * scale))),
             )
 
         font_sz = max(10, int(round(display_cfg.base_font_size * scale)))
@@ -154,7 +164,9 @@ def render_tags_on_bgr(
             py = max(tag.y + 1, tag.y + tag.h - pill_h - 2)
 
         outline = (255, 255, 255, 42)
-        if tag.tier == ValueTier.RED and not tag.is_low_confidence:
+        if tag.is_wishlist and not tag.is_low_confidence:
+            outline = wishlist_rgba
+        elif tag.tier == ValueTier.RED and not tag.is_low_confidence:
             outline = _tier_rgba(ValueTier.RED, display_cfg, 240)
         elif tag.tier == ValueTier.PURPLE and not tag.is_low_confidence:
             outline = _tier_rgba(ValueTier.PURPLE, display_cfg, 160)
@@ -226,8 +238,10 @@ def render_tags_on_bgr(
                 fill=(167, 243, 208, 235),
             )
 
-        if (tag.need_quest or tag.need_hideout) and not debug_boxes:
+        if (tag.is_wishlist or tag.need_quest or tag.need_hideout) and not debug_boxes:
             req_items: list[tuple[str, tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+            if tag.is_wishlist and display_cfg.badges.wishlist:
+                req_items.append((display_cfg.badges.wishlist, wishlist_bg, wishlist_fg))
             if tag.need_quest and display_cfg.badges.quest:
                 req_items.append((display_cfg.badges.quest, quest_bg, quest_fg))
             if tag.need_hideout and display_cfg.badges.hideout:

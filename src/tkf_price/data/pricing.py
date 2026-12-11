@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from datetime import datetime
 
 from tkf_price.config import DisplayConfig, TierConfig
 from tkf_price.models import (
+    ItemRecord,
     OverlayTag,
     PriceSource,
     RecognitionResult,
     RegionValueSummary,
+    ScanHistoryEntry,
+    ScanHistoryItem,
     ValueTier,
 )
 
@@ -210,11 +215,16 @@ def build_overlay_tag(
             else (item.hideout_total_count > 0)
         )
     )
+    is_wishlist = bool(
+        display_cfg.wishlist_enabled
+        and (not result.is_low_confidence)
+        and matches_wishlist(item, display_cfg.wishlist_items)
+    )
 
     if total_price < display_cfg.min_display_price:
         if (
             total_price <= 0
-            and result.matched_via == "inspect_item"
+            and (result.matched_via == "inspect_item" or is_wishlist)
             and (not result.is_low_confidence)
         ):
             return OverlayTag(
@@ -223,7 +233,7 @@ def build_overlay_tag(
                 w=cell.w,
                 h=cell.h,
                 price=0,
-                price_text="不可售",
+                price_text="不可售" if result.matched_via == "inspect_item" else "愿望单",
                 tier=ValueTier.WHITE,
                 source=PriceSource.NONE,
                 badge_text="",
@@ -239,6 +249,8 @@ def build_overlay_tag(
                 per_slot_price=0,
                 need_quest=need_quest,
                 need_hideout=need_hideout,
+                is_wishlist=is_wishlist,
+                uid=item.uid,
             )
         return None
 
@@ -329,7 +341,196 @@ def build_overlay_tag(
         per_slot_price=per_slot_price,
         need_quest=need_quest,
         need_hideout=need_hideout,
+        is_wishlist=is_wishlist,
+        uid=item.uid,
     )
+
+
+def matches_wishlist(item: ItemRecord, wishlist_items: list[str]) -> bool:
+    """判断物品是否命中玩家自定义愿望单（支持 UID 精确匹配及中/英文名/简称不区分大小写子串匹配）。"""
+    if not wishlist_items:
+        return False
+    uid_low = (item.uid or "").strip().lower()
+    fields = (
+        (item.name or "").lower(),
+        (item.short_name or "").lower(),
+        (item.en_name or "").lower(),
+        (item.en_short_name or "").lower(),
+    )
+    for raw in wishlist_items:
+        kw = str(raw or "").strip().lower()
+        if not kw:
+            continue
+        if uid_low and kw == uid_low:
+            return True
+        if any(kw in f for f in fields if f):
+            return True
+    return False
+
+
+@dataclass(slots=True)
+class PriceBreakdown:
+    """单件物品的跳蚤税费净赚 vs 商人收购价完整对比分析。"""
+
+    flea_gross: int
+    flea_fee: int
+    flea_net: int
+    trader_price: int
+    trader_name: str
+    best_net_price: int
+    recommended_source: PriceSource
+    net_delta_flea_minus_trader: int
+    per_slot_best: int
+    slots: int
+    low_liquidity: bool
+
+
+def compute_price_breakdown(
+    item: ItemRecord,
+    *,
+    strategy: str = "avg24h",
+    intel_center_level: int = 0,
+) -> PriceBreakdown:
+    """计算单件物品的跳蚤毛价、精确挂单手续费、跳蚤扣税实得与商人直售对比结论。"""
+    flea_gross, _best_raw, _src_raw = compute_best_price(
+        item.flea_avg24h,
+        item.flea_last_low,
+        item.trader_price_rub,
+        strategy=strategy,
+        base_price=item.base_price,
+        last_offer_count=item.last_offer_count,
+        deduct_fee=False,
+        intel_center_level=intel_center_level,
+    )
+    flea_fee = (
+        estimate_flea_fee(
+            flea_gross,
+            item.base_price,
+            intel_center_level=intel_center_level,
+        )
+        if (flea_gross > 0 and item.base_price > 0)
+        else 0
+    )
+    flea_net = max(0, flea_gross - flea_fee) if flea_gross > 0 else 0
+    trader_price = max(0, int(item.trader_price_rub or 0))
+    trader_name = (item.trader_name or "").strip() or "商人"
+
+    # 若触发低流动性/亏税护栏（compute_best_price 已判定回退商人），推荐渠道同步遵循防虚标结论
+    _fg, best_net, rec_src = compute_best_price(
+        item.flea_avg24h,
+        item.flea_last_low,
+        item.trader_price_rub,
+        strategy=strategy,
+        base_price=item.base_price,
+        last_offer_count=item.last_offer_count,
+        deduct_fee=True,
+        intel_center_level=intel_center_level,
+    )
+    slots = max(1, int(item.slots or 1))
+    per_slot = int(round(best_net / float(slots))) if best_net > 0 else 0
+    low_liq = 0 < int(item.last_offer_count) <= 3
+    delta = (flea_net - trader_price) if (flea_gross > 0 and trader_price > 0) else 0
+    return PriceBreakdown(
+        flea_gross=flea_gross,
+        flea_fee=flea_fee,
+        flea_net=flea_net,
+        trader_price=trader_price,
+        trader_name=trader_name,
+        best_net_price=best_net,
+        recommended_source=rec_src,
+        net_delta_flea_minus_trader=delta,
+        per_slot_best=per_slot,
+        slots=slots,
+        low_liquidity=low_liq,
+    )
+
+
+def build_scan_history_entry(
+    tags: list[OverlayTag],
+    region_summaries: list[RegionValueSummary],
+    *,
+    mode: str,
+    elapsed_ms: float,
+    timestamp: str | None = None,
+) -> ScanHistoryEntry | None:
+    """将单次 F2 高精度扫描结果汇总为结构化战利品历史条目（去重武器检视子配件防重复计价）。"""
+    valid = [
+        t
+        for t in tags
+        if (not t.is_low_confidence)
+        and (t.price > 0 or t.is_wishlist)
+        and t.matched_via != "inspect_mod"
+    ]
+    if not valid:
+        return None
+    items = [
+        ScanHistoryItem(
+            uid=t.uid,
+            name=t.item_name or t.price_text,
+            price=int(t.price),
+            per_slot_price=int(t.per_slot_price),
+            slots=max(1, int(t.slots)),
+            tier=t.tier,
+            source=t.source,
+            stack_count=max(1, int(t.stack_count)),
+            is_wishlist=bool(t.is_wishlist),
+            need_quest=bool(t.need_quest),
+            need_hideout=bool(t.need_hideout),
+            is_weapon_base_estimate=bool(t.is_weapon_base_estimate),
+        )
+        for t in valid
+    ]
+    items.sort(key=lambda x: (x.is_wishlist, x.price, x.per_slot_price), reverse=True)
+    total_price = sum(x.price for x in items)
+    total_slots = sum(x.slots for x in items)
+    wishlist_hits = sum(1 for x in items if x.is_wishlist)
+    red_hits = sum(1 for x in items if x.tier == ValueTier.RED)
+    ts = timestamp or datetime.now().strftime("%H:%M:%S")
+    return ScanHistoryEntry(
+        timestamp=ts,
+        mode=mode.upper(),
+        total_price=total_price,
+        item_count=len(items),
+        total_slots=total_slots,
+        elapsed_ms=float(elapsed_ms),
+        wishlist_hits=wishlist_hits,
+        red_hits=red_hits,
+        region_labels=[s.label for s in region_summaries if s.label],
+        items=items,
+    )
+
+
+def format_scan_history_clipboard(entry: ScanHistoryEntry, *, top_n: int = 12) -> str:
+    """将单次扫描快照格式化为简洁中文清单，便于一键复制分享到群聊。"""
+    avg_slot = int(round(entry.total_price / float(max(1, entry.total_slots))))
+    header = (
+        f"[tkf-price {entry.mode}] {entry.timestamp} 估价总计 {format_price_zh(entry.total_price)}"
+        f"（{entry.item_count}件 / {entry.total_slots}格 · 均{format_price_zh(avg_slot)}/格）"
+    )
+    lines = [header]
+    if entry.region_labels:
+        lines.append("分区汇总：" + " | ".join(entry.region_labels))
+    for idx, it in enumerate(entry.items[: max(1, top_n)], 1):
+        flags = "".join(
+            f
+            for cond, f in (
+                (it.is_wishlist, "★"),
+                (it.need_quest, "任"),
+                (it.need_hideout, "藏"),
+            )
+            if cond
+        )
+        flag_str = f"[{flags}] " if flags else ""
+        src_str = "市" if it.source == PriceSource.FLEA else ("商" if it.source == PriceSource.TRADER else "-")
+        prefix = ">" if it.is_weapon_base_estimate else ""
+        qty_str = f" ×{it.stack_count}" if it.stack_count > 1 else ""
+        slot_str = f" ({format_price_zh(it.per_slot_price)}/格)" if it.slots > 1 and it.per_slot_price > 0 else ""
+        lines.append(
+            f"{idx:2d}. {flag_str}{it.name}{qty_str} — {prefix}{format_price_zh(it.price)} [{src_str}]{slot_str}"
+        )
+    if len(entry.items) > top_n:
+        lines.append(f"... 其余 {len(entry.items) - top_n} 件已省略")
+    return "\n".join(lines)
 
 
 def compute_region_summaries(

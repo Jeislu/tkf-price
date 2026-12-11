@@ -85,6 +85,9 @@ class ColorConfig:
     badge_quest_fg: str = "#FEF08A"
     badge_hideout_bg: str = "#065F46"
     badge_hideout_fg: str = "#A7F3D0"
+    wishlist: str = "#FACC15"
+    badge_wishlist_bg: str = "#854D0E"
+    badge_wishlist_fg: str = "#FEF08A"
     pill_bg: str = "rgba(12, 14, 18, 210)"
 
 
@@ -94,6 +97,7 @@ class BadgeConfig:
     trader: str = "商"
     quest: str = "任"
     hideout: str = "藏"
+    wishlist: str = "★"
 
 
 @dataclass
@@ -118,6 +122,9 @@ class DisplayConfig:
     quest_fir_only: bool = True
     show_hideout_badge: bool = True
     hideout_fir_only: bool = False
+    # 自定义愿望单高亮（命中后叠加金色外框与「★」微角标，支持中文名/简称/英文名关键字）
+    wishlist_enabled: bool = True
+    wishlist_items: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -144,6 +151,10 @@ class MapConfig:
     maps_dir: str = "maps"
     opacity: float = 0.92
     exclude_from_capture: bool = True
+    # 局内 PrtScr 截屏坐标定位目录（留空自动探测 Documents/Escape from Tarkov/Screenshots）
+    screenshots_dir: str = ""
+    # 解析完 PrtScr 坐标后是否自动删除该临时截图防占空间（默认 false，不删除用户任何截图）
+    auto_clean_screenshots: bool = False
 
     def resolved_maps_dir(self, base_dir: Path | None = None) -> Path:
         p = Path(self.maps_dir)
@@ -157,6 +168,21 @@ class MapConfig:
         if bundle_cand.exists():
             return bundle_cand
         return cand
+
+    def resolved_screenshots_dir(self) -> Path:
+        raw = (self.screenshots_dir or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+        return Path.home() / "Documents" / "Escape from Tarkov" / "Screenshots"
+
+
+@dataclass
+class AssistantConfig:
+    enabled: bool = True
+    hotkey: str = "F5"
+    opacity: float = 0.94
+    exclude_from_capture: bool = True
+    max_history: int = 30
 
 
 @dataclass
@@ -174,6 +200,7 @@ class AppConfig:
     display: DisplayConfig = field(default_factory=DisplayConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     maps: MapConfig = field(default_factory=MapConfig)
+    assistant: AssistantConfig = field(default_factory=AssistantConfig)
     update: UpdateConfig = field(default_factory=UpdateConfig)
 
 
@@ -193,15 +220,22 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     if DEFAULT_CONFIG_PATH.exists():
         raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")) or {}
 
+    user_asst_has_hotkey = False
     if config_path is not None:
         user_path = Path(config_path)
         if user_path.exists():
             user_raw = yaml.safe_load(user_path.read_text(encoding="utf-8")) or {}
+            if isinstance(user_raw, dict):
+                ua = user_raw.get("assistant")
+                user_asst_has_hotkey = isinstance(ua, dict) and "hotkey" in ua
             raw = _merge_dict(raw, user_raw)
     else:
         local_override = _runtime_app_dir() / "config.yaml"
         if local_override.exists():
             user_raw = yaml.safe_load(local_override.read_text(encoding="utf-8")) or {}
+            if isinstance(user_raw, dict):
+                ua = user_raw.get("assistant")
+                user_asst_has_hotkey = isinstance(ua, dict) and "hotkey" in ua
             raw = _merge_dict(raw, user_raw)
 
     game_d = raw.get("game") or {}
@@ -209,6 +243,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     disp_d = raw.get("display") or {}
     vis_d = raw.get("vision") or {}
     maps_d = raw.get("maps") or {}
+    asst_d = raw.get("assistant") or {}
     upd_d = raw.get("update") or {}
     if not isinstance(game_d, dict):
         game_d = {}
@@ -220,11 +255,45 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         vis_d = {}
     if not isinstance(maps_d, dict):
         maps_d = {}
+    if not isinstance(asst_d, dict):
+        asst_d = {}
     if not isinstance(upd_d, dict):
         upd_d = {}
     tiers_d = disp_d.get("tiers") if isinstance(disp_d.get("tiers"), dict) else {}
     colors_d = disp_d.get("colors") if isinstance(disp_d.get("colors"), dict) else {}
     badges_d = disp_d.get("badges") if isinstance(disp_d.get("badges"), dict) else {}
+    raw_wishlist = disp_d.get("wishlist_items")
+    wishlist_items: list[str] = []
+    if isinstance(raw_wishlist, list):
+        seen_wl: set[str] = set()
+        for entry in raw_wishlist:
+            txt = str(entry or "").strip()
+            low = txt.lower()
+            if txt and low not in seen_wl:
+                seen_wl.add(low)
+                wishlist_items.append(txt)
+
+    vis_cfg = VisionConfig(
+        **{k: v for k, v in vis_d.items() if k in VisionConfig.__annotations__}
+    )
+    maps_cfg = MapConfig(
+        **{k: v for k, v in maps_d.items() if k in MapConfig.__annotations__}
+    )
+    asst_cfg = AssistantConfig(
+        **{k: v for k, v in asst_d.items() if k in AssistantConfig.__annotations__}
+    )
+    # 向下兼容老用户 config.yaml：若用户未显式配置 assistant.hotkey 但把旧地图/扫描键改成了 F5，自动顺延避冲突
+    if (not user_asst_has_hotkey) and asst_cfg.hotkey:
+        used_upper = {
+            k.strip().upper()
+            for k in (vis_cfg.scan_hotkey, vis_cfg.clear_hotkey, maps_cfg.hotkey if maps_cfg.enabled else "")
+            if k and k.strip()
+        }
+        if asst_cfg.hotkey.strip().upper() in used_upper:
+            for cand_hk in ("F6", "F7", "F8", "F9", "F10"):
+                if cand_hk not in used_upper:
+                    asst_cfg.hotkey = cand_hk
+                    break
 
     return AppConfig(
         game=GameConfig(**{k: v for k, v in game_d.items() if k in GameConfig.__annotations__}),
@@ -251,13 +320,12 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
             quest_fir_only=bool(disp_d.get("quest_fir_only", True)),
             show_hideout_badge=bool(disp_d.get("show_hideout_badge", True)),
             hideout_fir_only=bool(disp_d.get("hideout_fir_only", False)),
+            wishlist_enabled=bool(disp_d.get("wishlist_enabled", True)),
+            wishlist_items=wishlist_items,
         ),
-        vision=VisionConfig(
-            **{k: v for k, v in vis_d.items() if k in VisionConfig.__annotations__}
-        ),
-        maps=MapConfig(
-            **{k: v for k, v in maps_d.items() if k in MapConfig.__annotations__}
-        ),
+        vision=vis_cfg,
+        maps=maps_cfg,
+        assistant=asst_cfg,
         update=UpdateConfig(
             **{k: v for k, v in upd_d.items() if k in UpdateConfig.__annotations__}
         ),

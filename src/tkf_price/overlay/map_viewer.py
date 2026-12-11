@@ -1,7 +1,12 @@
-"""快捷键悬浮中文地图查阅器（默认 F4 呼出/隐藏，支持滚轮定点缩放、拖拽平移与目录记忆）。
+"""快捷键悬浮局内中文战术地图（默认 F4 呼出/隐藏）。
 
-内置读取仓库 `maps/` 目录下的 44 张高清中文地图（来源：takefu.cn），
-并在 Win10 2004+ 启用 `WDA_EXCLUDEFROMCAPTURE` 防止开启地图时误干扰 `F2` 截屏识别。
+核心能力（100% 纯视觉与官方截屏合规，零读内存/零注入/零抓包）：
+1. 内置读取仓库 `maps/` 44 张高清中文地图（来源：takefu.cn），支持滚轮定点缩放、拖拽平移、双击放大还原与目录记忆；
+2. 局内小地图 HUD 鼠标穿透锁窗模式：一键缩至角落半透明置顶并穿透鼠标，边跑图开枪边盯撤离点，按 F4 一键恢复交互；
+3. 局内交互战术标点：右键放置/删除「当前位置 / 撤离点 / 任务目标 / 危险」彩色图钉，缩放与切小地图自动精准贴合；
+4. 10 大主图内置中文撤离点速查侧栏（PMC 常驻 / 条件车撤 / Scav / BOSS 提醒）；
+5. 选配官方 `PrtScr` 截屏文件名坐标定位与两步校准（仅解析 `Documents/Escape from Tarkov/Screenshots` 官方截屏文件名中的
+   3D 坐标与四元数朝向，自动绘制玩家位置方向箭头与本局移动轨迹）。
 """
 
 from __future__ import annotations
@@ -9,13 +14,15 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import math
+import os
 import sys
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -23,15 +30,19 @@ from PySide6.QtGui import (
     QKeyEvent,
     QMouseEvent,
     QPainter,
+    QPen,
     QPixmap,
+    QPolygonF,
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizeGrip,
     QSlider,
     QVBoxLayout,
@@ -39,6 +50,14 @@ from PySide6.QtWidgets import (
 )
 
 from tkf_price.config import MapConfig
+from tkf_price.overlay.in_raid_map import (
+    MARKER_STYLES,
+    MapCalibration,
+    ScreenshotCoord,
+    TacticalMarker,
+    get_extract_guide,
+    parse_tarkov_screenshot_coords,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,14 +149,29 @@ def discover_map_catalog(maps_root: Path) -> list[MapCategory]:
     return categories
 
 
-class _MapCanvas(QWidget):
-    """支持鼠标滚轮定点缩放、左键拖拽平移、双击还原的高清地图画布。"""
+def _compass_label(yaw_deg: float) -> str:
+    dirs = ("北 N", "东北 NE", "东 E", "东南 SE", "南 S", "西南 SW", "西 W", "西北 NW")
+    idx = int(((yaw_deg % 360.0) + 22.5) // 45.0) % 8
+    return dirs[idx]
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+
+class _MapCanvas(QWidget):
+    """支持缩放平移、右键战术标点、玩家方向箭头轨迹与两点校准的高清地图画布。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        on_right_click_uv: Callable[[float, float], None] | None = None,
+        on_calibration_click_uv: Callable[[float, float], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
-        self.setMinimumSize(420, 260)
+        self.setMinimumSize(260, 200)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+        self._on_right_click_uv = on_right_click_uv
+        self._on_calibration_click_uv = on_calibration_click_uv
 
         self._pixmap: QPixmap | None = None
         self._pixmap_cache: OrderedDict[str, QPixmap] = OrderedDict()
@@ -151,10 +185,56 @@ class _MapCanvas(QWidget):
         self._empty_message = "未找到本地地图文件，请点击右上角「目录」选择 maps 文件夹。"
         self._current_title = ""
 
+        # 局内战术叠加层状态
+        self._markers: list[TacticalMarker] = []
+        self._player_pos_uv: tuple[float, float] | None = None
+        self._player_heading_deg: float = 0.0
+        self._player_trail_uv: list[tuple[float, float]] = []
+        self._calibration_mode: bool = False
+        self._banner_text: str = ""
+        self._hud_compact: bool = False
+
     def set_empty_message(self, message: str) -> None:
         self._pixmap = None
         self._current_title = ""
         self._empty_message = message
+        self.update()
+
+    def set_markers(self, markers: list[TacticalMarker]) -> None:
+        self._markers = list(markers)
+        self.update()
+
+    def set_player_state(
+        self,
+        pos_uv: tuple[float, float] | None,
+        heading_deg: float = 0.0,
+        trail_uv: list[tuple[float, float]] | None = None,
+        *,
+        center_on_player: bool = False,
+    ) -> None:
+        self._player_pos_uv = pos_uv
+        self._player_heading_deg = float(heading_deg)
+        if trail_uv is not None:
+            self._player_trail_uv = list(trail_uv)
+        if center_on_player and pos_uv is not None and self._pixmap is not None:
+            self.center_on_uv(pos_uv[0], pos_uv[1])
+        else:
+            self.update()
+
+    def set_calibration_mode(self, enabled: bool, banner_text: str = "") -> None:
+        self._calibration_mode = bool(enabled)
+        self._banner_text = banner_text
+        self.setCursor(
+            Qt.CursorShape.CrossCursor if self._calibration_mode else Qt.CursorShape.OpenHandCursor
+        )
+        self.update()
+
+    def set_banner_text(self, text: str) -> None:
+        self._banner_text = text
+        self.update()
+
+    def set_hud_compact(self, compact: bool) -> None:
+        self._hud_compact = bool(compact)
         self.update()
 
     def load_image(self, path: Path, title: str = "") -> bool:
@@ -177,12 +257,42 @@ class _MapCanvas(QWidget):
         self.fit_to_view()
         return True
 
+    def _widget_to_uv(self, pt: QPointF) -> tuple[float, float] | None:
+        if self._pixmap is None or self._pixmap.isNull() or self._scale <= 1e-6:
+            return None
+        pw = float(self._pixmap.width())
+        ph = float(self._pixmap.height())
+        if pw <= 0 or ph <= 0:
+            return None
+        ix = (pt.x() - self._offset.x()) / self._scale
+        iy = (pt.y() - self._offset.y()) / self._scale
+        u = ix / pw
+        v = iy / ph
+        if -0.02 <= u <= 1.02 and -0.02 <= v <= 1.02:
+            return max(0.0, min(1.0, u)), max(0.0, min(1.0, v))
+        return None
+
+    def _uv_to_widget(self, u: float, v: float) -> QPointF:
+        assert self._pixmap is not None
+        x = self._offset.x() + u * self._pixmap.width() * self._scale
+        y = self._offset.y() + v * self._pixmap.height() * self._scale
+        return QPointF(x, y)
+
+    def center_on_uv(self, u: float, v: float) -> None:
+        if self._pixmap is None or self._pixmap.isNull():
+            return
+        px = u * self._pixmap.width() * self._scale
+        py = v * self._pixmap.height() * self._scale
+        self._offset = QPointF(self.width() * 0.5 - px, self.height() * 0.5 - py)
+        self.update()
+
     def fit_to_view(self) -> None:
         if self._pixmap is None or self._pixmap.isNull():
             self.update()
             return
-        cw = max(1.0, float(self.width()) - 16.0)
-        ch = max(1.0, float(self.height()) - 16.0)
+        pad = 6.0 if self._hud_compact else 16.0
+        cw = max(1.0, float(self.width()) - pad)
+        ch = max(1.0, float(self.height()) - pad)
         pw = max(1.0, float(self._pixmap.width()))
         ph = max(1.0, float(self._pixmap.height()))
         self._fit_scale = min(cw / pw, ch / ph)
@@ -218,7 +328,7 @@ class _MapCanvas(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if self._pixmap is not None and abs(self._scale - self._fit_scale) <= 0.03:
+        if self._pixmap is not None and abs(self._scale - self._fit_scale) <= 0.04:
             self.fit_to_view()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -230,7 +340,19 @@ class _MapCanvas(QWidget):
         event.accept()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.RightButton and self._pixmap is not None:
+            uv = self._widget_to_uv(event.position())
+            if uv is not None and self._on_right_click_uv is not None:
+                self._on_right_click_uv(uv[0], uv[1])
+                event.accept()
+                return
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._calibration_mode and self._pixmap is not None:
+                uv = self._widget_to_uv(event.position())
+                if uv is not None and self._on_calibration_click_uv is not None:
+                    self._on_calibration_click_uv(uv[0], uv[1])
+                    event.accept()
+                    return
             self._dragging = True
             self._drag_start = event.position()
             self._drag_origin = QPointF(self._offset)
@@ -250,11 +372,13 @@ class _MapCanvas(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
-            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self.setCursor(
+                Qt.CursorShape.CrossCursor if self._calibration_mode else Qt.CursorShape.OpenHandCursor
+            )
             event.accept()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.MouseButton.LeftButton or self._pixmap is None:
+        if event.button() != Qt.MouseButton.LeftButton or self._pixmap is None or self._calibration_mode:
             return
         if self._scale <= self._fit_scale * 1.15:
             target = max(self._fit_scale * 2.0, 0.85)
@@ -276,7 +400,7 @@ class _MapCanvas(QWidget):
             painter.setFont(font)
             painter.setPen(QColor("#94A3B8"))
             painter.drawText(
-                self.rect().adjusted(32, 32, -32, -32),
+                self.rect().adjusted(24, 24, -24, -24),
                 Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
                 self._empty_message,
             )
@@ -291,28 +415,97 @@ class _MapCanvas(QWidget):
         )
         painter.drawPixmap(target_rect, self._pixmap, QRectF(self._pixmap.rect()))
 
-        # 左下角缩放倍率 + 右下角图源与操作提示条
-        hint_font = QFont(font_family)
-        hint_font.setPixelSize(11)
-        painter.setFont(hint_font)
+        # 1) 绘制 PrtScr 局内足迹轨迹 + 玩家实时方向箭头
+        if len(self._player_trail_uv) >= 2:
+            trail_pen = QPen(QColor(34, 197, 94, 185), 2.2, Qt.PenStyle.DashLine)
+            painter.setPen(trail_pen)
+            pts = [self._uv_to_widget(u, v) for u, v in self._player_trail_uv]
+            for i in range(len(pts) - 1):
+                painter.drawLine(pts[i], pts[i + 1])
 
-        zoom_pct = f"{int(round(self._scale * 100))}%"
-        z_rect = QRectF(10, self.height() - 28, 56, 20)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(15, 20, 28, 210))
-        painter.drawRoundedRect(z_rect, 4, 4)
-        painter.setPen(QColor("#FDE68A"))
-        painter.drawText(z_rect, Qt.AlignmentFlag.AlignCenter, zoom_pct)
+        if self._player_pos_uv is not None:
+            p_pt = self._uv_to_widget(*self._player_pos_uv)
+            # 外圈柔和雷达脉冲环
+            painter.setPen(QPen(QColor(74, 222, 128, 220), 2.0))
+            painter.setBrush(QColor(34, 197, 94, 55))
+            painter.drawEllipse(p_pt, 14.0, 14.0)
+            # 朝向方向箭头（0°=图片正上方，顺时针旋转）
+            rad = math.radians(self._player_heading_deg)
+            sin_a, cos_a = math.sin(rad), math.cos(rad)
 
-        credit = "图源: takefu.cn · 滚轮缩放 / 拖拽平移 / 双击放大还原 / ←→切换版本 / Esc隐藏"
-        fm = painter.fontMetrics()
-        cw = fm.horizontalAdvance(credit) + 16
-        c_rect = QRectF(max(74.0, self.width() - cw - 24.0), self.height() - 28, cw, 20)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(15, 20, 28, 195))
-        painter.drawRoundedRect(c_rect, 4, 4)
-        painter.setPen(QColor("#94A3B8"))
-        painter.drawText(c_rect, Qt.AlignmentFlag.AlignCenter, credit)
+            def _rot(lx: float, ly: float) -> QPointF:
+                return QPointF(
+                    p_pt.x() + lx * cos_a - ly * sin_a,
+                    p_pt.y() + lx * sin_a + ly * cos_a,
+                )
+
+            arrow = QPolygonF([_rot(0, -11), _rot(7, 8), _rot(0, 4), _rot(-7, 8)])
+            painter.setPen(QPen(QColor("#052E16"), 1.6))
+            painter.setBrush(QColor("#22C55E"))
+            painter.drawPolygon(arrow)
+
+        # 2) 绘制用户右键放置的战术标点
+        pin_font = QFont(font_family)
+        pin_font.setPixelSize(10)
+        pin_font.setBold(True)
+        painter.setFont(pin_font)
+        for mk in self._markers:
+            m_pt = self._uv_to_widget(mk.u, mk.v)
+            _title, hex_col, glyph = MARKER_STYLES.get(mk.kind, ("标记", "#FACC15", "●"))
+            col = QColor(hex_col)
+            painter.setPen(QPen(QColor("#0B0E14"), 2.0))
+            painter.setBrush(col)
+            painter.drawEllipse(m_pt, 7.5, 7.5)
+            painter.setPen(QColor("#0B0E14"))
+            painter.drawText(QRectF(m_pt.x() - 7.5, m_pt.y() - 7.5, 15.0, 15.0), Qt.AlignmentFlag.AlignCenter, glyph)
+            if mk.label:
+                fm_p = painter.fontMetrics()
+                lw = fm_p.horizontalAdvance(mk.label) + 8
+                l_rect = QRectF(m_pt.x() + 10, m_pt.y() - 9, lw, 18)
+                painter.setPen(QPen(col, 1.0))
+                painter.setBrush(QColor(11, 17, 32, 225))
+                painter.drawRoundedRect(l_rect, 3, 3)
+                painter.setPen(col)
+                painter.drawText(l_rect, Qt.AlignmentFlag.AlignCenter, mk.label)
+
+        # 3) 顶部校准 / 坐标状态横幅
+        if self._banner_text:
+            b_font = QFont(font_family)
+            b_font.setPixelSize(11)
+            b_font.setBold(True)
+            painter.setFont(b_font)
+            fm_b = painter.fontMetrics()
+            bw = min(self.width() - 20.0, fm_b.horizontalAdvance(self._banner_text) + 22.0)
+            b_rect = QRectF((self.width() - bw) * 0.5, 8.0, bw, 24.0)
+            painter.setPen(QPen(QColor("#F59E0B" if self._calibration_mode else "#22C55E"), 1.2))
+            painter.setBrush(QColor(15, 23, 42, 230))
+            painter.drawRoundedRect(b_rect, 5, 5)
+            painter.setPen(QColor("#FEF08A" if self._calibration_mode else "#BBF7D0"))
+            painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, self._banner_text)
+
+        # 4) 左下角缩放倍率 + 右下角图源与操作提示条（小地图 HUD 模式下隐藏冗长提示保持清爽）
+        if not self._hud_compact:
+            hint_font = QFont(font_family)
+            hint_font.setPixelSize(11)
+            painter.setFont(hint_font)
+
+            zoom_pct = f"{int(round(self._scale * 100))}%"
+            z_rect = QRectF(10, self.height() - 28, 56, 20)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(15, 20, 28, 210))
+            painter.drawRoundedRect(z_rect, 4, 4)
+            painter.setPen(QColor("#FDE68A"))
+            painter.drawText(z_rect, Qt.AlignmentFlag.AlignCenter, zoom_pct)
+
+            credit = "图源: takefu.cn · 滚轮缩放 / 右键放钉或删钉 / 双击放大还原 / ←→换版 / M小地图穿透 / Esc隐藏"
+            fm = painter.fontMetrics()
+            cw = min(self.width() - 96.0, fm.horizontalAdvance(credit) + 16.0)
+            c_rect = QRectF(max(74.0, self.width() - cw - 20.0), self.height() - 28, cw, 20)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(15, 20, 28, 195))
+            painter.drawRoundedRect(c_rect, 4, 4)
+            painter.setPen(QColor("#94A3B8"))
+            painter.drawText(c_rect, Qt.AlignmentFlag.AlignCenter, credit)
         painter.end()
 
 
@@ -329,6 +522,14 @@ QWidget#MapTitleBar {
 QWidget#MapTabBar {
     background-color: #131820;
     border-bottom: 1px solid #242D3B;
+}
+QWidget#MapHudBanner {
+    background-color: rgba(15, 23, 42, 220);
+    border-bottom: 1px solid #F59E0B;
+}
+QFrame#ExtractSidebar {
+    background-color: #0F172A;
+    border-left: 1px solid #263040;
 }
 QLabel {
     color: #E2E8F0;
@@ -351,7 +552,7 @@ QComboBox {
 }
 QComboBox::drop-down {
     border: none;
-    width: 20px;
+    width: 18px;
 }
 QComboBox QAbstractItemView {
     background-color: #0F172A;
@@ -365,19 +566,25 @@ QPushButton {
     color: #E2E8F0;
     border: 1px solid #334155;
     border-radius: 4px;
-    padding: 3px 9px;
-    font-size: 12px;
+    padding: 3px 8px;
+    font-size: 11px;
 }
 QPushButton:hover {
     background-color: #334155;
     border-color: #64748B;
+}
+QPushButton:checked {
+    background-color: #166534;
+    color: #DCFCE7;
+    border-color: #22C55E;
+    font-weight: bold;
 }
 QPushButton#MapCloseBtn {
     background-color: #7F1D1D;
     border-color: #991B1B;
     color: #FEE2E2;
     font-weight: bold;
-    padding: 3px 10px;
+    padding: 3px 9px;
 }
 QPushButton#MapCloseBtn:hover {
     background-color: #B91C1C;
@@ -416,7 +623,7 @@ QSlider::handle:horizontal {
 
 
 class MapViewerWindow(QWidget):
-    """独立可交互的置顶高清中文地图查阅悬浮窗。"""
+    """独立可交互的置顶高清中文局内战术地图（支持小地图穿透 HUD、战术标点、撤离点速查与 PrtScr 坐标定位）。"""
 
     def __init__(
         self,
@@ -437,53 +644,111 @@ class MapViewerWindow(QWidget):
         self._win32_affinity_hwnd: int = 0
         self._loading_ui = False
 
+        # 局内战术状态
+        self._hud_locked: bool = False
+        self._normal_geometry: QRect | None = None
+        self._markers_by_map: dict[str, list[TacticalMarker]] = {}
+        self._calibrations: dict[str, MapCalibration] = {}
+        self._active_marker_kind: str = "self"
+        self._tracking_enabled: bool = False
+        self._seen_screenshot_mtime: float = 0.0
+        self._seen_screenshot_name: str = ""
+        self._player_trail_uv: list[tuple[float, float]] = []
+        self._last_coord: ScreenshotCoord | None = None
+        # 两步校准状态机：0=关闭，1=等第1个点点击，2=等第2次 PrtScr + 点击
+        self._cal_stage: int = 0
+        self._cal_p1_world: tuple[float, float] | None = None
+        self._cal_p1_uv: tuple[float, float] | None = None
+        self._cal_pending_world: tuple[float, float] | None = None
+
         self.setObjectName("MapViewerRoot")
-        self.setWindowTitle("逃离塔科夫中文地图查阅")
+        self.setWindowTitle("逃离塔科夫局内战术地图")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
         self.setStyleSheet(_MAP_WINDOW_QSS)
-        self.resize(1120, 740)
+        self.resize(1160, 740)
 
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(1, 1, 1, 1)
         root_layout.setSpacing(0)
 
-        # Row 1: 可拖拽标题栏 + 版本下拉 + 适应/1:1 + 透明度 + 目录 + 关闭
+        # 小地图穿透锁窗提示条（仅在 HUD 锁窗模式下显示）
+        self._hud_banner = QWidget(self)
+        self._hud_banner.setObjectName("MapHudBanner")
+        hb_lay = QHBoxLayout(self._hud_banner)
+        hb_lay.setContentsMargins(8, 3, 8, 3)
+        self._hud_banner_lbl = QLabel("", self._hud_banner)
+        self._hud_banner_lbl.setStyleSheet("color: #FDE68A; font-size: 11px; font-weight: bold;")
+        hb_lay.addWidget(self._hud_banner_lbl)
+        self._hud_banner.setVisible(False)
+        root_layout.addWidget(self._hud_banner)
+
+        # Row 1: 可拖拽标题栏 + 版本下拉 + 局内战术工具按钮 + 透明度 + 目录 + 关闭
         self._title_bar = QWidget(self)
         self._title_bar.setObjectName("MapTitleBar")
         title_layout = QHBoxLayout(self._title_bar)
         title_layout.setContentsMargins(10, 6, 8, 6)
-        title_layout.setSpacing(8)
+        title_layout.setSpacing(6)
 
         self._title_label = QLabel(self._format_title(), self._title_bar)
         self._title_label.setObjectName("MapBrandTitle")
         title_layout.addWidget(self._title_label)
 
         self._variant_combo = QComboBox(self._title_bar)
-        self._variant_combo.setMinimumWidth(240)
-        self._variant_combo.setMaximumWidth(460)
+        self._variant_combo.setMinimumWidth(180)
+        self._variant_combo.setMaximumWidth(340)
         self._variant_combo.currentIndexChanged.connect(self._on_variant_selected)
         title_layout.addWidget(self._variant_combo, 1)
+
+        self._marker_combo = QComboBox(self._title_bar)
+        self._marker_combo.setToolTip("选择右键在地图上放置的战术图钉类型")
+        for m_key, (m_lbl, _m_col, m_glyph) in MARKER_STYLES.items():
+            self._marker_combo.addItem(f"{m_glyph} {m_lbl}", m_key)
+        self._marker_combo.currentIndexChanged.connect(self._on_marker_kind_changed)
+        title_layout.addWidget(self._marker_combo)
+
+        clear_mk_btn = QPushButton("清标", self._title_bar)
+        clear_mk_btn.setToolTip("清空当前地图的全部右键标点与足迹轨迹")
+        clear_mk_btn.clicked.connect(self.clear_current_markers)
+        title_layout.addWidget(clear_mk_btn)
+
+        self._extract_btn = QPushButton("撤离点", self._title_bar)
+        self._extract_btn.setCheckable(True)
+        self._extract_btn.setToolTip("展开/折叠本图中文撤离点速查清单")
+        self._extract_btn.toggled.connect(self._on_toggle_extract_sidebar)
+        title_layout.addWidget(self._extract_btn)
+
+        self._track_btn = QPushButton("📍定位", self._title_bar)
+        self._track_btn.setCheckable(True)
+        self._track_btn.setToolTip(
+            "开启官方 PrtScr 截屏坐标定位（100% 合规：仅解析 Documents\\Escape from Tarkov\\Screenshots 文件名坐标）"
+        )
+        self._track_btn.toggled.connect(self._on_toggle_tracking)
+        title_layout.addWidget(self._track_btn)
+
+        self._cal_btn = QPushButton("校准", self._title_bar)
+        self._cal_btn.setCheckable(True)
+        self._cal_btn.setToolTip("两步快速校准当前社区地图（按两次 PrtScr 并在图上点击对应位置，永久保存）")
+        self._cal_btn.toggled.connect(self._on_toggle_calibration)
+        title_layout.addWidget(self._cal_btn)
+
+        self._hud_btn = QPushButton("小地图", self._title_bar)
+        self._hud_btn.setToolTip("切换右上角半透明小地图并锁定鼠标穿透（快捷键 M；再按 F4 解锁交互）")
+        self._hud_btn.clicked.connect(lambda: self.set_hud_locked(True))
+        title_layout.addWidget(self._hud_btn)
 
         fit_btn = QPushButton("适应", self._title_bar)
         fit_btn.setToolTip("重置缩放以完整显示地图 (R)")
         fit_btn.clicked.connect(lambda: self._canvas.fit_to_view())
         title_layout.addWidget(fit_btn)
 
-        actual_btn = QPushButton("1:1", self._title_bar)
-        actual_btn.setToolTip("按原图 100% 像素查看")
-        actual_btn.clicked.connect(lambda: self._canvas.zoom_to_actual_size())
-        title_layout.addWidget(actual_btn)
-
-        op_label = QLabel("透明", self._title_bar)
-        title_layout.addWidget(op_label)
-
         self._opacity_slider = QSlider(Qt.Orientation.Horizontal, self._title_bar)
         self._opacity_slider.setRange(30, 100)
-        self._opacity_slider.setFixedWidth(78)
+        self._opacity_slider.setFixedWidth(64)
+        self._opacity_slider.setToolTip("地图窗口透明度")
         self._opacity_slider.valueChanged.connect(self._on_opacity_changed)
         title_layout.addWidget(self._opacity_slider)
 
@@ -507,9 +772,43 @@ class MapViewerWindow(QWidget):
         self._tab_layout.setSpacing(5)
         root_layout.addWidget(self._tab_bar)
 
-        # Row 3: 高清地图画布 + 右下角缩放手柄
-        self._canvas = _MapCanvas(self)
-        root_layout.addWidget(self._canvas, 1)
+        # Row 3: 地图画布 + 可折叠右侧撤离点速查侧栏
+        mid_row = QHBoxLayout()
+        mid_row.setContentsMargins(0, 0, 0, 0)
+        mid_row.setSpacing(0)
+
+        self._canvas = _MapCanvas(
+            self,
+            on_right_click_uv=self._on_canvas_right_click,
+            on_calibration_click_uv=self._on_calibration_canvas_click,
+        )
+        mid_row.addWidget(self._canvas, 1)
+
+        self._extract_sidebar = QFrame(self)
+        self._extract_sidebar.setObjectName("ExtractSidebar")
+        self._extract_sidebar.setFixedWidth(268)
+        sb_lay = QVBoxLayout(self._extract_sidebar)
+        sb_lay.setContentsMargins(10, 8, 10, 8)
+        sb_lay.setSpacing(6)
+        sb_title = QLabel("本图撤离点速查", self._extract_sidebar)
+        sb_title.setStyleSheet("color: #FDE68A; font-weight: bold; font-size: 13px;")
+        sb_lay.addWidget(sb_title)
+
+        scroll = QScrollArea(self._extract_sidebar)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("background: transparent;")
+        self._extract_content = QLabel("")
+        self._extract_content.setWordWrap(True)
+        self._extract_content.setTextFormat(Qt.TextFormat.RichText)
+        self._extract_content.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self._extract_content.setStyleSheet("font-size: 12px; color: #CBD5E1; line-height: 1.45;")
+        scroll.setWidget(self._extract_content)
+        sb_lay.addWidget(scroll, 1)
+
+        self._extract_sidebar.setVisible(False)
+        mid_row.addWidget(self._extract_sidebar)
+        root_layout.addLayout(mid_row, 1)
 
         bottom_grip_bar = QHBoxLayout()
         bottom_grip_bar.setContentsMargins(0, 0, 2, 2)
@@ -517,7 +816,14 @@ class MapViewerWindow(QWidget):
         self._size_grip = QSizeGrip(self)
         self._size_grip.setFixedSize(16, 16)
         bottom_grip_bar.addWidget(self._size_grip)
-        root_layout.addLayout(bottom_grip_bar)
+        self._bottom_grip_widget = QWidget(self)
+        self._bottom_grip_widget.setLayout(bottom_grip_bar)
+        root_layout.addWidget(self._bottom_grip_widget)
+
+        # 官方 PrtScr 截屏坐标轻量化目录轮询定时器（仅开启「📍定位」或校准时运行，650ms 一次目录 mtime 扫描）
+        self._ss_poll_timer = QTimer(self)
+        self._ss_poll_timer.setInterval(650)
+        self._ss_poll_timer.timeout.connect(self._poll_tarkov_screenshots)
 
         self._load_ui_state()
         init_op = int(round(max(0.30, min(1.0, float(map_cfg.opacity))) * 100))
@@ -527,7 +833,307 @@ class MapViewerWindow(QWidget):
 
     def _format_title(self) -> str:
         hk = (self._cfg.hotkey or "").strip().upper()
-        return f"中文地图 ({hk})" if hk else "中文地图"
+        return f"局内战术地图 ({hk})" if hk else "局内战术地图"
+
+    def _current_map_key(self) -> str:
+        return Path(self._last_map_path).name if self._last_map_path else ""
+
+    @property
+    def is_hud_locked(self) -> bool:
+        return self._hud_locked
+
+    def set_hud_locked(self, locked: bool) -> None:
+        """切换「局内小地图 HUD 穿透锁窗」与「完整交互地图」模式。"""
+        locked = bool(locked)
+        if locked == self._hud_locked:
+            return
+        self._hud_locked = locked
+        if locked:
+            self._normal_geometry = QRect(self.geometry())
+            # 退出校准态防误锁
+            if self._cal_stage > 0:
+                self._cal_btn.setChecked(False)
+            self._title_bar.setVisible(False)
+            self._tab_bar.setVisible(False)
+            self._extract_sidebar.setVisible(False)
+            self._bottom_grip_widget.setVisible(False)
+            hk = (self._cfg.hotkey or "F4").strip().upper()
+            self._hud_banner_lbl.setText(f"局内小地图已穿透锁定 ({self._current_category}) · 按 {hk} 解锁交互")
+            self._hud_banner.setVisible(True)
+            self._canvas.set_hud_compact(True)
+
+            # 停靠至主屏右上角紧凑小地图尺寸
+            scr = QGuiApplication.primaryScreen()
+            hud_w, hud_h = 420, 340
+            if scr is not None:
+                av = scr.availableGeometry()
+                self.setGeometry(av.right() - hud_w - 16, av.top() + 18, hud_w, hud_h)
+            else:
+                self.resize(hud_w, hud_h)
+            self.setWindowOpacity(min(self._opacity_slider.value() / 100.0, 0.78))
+            self._set_click_through(True)
+            self._canvas.fit_to_view()
+        else:
+            self._set_click_through(False)
+            self._hud_banner.setVisible(False)
+            self._title_bar.setVisible(True)
+            self._tab_bar.setVisible(True)
+            self._extract_sidebar.setVisible(self._extract_btn.isChecked())
+            self._bottom_grip_widget.setVisible(True)
+            self._canvas.set_hud_compact(False)
+            if self._normal_geometry is not None and self._normal_geometry.width() >= 480:
+                self.setGeometry(self._normal_geometry)
+            self.setWindowOpacity(self._opacity_slider.value() / 100.0)
+            self._canvas.fit_to_view()
+
+    def _set_click_through(self, enabled: bool) -> None:
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
+        if sys.platform != "win32":
+            return
+        try:
+            hwnd = int(self.winId())
+            if hwnd == 0:
+                return
+            user32 = ctypes.windll.user32
+            gwl_exstyle = -20
+            ws_ex_transparent = 0x00000020
+            ws_ex_layered = 0x00080000
+            style = user32.GetWindowLongW(hwnd, gwl_exstyle)
+            if enabled:
+                new_style = style | ws_ex_layered | ws_ex_transparent
+            else:
+                new_style = style & (~ws_ex_transparent)
+            user32.SetWindowLongW(hwnd, gwl_exstyle, new_style)
+        except Exception as exc:
+            logger.debug("切换地图鼠标穿透属性失败: %s", exc)
+
+    def _on_marker_kind_changed(self, _idx: int) -> None:
+        self._active_marker_kind = str(self._marker_combo.currentData() or "self")
+
+    def _on_canvas_right_click(self, u: float, v: float) -> None:
+        key = self._current_map_key()
+        if not key:
+            return
+        markers = self._markers_by_map.setdefault(key, [])
+        # 若右键点中已有标点附近则删除该标点，否则新增标点
+        for idx, mk in enumerate(markers):
+            if math.hypot(mk.u - u, mk.v - v) <= 0.028:
+                markers.pop(idx)
+                self._canvas.set_markers(markers)
+                return
+        title, _col, _glyph = MARKER_STYLES.get(self._active_marker_kind, ("标记", "#FACC15", "●"))
+        markers.append(TacticalMarker(u=u, v=v, kind=self._active_marker_kind, label=title))
+        self._canvas.set_markers(markers)
+
+    def clear_current_markers(self) -> None:
+        key = self._current_map_key()
+        if key:
+            self._markers_by_map[key] = []
+        self._player_trail_uv.clear()
+        self._canvas.set_markers([])
+        self._canvas.set_player_state(None, 0.0, [])
+
+    def _on_toggle_extract_sidebar(self, checked: bool) -> None:
+        if not self._hud_locked:
+            self._extract_sidebar.setVisible(bool(checked))
+        if checked:
+            self._refresh_extract_sidebar()
+
+    def _refresh_extract_sidebar(self) -> None:
+        guide = get_extract_guide(self._current_category)
+        if guide is None:
+            self._extract_content.setText(
+                "<p style='color:#94A3B8;'>当前分类暂无撤离点清单（任务流程图或自定义目录）。</p>"
+            )
+            return
+        parts = [f"<p style='color:#FDE68A;font-weight:bold;margin:0 0 6px 0;'>{guide.map_name}</p>"]
+        if guide.pmc_always:
+            items_html = "".join(f"<li>{e}</li>" for e in guide.pmc_always)
+            parts.append(f"<p style='color:#4ADE80;font-weight:bold;margin:6px 0 2px 0;'>PMC 常驻撤离</p><ul style='margin:0 0 6px 14px;padding:0;'>{items_html}</ul>")
+        if guide.pmc_conditional:
+            items_html = "".join(f"<li>{e}</li>" for e in guide.pmc_conditional)
+            parts.append(f"<p style='color:#FBBF24;font-weight:bold;margin:6px 0 2px 0;'>PMC 条件 / 车撤 / 拉闸</p><ul style='margin:0 0 6px 14px;padding:0;'>{items_html}</ul>")
+        if guide.scav_extracts:
+            items_html = "".join(f"<li>{e}</li>" for e in guide.scav_extracts)
+            parts.append(f"<p style='color:#38BDF8;font-weight:bold;margin:6px 0 2px 0;'>Scav 常用撤离</p><ul style='margin:0 0 6px 14px;padding:0;'>{items_html}</ul>")
+        if guide.tips:
+            parts.append(f"<p style='color:#FCA5A5;margin:8px 0 0 0;'><b>战术提醒：</b>{guide.tips}</p>")
+        self._extract_content.setText("".join(parts))
+
+    def _on_toggle_tracking(self, enabled: bool) -> None:
+        self._tracking_enabled = bool(enabled)
+        if self._tracking_enabled:
+            self._prime_screenshot_watermark()
+            self._ss_poll_timer.start()
+            key = self._current_map_key()
+            if key in self._calibrations:
+                self._canvas.set_banner_text("📍 坐标定位已开启（本图已校准）：游戏内按 PrtScr 即可自动更新位置与朝向")
+            else:
+                self._canvas.set_banner_text("📍 坐标定位已开启（本图未校准）：点「校准」完成 2 步对齐后即可在图上标位")
+        else:
+            if self._cal_stage == 0:
+                self._ss_poll_timer.stop()
+                self._canvas.set_banner_text("")
+
+    def _on_toggle_calibration(self, enabled: bool) -> None:
+        if enabled:
+            self._cal_stage = 1
+            self._cal_p1_world = None
+            self._cal_p1_uv = None
+            self._cal_pending_world = None
+            self._prime_screenshot_watermark()
+            self._ss_poll_timer.start()
+            self._canvas.set_calibration_mode(
+                True,
+                "校准第 1/2 步：在游戏里按一次 PrtScr，然后在下方地图上【左键点击】你的当前位置",
+            )
+        else:
+            self._cal_stage = 0
+            self._cal_p1_world = None
+            self._cal_p1_uv = None
+            self._cal_pending_world = None
+            self._canvas.set_calibration_mode(False, "")
+            if not self._tracking_enabled:
+                self._ss_poll_timer.stop()
+
+    def _prime_screenshot_watermark(self) -> None:
+        ss_dir = self._cfg.resolved_screenshots_dir()
+        latest_mtime = 0.0
+        latest_name = ""
+        if ss_dir.is_dir():
+            try:
+                for entry in os.scandir(ss_dir):
+                    if entry.is_file() and entry.name.lower().endswith((".png", ".jpg")):
+                        mt = entry.stat().st_mtime
+                        if mt > latest_mtime:
+                            latest_mtime = mt
+                            latest_name = entry.name
+            except OSError:
+                pass
+        self._seen_screenshot_mtime = latest_mtime
+        self._seen_screenshot_name = latest_name
+
+    def _poll_tarkov_screenshots(self) -> None:
+        ss_dir = self._cfg.resolved_screenshots_dir()
+        if not ss_dir.is_dir():
+            return
+        newest_path: Path | None = None
+        newest_mtime = self._seen_screenshot_mtime
+        try:
+            for entry in os.scandir(ss_dir):
+                if not entry.is_file() or not entry.name.lower().endswith((".png", ".jpg")):
+                    continue
+                mt = entry.stat().st_mtime
+                if mt > newest_mtime + 1e-4 or (
+                    abs(mt - self._seen_screenshot_mtime) < 1e-4
+                    and entry.name != self._seen_screenshot_name
+                    and mt > 0.0
+                ):
+                    newest_mtime = mt
+                    newest_path = Path(entry.path)
+        except OSError:
+            return
+        if newest_path is None:
+            return
+        self._seen_screenshot_mtime = newest_mtime
+        self._seen_screenshot_name = newest_path.name
+        coord = parse_tarkov_screenshot_coords(newest_path.name)
+        if coord is None:
+            return
+        self.apply_screenshot_coord(coord)
+        if self._cfg.auto_clean_screenshots:
+            try:
+                newest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def apply_screenshot_coord(self, coord: ScreenshotCoord) -> None:
+        """处理一次新解析的官方 PrtScr 坐标（更新校准或绘制当前位置/朝向/足迹）。"""
+        self._last_coord = coord
+        if self._cal_stage == 1:
+            self._cal_pending_world = (coord.x, coord.z)
+            self._canvas.set_banner_text(
+                f"已收到点 1 坐标 ({coord.x:.1f}, {coord.z:.1f})：请在地图上【左键点击】当前位置！"
+            )
+            return
+        if self._cal_stage == 2:
+            self._cal_pending_world = (coord.x, coord.z)
+            self._canvas.set_banner_text(
+                f"已收到点 2 坐标 ({coord.x:.1f}, {coord.z:.1f})：请在地图上【左键点击】新的当前位置完成校准！"
+            )
+            return
+
+        key = self._current_map_key()
+        cal = self._calibrations.get(key)
+        compass = _compass_label(coord.yaw_deg)
+        if cal is not None:
+            uv = cal.world_to_uv(coord.x, coord.z)
+            if uv is not None:
+                u, v = max(0.0, min(1.0, uv[0])), max(0.0, min(1.0, uv[1]))
+                self._player_trail_uv.append((u, v))
+                if len(self._player_trail_uv) > 40:
+                    self._player_trail_uv = self._player_trail_uv[-40:]
+                heading = cal.map_heading_deg(coord.yaw_deg)
+                self._canvas.set_player_state(
+                    (u, v),
+                    heading,
+                    self._player_trail_uv,
+                    center_on_player=self._hud_locked,
+                )
+                self._canvas.set_banner_text(
+                    f"📍 位置已更新 · 朝向 {compass} ({coord.yaw_deg:.0f}°) · 海拔 {coord.y:.1f}m"
+                )
+                return
+        self._canvas.set_banner_text(
+            f"📍 X={coord.x:.1f}, Z={coord.z:.1f}, 朝向 {compass}（当前地图未校准，点「校准」2步对齐）"
+        )
+
+    def _on_calibration_canvas_click(self, u: float, v: float) -> None:
+        if self._cal_stage == 1:
+            if self._cal_pending_world is None:
+                self._canvas.set_banner_text("请先在游戏里按一次 PrtScr 生成第 1 个坐标截图，再点击地图！")
+                return
+            self._cal_p1_world = self._cal_pending_world
+            self._cal_p1_uv = (u, v)
+            self._cal_pending_world = None
+            self._cal_stage = 2
+            self._canvas.set_player_state((u, v), 0.0, [(u, v)])
+            self._canvas.set_banner_text(
+                "校准第 2/2 步：在局内走一段距离后按一次 PrtScr，再在地图上【左键点击】新位置"
+            )
+            return
+        if self._cal_stage == 2:
+            if self._cal_pending_world is None or self._cal_p1_world is None or self._cal_p1_uv is None:
+                self._canvas.set_banner_text("请先走一段距离并在游戏里按第 2 次 PrtScr，再点击地图！")
+                return
+            cal = MapCalibration(
+                x1=self._cal_p1_world[0],
+                z1=self._cal_p1_world[1],
+                u1=self._cal_p1_uv[0],
+                v1=self._cal_p1_uv[1],
+                x2=self._cal_pending_world[0],
+                z2=self._cal_pending_world[1],
+                u2=u,
+                v2=v,
+            )
+            if not cal.is_valid():
+                self._canvas.set_banner_text("两次坐标距离过近无法求解，请走远一点重按 PrtScr 再点击！")
+                return
+            key = self._current_map_key()
+            if key:
+                self._calibrations[key] = cal
+                self._save_ui_state()
+            self._cal_stage = 0
+            self._cal_btn.blockSignals(True)
+            self._cal_btn.setChecked(False)
+            self._cal_btn.blockSignals(False)
+            self._track_btn.setChecked(True)
+            self._canvas.set_calibration_mode(
+                False,
+                "✓ 本图校准完成并已永久保存！此后按 PrtScr 将自动标出你的位置与朝向",
+            )
+            if self._last_coord is not None:
+                self.apply_screenshot_coord(self._last_coord)
 
     def _apply_win32_capture_exclusion(self) -> None:
         if sys.platform != "win32":
@@ -556,7 +1162,8 @@ class MapViewerWindow(QWidget):
         self._opacity_slider.blockSignals(True)
         self._opacity_slider.setValue(op_pct)
         self._opacity_slider.blockSignals(False)
-        self.setWindowOpacity(op_pct / 100.0)
+        if not self._hud_locked:
+            self.setWindowOpacity(op_pct / 100.0)
         if map_cfg.exclude_from_capture != old_excl:
             self._win32_affinity_hwnd = 0
             if self.isVisible():
@@ -568,7 +1175,6 @@ class MapViewerWindow(QWidget):
         maps_root = self._cfg.resolved_maps_dir()
         self._categories = discover_map_catalog(maps_root)
 
-        # 清空旧分类按钮
         while self._tab_layout.count():
             item = self._tab_layout.takeAt(0)
             w = item.widget()
@@ -597,7 +1203,6 @@ class MapViewerWindow(QWidget):
             self._cat_buttons[cat.name] = btn
         self._tab_layout.addStretch(1)
 
-        # 优先恢复上次查阅的地图；否则默认打开第一张（优先海关或中心区）
         restored = False
         if self._last_map_path:
             target_p = Path(self._last_map_path)
@@ -642,6 +1247,7 @@ class MapViewerWindow(QWidget):
         self._variant_combo.setCurrentIndex(chosen_idx)
         self._loading_ui = False
         self._display_entry(cat.entries[chosen_idx])
+        self._refresh_extract_sidebar()
 
     def _on_variant_selected(self, idx: int) -> None:
         if self._loading_ui or idx < 0:
@@ -655,6 +1261,15 @@ class MapViewerWindow(QWidget):
         if self._canvas.load_image(entry.path, title=entry.title):
             self._last_map_path = str(entry.path)
             self._last_entry_by_cat[entry.category] = str(entry.path)
+            key = entry.path.name
+            self._canvas.set_markers(self._markers_by_map.get(key, []))
+            self._player_trail_uv.clear()
+            self._canvas.set_player_state(None, 0.0, [])
+            if self._tracking_enabled and self._cal_stage == 0:
+                if key in self._calibrations:
+                    self._canvas.set_banner_text("📍 本图已校准：游戏内按 PrtScr 自动标出当前位置与朝向")
+                else:
+                    self._canvas.set_banner_text("📍 本图未校准：点「校准」2步对齐后即可自动标位")
             self._save_ui_state()
 
     def _on_opacity_changed(self, value: int) -> None:
@@ -672,8 +1287,13 @@ class MapViewerWindow(QWidget):
             self._on_maps_dir_changed(chosen)
 
     def toggle_visible(self) -> bool:
-        """切换地图窗显示/隐藏状态，返回切换后的可见性。"""
+        """切换地图窗状态：若处于小地图穿透锁窗则先解锁回交互模式，否则切换显示/隐藏。"""
         if self.isVisible():
+            if self._hud_locked:
+                self.set_hud_locked(False)
+                self.raise_()
+                self.activateWindow()
+                return True
             self.hide()
             return False
         self._ensure_on_screen()
@@ -717,6 +1337,13 @@ class MapViewerWindow(QWidget):
             saved_op = raw.get("opacity")
             if isinstance(saved_op, (int, float)) and 0.30 <= float(saved_op) <= 1.0:
                 self._cfg.opacity = float(saved_op)
+            cals = raw.get("map_calibrations")
+            if isinstance(cals, dict):
+                for mk, cv in cals.items():
+                    if isinstance(cv, dict):
+                        parsed = MapCalibration.from_dict(cv)
+                        if parsed is not None:
+                            self._calibrations[str(mk)] = parsed
         except Exception:
             pass
 
@@ -725,12 +1352,17 @@ class MapViewerWindow(QWidget):
             return
         try:
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
-            data = {
-                "last_map_path": self._last_map_path,
-                "last_entry_by_cat": self._last_entry_by_cat,
-                "geometry": [self.x(), self.y(), self.width(), self.height()],
-                "opacity": round(self._opacity_slider.value() / 100.0, 2),
-            }
+            data: dict = {}
+            if self._state_file.exists():
+                loaded = json.loads(self._state_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            geo_src = self._normal_geometry if (self._hud_locked and self._normal_geometry is not None) else self.geometry()
+            data["last_map_path"] = self._last_map_path
+            data["last_entry_by_cat"] = self._last_entry_by_cat
+            data["geometry"] = [geo_src.x(), geo_src.y(), geo_src.width(), geo_src.height()]
+            data["opacity"] = round(self._opacity_slider.value() / 100.0, 2)
+            data["map_calibrations"] = {k: v.to_dict() for k, v in self._calibrations.items()}
             self._state_file.write_text(
                 json.dumps(data, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -740,7 +1372,8 @@ class MapViewerWindow(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if (
-            event.button() == Qt.MouseButton.LeftButton
+            not self._hud_locked
+            and event.button() == Qt.MouseButton.LeftButton
             and self._title_bar.geometry().contains(event.position().toPoint())
         ):
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -764,13 +1397,22 @@ class MapViewerWindow(QWidget):
         super().mouseReleaseEvent(event)
 
     def hideEvent(self, event) -> None:
+        if self._hud_locked:
+            self.set_hud_locked(False)
         self._save_ui_state()
         super().hideEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
         if key == Qt.Key.Key_Escape:
-            self.hide()
+            if self._cal_stage > 0:
+                self._cal_btn.setChecked(False)
+            else:
+                self.hide()
+            event.accept()
+            return
+        if key == Qt.Key.Key_M:
+            self.set_hud_locked(not self._hud_locked)
             event.accept()
             return
         if key == Qt.Key.Key_R:

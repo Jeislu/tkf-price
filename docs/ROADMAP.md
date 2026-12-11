@@ -223,3 +223,25 @@ uv run tkf-price
 3. **代码卫生与工程清理**：
    - 清除 `yolo_detector.py` 中最后残留的维护态 DirectML 探测死代码（全仓库 100% 统一为稳定 `CPUExecutionProvider`）；统一 `model_registry.py` / `tarkov_api.py` / `icon_index.py` / `updater.py` 全部硬编码旧版 `User-Agent` 为动态 `__version__`；更新 `一键启动.bat` 提示文本并保持 UTF-8 + CRLF。
 4. **回归门禁**：`pytest -q` **125 passed**、`ruff check src/ tests/ scripts/` 零告警、`pyproject.toml` 零 PyTorch/Ultralytics 依赖。
+
+---
+
+## 9. 战局情报助手与个性化愿望单升级记录（`v0.8.0`）
+
+1. **自定义愿望单金框 `★` 高亮**：
+   - `DisplayConfig` 新增 `wishlist_enabled` / `wishlist_items`、`ColorConfig` 新增 `wishlist` / `badge_wishlist_*`、`BadgeConfig` 新增 `wishlist="★"`；`pricing.matches_wishlist()` 支持 UID 精确匹配与中/英文名及简称不区分大小写子串匹配。
+   - `overlay/renderer.py` 与 `overlay/annotator.py` 同步绘制金色高亮外框（内缩 1px 防邻格重叠）、金边价格胶囊与左上角 `★` 微角标，并在 `F2` 扫描完成横幅实时提示 `★愿望单N`。
+2. **`F5` 离线极速查价 & 跳蚤税费净赚计算器**：
+   - 新增 [`overlay/assistant_window.py`](../src/tkf_price/overlay/assistant_window.py)（`BattleAssistantWindow`）与 `pricing.compute_price_breakdown()`：复用本地 5,500+ 物品库与图标缓存（零网络请求、`<15ms` 双语 + 英文玩家缩写别名 + RapidFuzz 容错检索），支持全部/愿望单/任务/藏身处/大红 5 档快捷筛选，实时计算跳蚤挂单手续费（联动情报中心 3 级 `-30%` 减免）、扣税实得与商人直售净赚差额，并支持一键 `★ 加入/移出愿望单` 原子落盘 `config.yaml` 即刻热生效。
+3. **常见枪械 `T0 / T1 / T2 / T3` 梯队库与改枪方案推荐**：
+   - 新增 [`data/weapon_meta.py`](../src/tkf_price/data/weapon_meta.py)：内置 43 把主流武器（突击步枪 / 精确射手步枪 / 冲锋枪 / 栓动狙击 / 霰弹枪 / 轻机枪）的 `T0–T3` 梯队评级、推荐穿甲弹药与 1–2 套经典改枪方案（满改毕业 / 高性价比 / 近战泼水 / 静音潜行）；联动本地 `PriceDatabase` 实时算出当前 PvE/PvP 底枪与配件总价（43/43 武器、175/175 配件 100% 实库命中）。
+   - 集成至 `F5` 战局助手窗第二标签页（支持梯队/枪种/关键词筛选、一键将整套改枪配件加入 `★ 愿望单` 与一键复制改枪清单），并在 `F5` 查价详情与 `F2` 武器检视卡片自动展示 `[T0–T3推荐]` 评级。
+4. **100% 合规局内战术地图升级（`F4`）**：
+   - 新增 [`overlay/in_raid_map.py`](../src/tkf_price/overlay/in_raid_map.py) 并升级 [`overlay/map_viewer.py`](../src/tkf_price/overlay/map_viewer.py)：
+     - **局内小地图 HUD 穿透锁窗**（`M` 键或「小地图」按钮缩至右上角半透明常驻 + Win32 `WS_EX_TRANSPARENT` 鼠标穿透，边跑图开枪边盯地图绝不抢焦点；按 `F4` 一键恢复交互）；
+     - **右键交互战术标点**（`当前位置 / 撤离点 / 任务目标 / 危险` 归一化坐标图钉，缩放与切小地图精准贴合）+ **10 大主图中文撤离点速查侧栏**；
+     - **官方 `PrtScr` 截屏坐标定位与两点校准**（100% 合规：仅监听 `Documents/Escape from Tarkov/Screenshots` 官方截屏文件名中的 3D 坐标与四元数朝向，两点相似变换闭式校准适配任意社区中文地图并持久保存至 `ui_state.json`，自动绘制绿色方向箭头与本局足迹轨迹）。
+5. **本局 `F2` 扫描记录 & 大红榜**：
+   - 新增 `ScanHistoryEntry` / `ScanHistoryItem`、`build_scan_history_entry()`（自动去重 `inspect_mod` 防重复计价）与 `format_scan_history_clipboard()`；每次 `F2` 扫描自动归档至 `F5` 助手窗第三标签页，展示本局最高单屏价值、大红/愿望单计数、分区汇总与排序明细，支持一键复制中文估价清单。
+   - `WindowsCaptureBackend`、`TrayController`、`SettingsDialog`（4 键冲突校验 + 愿望单编辑框 + `PrtScr` 目录配置）与 `TarkovPriceApp`（含 `--self-check`）全链路打通，Win10 2004+ 默认启用 `WDA_EXCLUDEFROMCAPTURE` 防截屏干扰。
+6. **回归门禁**：`pytest -q` **134 passed**、`ruff check src/ tests/ scripts/` 零告警、`pyproject.toml` 零 PyTorch/Ultralytics 依赖。

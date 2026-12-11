@@ -42,8 +42,10 @@ class TrayController:
         initial_trigger_mode: str = "hotkey",
         scan_hotkey: str = "F2",
         map_hotkey: str = "F4",
+        assistant_hotkey: str = "F5",
         on_switch_trigger_mode: Callable[[str], None] | None = None,
         on_toggle_map: Callable[[], None] | None = None,
+        on_toggle_assistant: Callable[[], None] | None = None,
         on_open_settings: Callable[[], None] | None = None,
     ) -> None:
         self.tray = QSystemTrayIcon(_create_tray_icon())
@@ -64,6 +66,18 @@ class TrayController:
         else:
             self._map_action.setEnabled(False)
         menu.addAction(self._map_action)
+
+        asst_label = (
+            f"查价与扫描记录 ({assistant_hotkey.upper()})"
+            if assistant_hotkey.strip()
+            else "查价与扫描记录"
+        )
+        self._assistant_action = QAction(asst_label, menu)
+        if on_toggle_assistant is not None:
+            self._assistant_action.triggered.connect(lambda _checked=False: on_toggle_assistant())
+        else:
+            self._assistant_action.setEnabled(False)
+        menu.addAction(self._assistant_action)
 
         self._settings_action = QAction("设置...", menu)
         if on_open_settings is not None:
@@ -155,6 +169,7 @@ class TrayController:
         trigger_mode: str,
         scan_hotkey: str,
         map_hotkey: str,
+        assistant_hotkey: str | None = None,
     ) -> None:
         """配置热重载或设置窗口保存后同步托盘勾选状态与快捷键文案。"""
         if mode.lower() == "pve":
@@ -169,6 +184,11 @@ class TrayController:
         self._hotkey_mode_action.setText(f"快捷键高精度 ({hk} · 推荐)")
         mhk = (map_hotkey or "").strip().upper()
         self._map_action.setText(f"打开中文地图 ({mhk})" if mhk else "打开中文地图")
+        if assistant_hotkey is not None:
+            ahk = assistant_hotkey.strip().upper()
+            self._assistant_action.setText(
+                f"查价与扫描记录 ({ahk})" if ahk else "查价与扫描记录"
+            )
 
     def set_update_hint(self, text: str) -> None:
         self._update_action.setText(text)

@@ -58,13 +58,17 @@ display:
     badge_quest_fg: "#FEF08A"
     badge_hideout_bg: "#065F46"
     badge_hideout_fg: "#A7F3D0"
+    wishlist: "#FACC15"
+    badge_wishlist_bg: "#854D0E"
+    badge_wishlist_fg: "#FEF08A"
     pill_bg: "rgba(12, 14, 18, 210)"
-  # 来源与需求角标文本（「市」=跳蚤最高、「商」=商人最高、「任」=任务所需、「藏」=藏身处所需）
+  # 来源与需求角标文本（「市」=跳蚤最高、「商」=商人最高、「任」=任务所需、「藏」=藏身处所需、「★」=自定义愿望单）
   badges:
     flea: "市"
     trader: "商"
     quest: "任"
     hideout: "藏"
+    wishlist: "★"
   # 价签最小隐藏阈值（价值为 0 的无价/任务物品不显示）
   min_display_price: 1
   # 是否显示低置信度估算价（默认 false：严控高准确率、不显示满屏 "?" 猜测价；可改 true 查看低置信估算）
@@ -89,6 +93,9 @@ display:
   show_hideout_badge: true
   # false = 标记全部藏身处升级材料（如螺丝/软管等）；true = 仅标记需带出的藏身处材料
   hideout_fir_only: false
+  # 自定义愿望单高亮（命中后叠加金色外框与左上角「★」微角标，可在托盘设置或 F5 查价窗一键维护）
+  wishlist_enabled: true
+  wishlist_items: []
 
 vision:
   # 触发模式:
@@ -131,6 +138,22 @@ maps:
   opacity: 0.92
   # 防截屏干扰保护（Win10 2004+ 启用 WDA_EXCLUDEFROMCAPTURE，开地图按 F2 扫描也不会扫到地图）
   exclude_from_capture: true
+  # 局内 PrtScr 官方截屏坐标定位目录（留空自动定位 我的文档\Escape from Tarkov\Screenshots）
+  screenshots_dir: ""
+  # 解析坐标后是否自动清理对应 PrtScr 截图（默认 false，不自动删图）
+  auto_clean_screenshots: false
+
+assistant:
+  # 是否启用快捷键悬浮战局助手窗（离线极速查价 + 跳蚤扣税净赚对比 + 愿望单管理 + 本局 F2 扫描记录）
+  enabled: true
+  # 呼出/隐藏悬浮战局助手窗的快捷键（留空禁用）
+  hotkey: "F5"
+  # 悬浮助手窗默认透明度（0.35 ~ 1.00）
+  opacity: 0.94
+  # 防截屏干扰保护（Win10 2004+ 启用 WDA_EXCLUDEFROMCAPTURE，开查价窗按 F2 扫描互不干扰）
+  exclude_from_capture: true
+  # 内存中保留的最近 F2 扫描历史条数上限
+  max_history: 30
 
 update:
   # 是否启用自动检查更新（托盘菜单一键热更新代码，自动保留本地 data/、.venv/、config.yaml）

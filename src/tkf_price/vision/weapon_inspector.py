@@ -829,7 +829,14 @@ class WeaponInspector:
             and len(verified_mods) >= populated_mod_slots
             and not title_is_low
         )
-        detail_text = self._format_mod_breakdown(verified_mods, receiver_price) if has_full_mods else ""
+        raw_detail = self._format_mod_breakdown(verified_mods, receiver_price) if has_full_mods else ""
+        if raw_detail:
+            from tkf_price.data.weapon_meta import lookup_weapon_tier
+
+            tier_prof = lookup_weapon_tier(base_item)
+            detail_text = f"[{tier_prof.tier}推荐] {raw_detail}" if tier_prof is not None else raw_detail
+        else:
+            detail_text = ""
         matched_via_tag = "inspect_weapon" if has_full_mods else "inspect_weapon_base"
 
         summary = InspectWindowSummary(

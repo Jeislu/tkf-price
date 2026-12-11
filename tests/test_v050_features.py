@@ -394,7 +394,7 @@ def test_config_save_load_and_settings_dialog_roundtrip(tmp_path: Path) -> None:
     init_cfg.display.show_region_totals = False
     init_cfg.display.quest_fir_only = False
     init_cfg.display.hideout_fir_only = True
-    init_cfg.maps.hotkey = "F5"
+    init_cfg.maps.hotkey = "F6"
     init_cfg.maps.opacity = 0.80
     save_config(init_cfg, cfg_path)
 
@@ -405,7 +405,7 @@ def test_config_save_load_and_settings_dialog_roundtrip(tmp_path: Path) -> None:
     assert reloaded.display.show_region_totals is False
     assert reloaded.display.quest_fir_only is False
     assert reloaded.display.hideout_fir_only is True
-    assert reloaded.maps.hotkey == "F5"
+    assert reloaded.maps.hotkey == "F6"
     assert abs(reloaded.maps.opacity - 0.80) < 1e-6
 
     saved_capture: list[AppConfig] = []

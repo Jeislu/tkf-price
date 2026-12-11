@@ -514,6 +514,8 @@ def build_release(
 
         if smoke_test:
             run_smoke_test(bundle_dir)
+            # 清理冒烟自检期间产生的临时日志目录，确保发布 ZIP 100% 干净零残留
+            shutil.rmtree(bundle_dir / "data", ignore_errors=True)
 
         sha256 = package_utf8_zip(bundle_dir, output_zip)
         zip_bytes = output_zip.stat().st_size
