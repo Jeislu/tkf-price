@@ -26,6 +26,57 @@ def _runtime_app_dir() -> Path:
     return Path.cwd()
 
 
+def resolve_documents_dir() -> Path:
+    """解析当前系统真实的「我的文档」目录（Windows 优先读取 KnownFolder，兼容 D 盘迁移与 OneDrive）。"""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            # FOLDERID_Documents: {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+            fid = _GUID(
+                0xFDD39AD0,
+                0x238F,
+                0x46AF,
+                (ctypes.c_ubyte * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7),
+            )
+            shell32 = ctypes.windll.shell32
+            ole32 = ctypes.windll.ole32
+            shell32.SHGetKnownFolderPath.argtypes = [
+                ctypes.POINTER(_GUID),
+                wintypes.DWORD,
+                wintypes.HANDLE,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+            ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            ole32.CoTaskMemFree.restype = None
+
+            raw_ptr = ctypes.c_void_p()
+            hr = int(
+                shell32.SHGetKnownFolderPath(ctypes.byref(fid), 0, None, ctypes.byref(raw_ptr))
+            )
+            try:
+                if hr == 0 and raw_ptr.value:
+                    resolved = ctypes.wstring_at(raw_ptr.value)
+                    if resolved:
+                        return Path(resolved)
+            finally:
+                if raw_ptr.value:
+                    ole32.CoTaskMemFree(raw_ptr)
+        except Exception:
+            pass
+    return Path.home() / "Documents"
+
+
 DEFAULT_CONFIG_PATH = _bundle_root() / "config.default.yaml"
 
 
@@ -173,7 +224,7 @@ class MapConfig:
         raw = (self.screenshots_dir or "").strip()
         if raw:
             return Path(raw).expanduser()
-        return Path.home() / "Documents" / "Escape from Tarkov" / "Screenshots"
+        return resolve_documents_dir() / "Escape from Tarkov" / "Screenshots"
 
 
 @dataclass

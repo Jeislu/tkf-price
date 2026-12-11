@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 import time
 from ctypes import wintypes
@@ -106,6 +107,10 @@ class WindowsCaptureBackend(CaptureBackend):
         self._last_frame_bgr: np.ndarray | None = None
         self._last_rect_sig: tuple[int, int, int, int] | None = None
         self._capture_error_streak: int = 0
+        self._own_pid: int = os.getpid()
+        # 记录在呼出本程序自身辅助窗（F4 地图 / F5 助手）前游戏是否处于前台，
+        # 防止看图/查价瞬间抢焦点导致屏幕上已锁定的 F2 价签被误清空，同时不误把桌面/浏览器当作游戏前台。
+        self._game_was_fg: bool = False
         # 注意：不在此处（Qt 主线程 STA）初始化 DXGI/GDI，延迟至 VisionWorker 后台线程首次抓帧时初始化，
         # 严格满足 Win32 COM 套间与 GDI ReleaseDC 同线程释放约束！
 
@@ -120,6 +125,9 @@ class WindowsCaptureBackend(CaptureBackend):
         u.IsIconic.restype = wintypes.BOOL
         u.GetForegroundWindow.argtypes = []
         u.GetForegroundWindow.restype = wintypes.HWND
+        if hasattr(u, "GetWindowThreadProcessId"):
+            u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u.GetWindowThreadProcessId.restype = wintypes.DWORD
         u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         u.GetClientRect.restype = wintypes.BOOL
         u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
@@ -189,18 +197,36 @@ class WindowsCaptureBackend(CaptureBackend):
 
             self._mss = mss.mss()
 
+    def _is_own_process_window(self, hwnd: int) -> bool:
+        if not hwnd or not hasattr(self._user32, "GetWindowThreadProcessId"):
+            return False
+        pid = wintypes.DWORD(0)
+        self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value) == self._own_pid
+
     def _find_game_window(self) -> tuple[int, WindowRect] | None:
         # 优先精确匹配 Unity 窗口类名，避免同名浏览器标签页/资源管理器窗口劫持抓帧
         hwnd = self._user32.FindWindowW("UnityWndClass", self.window_title)
         if not hwnd:
             hwnd = self._user32.FindWindowW(None, self.window_title)
         if not hwnd:
+            self._game_was_fg = False
             return None
         if not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd):
+            self._game_was_fg = False
             return None
 
         fg = self._user32.GetForegroundWindow()
-        is_fg = bool(fg == hwnd)
+        if fg == hwnd:
+            self._game_was_fg = True
+            is_fg = True
+        elif fg and self._game_was_fg and self._is_own_process_window(fg):
+            # 游戏前台状态下呼出本程序 F4 地图 / F5 查价窗：保持逻辑前台态，
+            # 既保留已锁定的 F2 价签，也支持在启用防截屏保护时继续按 F2 重扫
+            is_fg = True
+        else:
+            self._game_was_fg = False
+            is_fg = False
 
         client_rect = wintypes.RECT()
         if not self._user32.GetClientRect(hwnd, ctypes.byref(client_rect)):

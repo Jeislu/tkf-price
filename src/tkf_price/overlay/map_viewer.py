@@ -27,6 +27,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QGuiApplication,
+    QImageReader,
     QKeyEvent,
     QMouseEvent,
     QPainter,
@@ -243,7 +244,29 @@ class _MapCanvas(QWidget):
         if pix is not None:
             self._pixmap_cache.move_to_end(key)
         else:
-            loaded = QPixmap(str(path))
+            # Qt6 默认 QImageReader 内存上限为 256MB，13440×6656 等超大图解码前会直接失败；
+            # 放宽解码上限并在像素总数 > 24MP / 长边 > 6144px 时解码阶段平滑等比降采样，既保证 44/44 张 100% 秒开又控内存。
+            try:
+                if QImageReader.allocationLimit() < 512:
+                    QImageReader.setAllocationLimit(512)
+            except Exception:
+                pass
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            orig_sz = reader.size()
+            if orig_sz.isValid() and orig_sz.width() > 0 and orig_sz.height() > 0:
+                max_edge = 6144
+                max_pixels = 24_000_000
+                ow, oh = orig_sz.width(), orig_sz.height()
+                if max(ow, oh) > max_edge or (ow * oh) > max_pixels:
+                    scale_edge = max_edge / float(max(ow, oh))
+                    scale_px = math.sqrt(max_pixels / float(ow * oh))
+                    ratio = min(scale_edge, scale_px)
+                    tw = max(1, int(round(ow * ratio)))
+                    th = max(1, int(round(oh * ratio)))
+                    reader.setScaledSize(orig_sz.scaled(tw, th, Qt.AspectRatioMode.KeepAspectRatio))
+            img = reader.read()
+            loaded = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
             if loaded.isNull():
                 self.set_empty_message(f"无法加载地图图片：\n{path}")
                 return False
@@ -256,6 +279,20 @@ class _MapCanvas(QWidget):
         self._current_title = title or path.stem
         self.fit_to_view()
         return True
+
+    def image_aspect(self) -> float:
+        """返回当前地图图片的实际宽高比 (width / height)，供两点校准在等距像素空间求解。"""
+        if self._pixmap is None or self._pixmap.isNull() or self._pixmap.height() <= 0:
+            return 1.0
+        return float(self._pixmap.width()) / float(self._pixmap.height())
+
+    def pixel_distance_uv(self, u1: float, v1: float, u2: float, v2: float) -> float | None:
+        """计算两个归一化 UV 坐标在当前缩放画布上的真实屏幕像素距离。"""
+        if self._pixmap is None or self._pixmap.isNull():
+            return None
+        p1 = self._uv_to_widget(u1, v1)
+        p2 = self._uv_to_widget(u2, v2)
+        return math.hypot(p1.x() - p2.x(), p1.y() - p2.y())
 
     def _widget_to_uv(self, pt: QPointF) -> tuple[float, float] | None:
         if self._pixmap is None or self._pixmap.isNull() or self._scale <= 1e-6:
@@ -862,8 +899,8 @@ class MapViewerWindow(QWidget):
             self._hud_banner.setVisible(True)
             self._canvas.set_hud_compact(True)
 
-            # 停靠至主屏右上角紧凑小地图尺寸
-            scr = QGuiApplication.primaryScreen()
+            # 停靠至当前所在显示器右上角紧凑小地图尺寸（多屏用户不强制拉回主屏）
+            scr = self.screen() or QGuiApplication.primaryScreen()
             hud_w, hud_h = 420, 340
             if scr is not None:
                 av = scr.availableGeometry()
@@ -873,6 +910,7 @@ class MapViewerWindow(QWidget):
             self.setWindowOpacity(min(self._opacity_slider.value() / 100.0, 0.78))
             self._set_click_through(True)
             self._canvas.fit_to_view()
+            QTimer.singleShot(0, self._canvas.fit_to_view)
         else:
             self._set_click_through(False)
             self._hud_banner.setVisible(False)
@@ -885,25 +923,45 @@ class MapViewerWindow(QWidget):
                 self.setGeometry(self._normal_geometry)
             self.setWindowOpacity(self._opacity_slider.value() / 100.0)
             self._canvas.fit_to_view()
+            QTimer.singleShot(0, self._canvas.fit_to_view)
 
     def _set_click_through(self, enabled: bool) -> None:
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
         if sys.platform != "win32":
             return
         try:
+            from ctypes import wintypes
+
             hwnd = int(self.winId())
             if hwnd == 0:
                 return
             user32 = ctypes.windll.user32
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+
             gwl_exstyle = -20
             ws_ex_transparent = 0x00000020
             ws_ex_layered = 0x00080000
-            style = user32.GetWindowLongW(hwnd, gwl_exstyle)
+            style = int(user32.GetWindowLongW(hwnd, gwl_exstyle))
             if enabled:
                 new_style = style | ws_ex_layered | ws_ex_transparent
             else:
                 new_style = style & (~ws_ex_transparent)
             user32.SetWindowLongW(hwnd, gwl_exstyle, new_style)
+            # 触发 DWM 立刻刷新窗口扩展样式命中测试 (SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED)
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
         except Exception as exc:
             logger.debug("切换地图鼠标穿透属性失败: %s", exc)
 
@@ -915,12 +973,24 @@ class MapViewerWindow(QWidget):
         if not key:
             return
         markers = self._markers_by_map.setdefault(key, [])
-        # 若右键点中已有标点附近则删除该标点，否则新增标点
+        # 按画布真实屏幕像素距离（<=18px）命中已有标点，杜绝高倍放大时按固定 UV 误删远处标点
+        hit_idx = -1
+        best_dist = float("inf")
         for idx, mk in enumerate(markers):
-            if math.hypot(mk.u - u, mk.v - v) <= 0.028:
-                markers.pop(idx)
-                self._canvas.set_markers(markers)
-                return
+            px_dist = self._canvas.pixel_distance_uv(mk.u, mk.v, u, v)
+            if px_dist is not None:
+                if px_dist <= 18.0 and px_dist < best_dist:
+                    best_dist = px_dist
+                    hit_idx = idx
+            else:
+                uv_dist = math.hypot(mk.u - u, mk.v - v)
+                if uv_dist <= 0.028 and uv_dist < best_dist:
+                    best_dist = uv_dist
+                    hit_idx = idx
+        if hit_idx >= 0:
+            markers.pop(hit_idx)
+            self._canvas.set_markers(markers)
+            return
         title, _col, _glyph = MARKER_STYLES.get(self._active_marker_kind, ("标记", "#FACC15", "●"))
         markers.append(TacticalMarker(u=u, v=v, kind=self._active_marker_kind, label=title))
         self._canvas.set_markers(markers)
@@ -988,55 +1058,56 @@ class MapViewerWindow(QWidget):
                 "校准第 1/2 步：在游戏里按一次 PrtScr，然后在下方地图上【左键点击】你的当前位置",
             )
         else:
+            was_calibrating = self._cal_stage > 0
             self._cal_stage = 0
             self._cal_p1_world = None
             self._cal_p1_uv = None
             self._cal_pending_world = None
             self._canvas.set_calibration_mode(False, "")
+            if was_calibrating:
+                # 取消校准时清除第 1 步在画布上留下的临时锚点，恢复真实轨迹状态
+                last_pos = self._player_trail_uv[-1] if self._player_trail_uv else None
+                self._canvas.set_player_state(last_pos, 0.0, self._player_trail_uv)
             if not self._tracking_enabled:
                 self._ss_poll_timer.stop()
 
     def _prime_screenshot_watermark(self) -> None:
         ss_dir = self._cfg.resolved_screenshots_dir()
-        latest_mtime = 0.0
-        latest_name = ""
+        latest_key = (0.0, "")
         if ss_dir.is_dir():
             try:
                 for entry in os.scandir(ss_dir):
                     if entry.is_file() and entry.name.lower().endswith((".png", ".jpg")):
-                        mt = entry.stat().st_mtime
-                        if mt > latest_mtime:
-                            latest_mtime = mt
-                            latest_name = entry.name
+                        cur_key = (float(entry.stat().st_mtime), entry.name)
+                        if cur_key > latest_key:
+                            latest_key = cur_key
             except OSError:
                 pass
-        self._seen_screenshot_mtime = latest_mtime
-        self._seen_screenshot_name = latest_name
+        self._seen_screenshot_mtime = latest_key[0]
+        self._seen_screenshot_name = latest_key[1]
 
     def _poll_tarkov_screenshots(self) -> None:
         ss_dir = self._cfg.resolved_screenshots_dir()
         if not ss_dir.is_dir():
             return
+        seen_key = (float(self._seen_screenshot_mtime), str(self._seen_screenshot_name))
+        best_key = seen_key
         newest_path: Path | None = None
-        newest_mtime = self._seen_screenshot_mtime
         try:
             for entry in os.scandir(ss_dir):
                 if not entry.is_file() or not entry.name.lower().endswith((".png", ".jpg")):
                     continue
-                mt = entry.stat().st_mtime
-                if mt > newest_mtime + 1e-4 or (
-                    abs(mt - self._seen_screenshot_mtime) < 1e-4
-                    and entry.name != self._seen_screenshot_name
-                    and mt > 0.0
-                ):
-                    newest_mtime = mt
+                cur_key = (float(entry.stat().st_mtime), entry.name)
+                # 严格单调偏序 (mtime, filename)，杜绝两张同时间戳旧图之间死循环乒乓与误删
+                if cur_key > best_key:
+                    best_key = cur_key
                     newest_path = Path(entry.path)
         except OSError:
             return
         if newest_path is None:
             return
-        self._seen_screenshot_mtime = newest_mtime
-        self._seen_screenshot_name = newest_path.name
+        self._seen_screenshot_mtime = best_key[0]
+        self._seen_screenshot_name = best_key[1]
         coord = parse_tarkov_screenshot_coords(newest_path.name)
         if coord is None:
             return
@@ -1047,7 +1118,7 @@ class MapViewerWindow(QWidget):
             except OSError:
                 pass
 
-    def apply_screenshot_coord(self, coord: ScreenshotCoord) -> None:
+    def apply_screenshot_coord(self, coord: ScreenshotCoord, *, preserve_banner: bool = False) -> None:
         """处理一次新解析的官方 PrtScr 坐标（更新校准或绘制当前位置/朝向/足迹）。"""
         self._last_coord = coord
         if self._cal_stage == 1:
@@ -1080,13 +1151,15 @@ class MapViewerWindow(QWidget):
                     self._player_trail_uv,
                     center_on_player=self._hud_locked,
                 )
-                self._canvas.set_banner_text(
-                    f"📍 位置已更新 · 朝向 {compass} ({coord.yaw_deg:.0f}°) · 海拔 {coord.y:.1f}m"
-                )
+                if not preserve_banner:
+                    self._canvas.set_banner_text(
+                        f"📍 位置已更新 · 朝向 {compass} ({coord.yaw_deg:.0f}°) · 海拔 {coord.y:.1f}m"
+                    )
                 return
-        self._canvas.set_banner_text(
-            f"📍 X={coord.x:.1f}, Z={coord.z:.1f}, 朝向 {compass}（当前地图未校准，点「校准」2步对齐）"
-        )
+        if not preserve_banner:
+            self._canvas.set_banner_text(
+                f"📍 X={coord.x:.1f}, Z={coord.z:.1f}, 朝向 {compass}（当前地图未校准，点「校准」2步对齐）"
+            )
 
     def _on_calibration_canvas_click(self, u: float, v: float) -> None:
         if self._cal_stage == 1:
@@ -1115,25 +1188,36 @@ class MapViewerWindow(QWidget):
                 z2=self._cal_pending_world[1],
                 u2=u,
                 v2=v,
+                aspect=self._canvas.image_aspect(),
             )
             if not cal.is_valid():
                 self._canvas.set_banner_text("两次坐标距离过近无法求解，请走远一点重按 PrtScr 再点击！")
                 return
+            p1_uv = self._cal_p1_uv
             key = self._current_map_key()
             if key:
                 self._calibrations[key] = cal
                 self._save_ui_state()
             self._cal_stage = 0
+            self._cal_p1_world = None
+            self._cal_p1_uv = None
+            self._cal_pending_world = None
             self._cal_btn.blockSignals(True)
             self._cal_btn.setChecked(False)
             self._cal_btn.blockSignals(False)
+            self._tracking_enabled = True
+            self._track_btn.blockSignals(True)
             self._track_btn.setChecked(True)
+            self._track_btn.blockSignals(False)
+            if not self._ss_poll_timer.isActive():
+                self._ss_poll_timer.start()
+            self._player_trail_uv = [p1_uv]
             self._canvas.set_calibration_mode(
                 False,
                 "✓ 本图校准完成并已永久保存！此后按 PrtScr 将自动标出你的位置与朝向",
             )
             if self._last_coord is not None:
-                self.apply_screenshot_coord(self._last_coord)
+                self.apply_screenshot_coord(self._last_coord, preserve_banner=True)
 
     def _apply_win32_capture_exclusion(self) -> None:
         if sys.platform != "win32":
@@ -1304,18 +1388,18 @@ class MapViewerWindow(QWidget):
         return True
 
     def _ensure_on_screen(self) -> None:
-        scr = QGuiApplication.primaryScreen()
+        screens = QGuiApplication.screens()
+        cur_rect = self.geometry()
+        if any(s.availableGeometry().intersects(cur_rect.adjusted(40, 20, -40, -40)) for s in screens):
+            return
+        scr = self.screen() or QGuiApplication.primaryScreen()
         if scr is None:
             return
         avail = scr.availableGeometry()
         w = min(self.width(), max(640, int(avail.width() * 0.90)))
         h = min(self.height(), max(460, int(avail.height() * 0.90)))
-        x = self.x()
-        y = self.y()
-        if x < avail.left() - w + 80 or x > avail.right() - 80:
-            x = avail.left() + (avail.width() - w) // 2
-        if y < avail.top() - 20 or y > avail.bottom() - 80:
-            y = avail.top() + (avail.height() - h) // 2
+        x = avail.left() + (avail.width() - w) // 2
+        y = avail.top() + (avail.height() - h) // 2
         self.setGeometry(x, y, w, h)
 
     def _load_ui_state(self) -> None:
@@ -1363,10 +1447,12 @@ class MapViewerWindow(QWidget):
             data["geometry"] = [geo_src.x(), geo_src.y(), geo_src.width(), geo_src.height()]
             data["opacity"] = round(self._opacity_slider.value() / 100.0, 2)
             data["map_calibrations"] = {k: v.to_dict() for k, v in self._calibrations.items()}
-            self._state_file.write_text(
+            tmp_path = self._state_file.with_name(f".{self._state_file.name}.map.{os.getpid()}.tmp")
+            tmp_path.write_text(
                 json.dumps(data, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            os.replace(tmp_path, self._state_file)
         except Exception:
             pass
 
@@ -1401,6 +1487,13 @@ class MapViewerWindow(QWidget):
             self.set_hud_locked(False)
         self._save_ui_state()
         super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._ss_poll_timer.stop()
+        if self._hud_locked:
+            self.set_hud_locked(False)
+        self._save_ui_state()
+        super().closeEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()

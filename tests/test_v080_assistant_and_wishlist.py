@@ -525,3 +525,271 @@ def test_qt_assistant_weapon_meta_tab_adds_mods_to_wishlist(tmp_path: Path) -> N
     win.close()
     assert app is not None
 
+
+def test_v081_non_square_map_calibration_and_no_screenshot_ping_pong(tmp_path: Path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PIL import Image
+    from PySide6.QtWidgets import QApplication
+
+    from tkf_price.config import MapConfig
+    from tkf_price.overlay.in_raid_map import MapCalibration, parse_tarkov_screenshot_coords
+    from tkf_price.overlay.map_viewer import MapViewerWindow
+
+    # 1. 非正方形宽幅地图 (2:1, aspect=2.0)：沿垂直校准方向移动零畸变 + 旋转地图朝向角精确
+    # 假设图片 2000×1000，缩放 1px = 1m：原点 (0,0) 在像素 (1000,500) -> (u=0.5, v=0.5)
+    # 世界 (+100, 0) 在像素 (1100, 500) -> (u=0.55, v=0.5)
+    # 世界 (0, +100)（正北）必须在像素 (1000, 400) -> (u=0.5, v=0.4)
+    cal_rect = MapCalibration(
+        x1=0.0, z1=0.0, u1=0.5, v1=0.5,
+        x2=100.0, z2=0.0, u2=0.55, v2=0.5,
+        aspect=2.0,
+    )
+    uv_north = cal_rect.world_to_uv(0.0, 100.0)
+    assert uv_north is not None
+    assert abs(uv_north[0] - 0.5) < 1e-6 and abs(uv_north[1] - 0.4) < 1e-6
+    assert abs(cal_rect.map_heading_deg(0.0) - 0.0) < 1e-4
+
+    # 逆时针/顺时针旋转 90° 的 2:1 宽幅地图：世界 (+100, 0) 朝下 (0, +100px -> v+0.1)，世界 (0, +100) 朝右 (+100px -> u+0.05)
+    cal_rot = MapCalibration(
+        x1=0.0, z1=0.0, u1=0.5, v1=0.5,
+        x2=100.0, z2=0.0, u2=0.5, v2=0.6,
+        aspect=2.0,
+    )
+    uv_rot_n = cal_rot.world_to_uv(0.0, 100.0)
+    assert uv_rot_n is not None
+    assert abs(uv_rot_n[0] - 0.55) < 1e-6 and abs(uv_rot_n[1] - 0.5) < 1e-6
+    assert abs(cal_rot.map_heading_deg(0.0) - 90.0) < 1e-4
+    assert MapCalibration.from_dict(cal_rot.to_dict()) == cal_rot
+
+    # 2. 两张同 mtime 截图轮询不死循环乒乓；高倍缩放下右键标点按像素距离不误删远处标点
+    app = QApplication.instance() or QApplication([])
+    maps_root = tmp_path / "maps"
+    (maps_root / "海关").mkdir(parents=True)
+    img_path = maps_root / "海关" / "海关-宽图.png"
+    Image.new("RGB", (2000, 1000), (20, 30, 40)).save(img_path)
+
+    ss_dir = tmp_path / "Screenshots"
+    ss_dir.mkdir()
+    f_a = ss_dir / "2026-12-11[15-10]_10.0, 1.0, 20.0_0.0, 0.0, 0.0, 1.0_15.00 (0).png"
+    f_b = ss_dir / "2026-12-11[15-10]_50.0, 1.0, 60.0_0.0, 0.0, 0.0, 1.0_15.00 (1).png"
+    f_a.write_bytes(b"a")
+    f_b.write_bytes(b"b")
+    same_ts = 1796000000.0
+    os.utime(f_a, (same_ts, same_ts))
+    os.utime(f_b, (same_ts, same_ts))
+
+    mcfg = MapConfig(maps_dir=str(maps_root), screenshots_dir=str(ss_dir), hotkey="F4")
+    win = MapViewerWindow(mcfg, state_file=tmp_path / "ui_state.json")
+    win.resize(1000, 600)
+    win._on_toggle_tracking(True)
+    # 连续轮询 5 次：相同 mtime 的历史旧图不得反复触发乒乓定位
+    for _ in range(5):
+        win._poll_tarkov_screenshots()
+    assert win._last_coord is None
+
+    # 校准第 1 步中途取消会清理临时点；完成第 2 步后保留成功横幅并记录非正方形 aspect=2.0
+    win._cal_btn.setChecked(True)
+    c1 = parse_tarkov_screenshot_coords(f_a.name)
+    c2 = parse_tarkov_screenshot_coords(f_b.name)
+    assert c1 and c2
+    win.apply_screenshot_coord(c1)
+    win._on_calibration_canvas_click(0.30, 0.50)
+    win._cal_btn.setChecked(False)
+    assert win._canvas._player_pos_uv is None
+
+    win._cal_btn.setChecked(True)
+    win.apply_screenshot_coord(c1)
+    win._on_calibration_canvas_click(0.30, 0.50)
+    win.apply_screenshot_coord(c2)
+    win._on_calibration_canvas_click(0.60, 0.50)
+    assert "校准完成" in win._canvas._banner_text
+    assert abs(win._calibrations[img_path.name].aspect - 2.0) < 1e-3
+
+    # 高倍放大 (scale=2.0 -> 4000px 宽)：间距 0.02 UV = 80px > 18px，右键应新增第 2 个标点而非误删旧标点
+    win._canvas._scale = 2.0
+    win._on_canvas_right_click(0.40, 0.40)
+    win._on_canvas_right_click(0.42, 0.40)
+    assert len(win._markers_by_map[img_path.name]) == 2
+    win.close()
+    assert app is not None
+
+
+def test_v081_weapon_tier_no_hijacks_and_real_assets_integrity() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from tkf_price.data.weapon_meta import (
+        WEAPON_TIER_PROFILES,
+        lookup_weapon_tier,
+        resolve_weapon_build_pricing,
+    )
+    from tkf_price.overlay.map_viewer import _MapCanvas
+
+    # 1. 关键词防劫持单测：HK 416A5 / SA-58 / G36 / 半自动喷子均不得错归 MDR 或 Saiga-12K FA
+    hk = ItemRecord(uid="hk", name="HK 416A5 5.56x45 突击步枪", short_name="HK 416A5", tags=["gun"])
+    sa = ItemRecord(uid="sa", name="DS Arms SA-58 7.62x51 突击步枪", short_name="SA-58", tags=["gun"])
+    g36 = ItemRecord(uid="g36", name="HK G36 5.56x45 突击步枪", short_name="G36", tags=["gun"])
+    semi_saiga = ItemRecord(uid="ss", name="Saiga-12K ver.10 12铅径半自动霰弹枪", short_name="Saiga-12K", tags=["gun"])
+    mp153 = ItemRecord(uid="m153", name="MP-153 12铅径半自动霰弹枪", short_name="MP-153", tags=["gun"])
+    fa_saiga = ItemRecord(uid="fa", name="Saiga-12K 12 铅径自动霰弹枪", short_name="Saiga-12K FA", tags=["gun"])
+
+    assert lookup_weapon_tier(hk) is not None and lookup_weapon_tier(hk).key == "hk416a5"
+    assert lookup_weapon_tier(sa) is not None and lookup_weapon_tier(sa).key == "sa58"
+    assert lookup_weapon_tier(g36) is not None and lookup_weapon_tier(g36).key == "g36"
+    assert lookup_weapon_tier(semi_saiga) is None
+    assert lookup_weapon_tier(mp153) is None
+    assert lookup_weapon_tier(fa_saiga) is not None and lookup_weapon_tier(fa_saiga).key == "saiga12_fa"
+
+    # 2. 若本地存在真实物价库，校验全 43 把枪 0 漏命、0 非法配件、PU 镜/BMD 不错配、SPEAR 底价真实
+    repo_root = Path(__file__).resolve().parents[1]
+    real_db_path = repo_root / "data" / "tarkov_prices.db"
+    if real_db_path.exists():
+        db = PriceDatabase(real_db_path, mode="pve")
+        items = db.all_items()
+        if items:
+            hit_keys = {
+                lookup_weapon_tier(it).key
+                for it in items
+                if ("gun" in (it.tags or []))
+                and ("preset" not in (it.tags or []))
+                and lookup_weapon_tier(it) is not None
+            }
+            assert {p.key for p in WEAPON_TIER_PROFILES}.issubset(hit_keys)
+            for prof in WEAPON_TIER_PROFILES:
+                for b in prof.builds:
+                    res = resolve_weapon_build_pricing(prof, b, db)
+                    assert res.base_item is not None, f"底枪未匹配: {prof.key}"
+                    legal = db.legal_mods_for_weapon(res.base_item.uid)
+                    for m in res.mods:
+                        assert m.item is not None, f"配件未匹配: {prof.key} / {m.display_name}"
+                        if legal:
+                            assert m.item.uid in legal, f"配件物理不兼容: {prof.key} -> {m.item.name}"
+                    if prof.key == "spear_68":
+                        assert res.base_price >= 50_000
+                    if prof.key == "mosin":
+                        assert all("基座" not in m.display_name for m in res.mods)
+                    if prof.key == "mk47_mutant":
+                        assert all("转接器" not in m.display_name for m in res.mods)
+
+    # 3. 若本地存在真实 maps/ 目录，验证 44/44 张高清地图 100% 加载成功且内存受控
+    real_maps_dir = repo_root / "maps"
+    if real_maps_dir.is_dir():
+        app = QApplication.instance() or QApplication([])
+        canvas = _MapCanvas()
+        canvas.resize(960, 640)
+        imgs = [p for p in sorted(real_maps_dir.rglob("*")) if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}]
+        assert len(imgs) >= 40
+        for p in imgs:
+            assert canvas.load_image(p), f"地图加载失败: {p}"
+            assert canvas._pixmap is not None and not canvas._pixmap.isNull()
+            decoded_mb = canvas._pixmap.width() * canvas._pixmap.height() * 4 / (1024 * 1024)
+            assert decoded_mb <= 115.0, f"解码显存超标 ({decoded_mb:.1f}MB): {p}"
+        assert app is not None
+
+
+def test_v081_assistant_btc_alias_broad_wishlist_and_empty_detail(tmp_path: Path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from tkf_price.overlay.assistant_window import BattleAssistantWindow
+
+    app = QApplication.instance() or QApplication([])
+    items = [
+        ItemRecord(uid="btc_real", name="实体比特币", short_name="0.2BTC", en_name="Physical Bitcoin", en_short_name="0.2BTC", best_price=318_663),
+        ItemRecord(uid="btc_half", name="实体比特币的右半边", short_name="BTC", en_name="Right half of Physical Bitcoin", en_short_name="BTC", best_price=6_302),
+        ItemRecord(uid="key316", name="疗养院东楼 316 房间钥匙", short_name="东316", en_name="East wing room 316 key", en_short_name="E316", best_price=24_000),
+        ItemRecord(uid="m4", name="柯尔特 M4A1 5.56x45 卡宾枪", short_name="M4A1", en_name="Colt M4A1", en_short_name="M4A1", tags=["gun"], best_price=42_000),
+    ]
+    # 搜 "btc" 必须把正主 31.8万「实体比特币」排在 6 千块「右半边」之前
+    res_btc = search_items_offline(items, "btc")
+    assert res_btc and res_btc[0].uid == "btc_real"
+
+    cfg = AppConfig()
+    cfg.display.wishlist_items = ["钥匙"]
+    db = PriceDatabase(tmp_path / "asst_v081.db", mode="pve")
+    db.save_sync_payload(
+        SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-11T00:00:00Z"),
+        mode="pve",
+    )
+    db.reload("pve")
+
+    win = BattleAssistantWindow(cfg, db, state_file=tmp_path / "ui_state.json")
+    # 宽泛规则 "钥匙" 命中东316时，不得一键静默删除 "钥匙"
+    win._search_input.setText("东316")
+    win._run_search()
+    assert win._wishlist_btn.isEnabled() is False
+    assert "钥匙" in win._wishlist_btn.text()
+    win._toggle_current_wishlist()
+    assert win._cfg.display.wishlist_items == ["钥匙"]
+
+    # 查看武器显示改枪按钮，随后搜索空结果必须隐藏该按钮
+    win._search_input.setText("M4A1")
+    win._run_search()
+    assert win._jump_build_btn.isHidden() is False
+    win._search_input.setText("zzzz_no_such_item_999")
+    win._run_search()
+    assert win._jump_build_btn.isHidden() is True
+    win.close()
+    assert app is not None
+
+
+def test_v081_win_capture_preserves_foreground_for_own_helper_window() -> None:
+    import sys
+    from unittest.mock import MagicMock
+
+    if sys.platform != "win32":
+        return
+    from ctypes import wintypes
+
+    from tkf_price.capture.win_capture import WindowsCaptureBackend
+
+    backend = WindowsCaptureBackend.__new__(WindowsCaptureBackend)
+    backend.window_title = "EscapeFromTarkov"
+    backend._own_pid = 4242
+    backend._game_was_fg = False
+
+    game_hwnd = 1001
+    own_hwnd = 2002
+    chrome_hwnd = 3003
+    state = {"fg": game_hwnd, "pid_map": {game_hwnd: 9999, own_hwnd: 4242, chrome_hwnd: 8888}}
+
+    u = MagicMock()
+    u.FindWindowW.return_value = game_hwnd
+    u.IsWindowVisible.return_value = 1
+    u.IsIconic.return_value = 0
+    u.GetForegroundWindow.side_effect = lambda: state["fg"]
+
+    def _get_pid(h, p_ptr):
+        p_ptr._obj.value = state["pid_map"].get(h, 0)
+        return 1
+
+    u.GetWindowThreadProcessId.side_effect = _get_pid
+
+    def _get_client_rect(_h, r_ptr):
+        r_ptr._obj.left, r_ptr._obj.top, r_ptr._obj.right, r_ptr._obj.bottom = 0, 0, 1920, 1080
+        return 1
+
+    u.GetClientRect.side_effect = _get_client_rect
+    u.ClientToScreen.return_value = 1
+    backend._user32 = u
+
+    # 1. 游戏前台 -> is_foreground = True
+    res1 = backend._find_game_window()
+    assert res1 is not None and res1[1].is_foreground is True
+
+    # 2. 游戏前台时呼出本程序 F4/F5 窗 -> 保持 is_foreground = True（不清空 F2 价签！）
+    state["fg"] = own_hwnd
+    res2 = backend._find_game_window()
+    assert res2 is not None and res2[1].is_foreground is True
+
+    # 3. 切到 Chrome -> 立刻失焦并清除 _game_was_fg
+    state["fg"] = chrome_hwnd
+    res3 = backend._find_game_window()
+    assert res3 is not None and res3[1].is_foreground is False
+
+    # 4. 在 Chrome 状态下从托盘点开本程序 F5 窗 -> 保持 is_foreground = False（绝不往浏览器上画悬浮层！）
+    state["fg"] = own_hwnd
+    res4 = backend._find_game_window()
+    assert res4 is not None and res4[1].is_foreground is False
+    assert wintypes.DWORD is not None
+

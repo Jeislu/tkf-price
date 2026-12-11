@@ -9,12 +9,14 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import os
+import re
 import sys
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -69,9 +71,10 @@ logger = logging.getLogger(__name__)
 _SEARCH_ALIASES: dict[str, str] = {
     "gpu": "显示卡",
     "显卡": "显示卡",
-    "btc": "比特币",
-    "ledx": "ledx",
-    "defib": "除颤器",
+    "btc": "实体比特币",
+    "比特币": "实体比特币",
+    "ledx": "ledx皮肤透照仪",
+    "defib": "便携式除颤器",
     "intel": "情报文件夹",
     "moonshine": "私酿",
     "sugar": "糖",
@@ -90,13 +93,43 @@ _SEARCH_ALIASES: dict[str, str] = {
     "tetriz": "掌上游戏机",
     "rolex": "劳力",
     "keycard": "钥匙卡",
-    "red": "红卡",
-    "blue": "蓝卡",
-    "green": "绿卡",
-    "violet": "紫卡",
-    "black": "黑卡",
-    "yellow": "黄卡",
+    "red": "实验室钥匙卡·红",
+    "blue": "实验室钥匙卡·蓝",
+    "green": "实验室钥匙卡·绿",
+    "violet": "实验室钥匙卡·紫",
+    "black": "实验室钥匙卡·黑",
+    "yellow": "实验室钥匙卡·黄",
 }
+
+
+def _has_ascii_word_match(needle: str, text: str) -> bool:
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", text))
+
+
+def _matching_wishlist_rules(item: ItemRecord, wishlist_items: list[str]) -> tuple[list[str], list[str]]:
+    """拆分命中当前物品的愿望单规则为 (精确匹配规则, 宽泛子串规则)。"""
+    uid_low = (item.uid or "").strip().lower()
+    exact_forms = {
+        f
+        for f in (
+            uid_low,
+            (item.name or "").strip().lower(),
+            (item.short_name or "").strip().lower(),
+            (item.en_name or "").strip().lower(),
+            (item.en_short_name or "").strip().lower(),
+        )
+        if f
+    }
+    exact_hits: list[str] = []
+    broad_hits: list[str] = []
+    for kw in wishlist_items:
+        if not matches_wishlist(item, [kw]):
+            continue
+        if kw.strip().lower() in exact_forms:
+            exact_hits.append(kw)
+        else:
+            broad_hits.append(kw)
+    return exact_hits, broad_hits
 
 
 def search_items_offline(
@@ -141,6 +174,7 @@ def search_items_offline(
     q_low = q_raw.lower()
     alias_mapped = _SEARCH_ALIASES.get(q_low, "")
     tokens = [t for t in q_low.split() if t]
+    is_short_ascii = q_low.isascii() and len(q_low) <= 4
 
     scored: list[tuple[float, int, int, ItemRecord]] = []
     fuzzy_pool: list[tuple[ItemRecord, str]] = []
@@ -154,14 +188,21 @@ def search_items_offline(
         joined = f"{cn_name} {cn_short} {en_name} {en_short}"
 
         rank = 0.0
-        if q_low in (cn_short, en_short, cn_name, en_name, uid_low):
+        if alias_mapped and alias_mapped in (cn_name, en_name, cn_short, en_short):
+            # 强别名精确命主目标（如 btc -> 实体比特币、gpu -> 显示卡）高于半边比特币等同名干扰项
+            rank = 102.0
+        elif q_low in (cn_short, en_short, cn_name, en_name, uid_low):
             rank = 100.0
         elif any(f.startswith(q_low) for f in (cn_short, en_short, cn_name, en_name) if f):
             rank = 88.0
-        elif q_low in joined:
-            rank = 76.0
         elif alias_mapped and alias_mapped in joined:
-            rank = 74.0
+            rank = 84.0
+        elif q_low in joined:
+            # 短 ASCII 词（如 gpu/red）若只是夹在无关英文单词内部（如 magpul 里的 gpu），大幅降权
+            if is_short_ascii and not _has_ascii_word_match(q_low, joined):
+                rank = 58.0
+            else:
+                rank = 76.0
         elif len(tokens) > 1 and all(tok in joined for tok in tokens):
             rank = 70.0
         else:
@@ -365,6 +406,26 @@ class BattleAssistantWindow(QWidget):
         self._search_debounce.setSingleShot(True)
         self._search_debounce.setInterval(90)
         self._search_debounce.timeout.connect(self._run_search)
+
+        # 所有按钮反馈重置均使用挂载在 self 下的子定时器，杜绝快速退出程序时悬空 singleShot 异常
+        self._reset_w_add_wl_timer = QTimer(self)
+        self._reset_w_add_wl_timer.setSingleShot(True)
+        self._reset_w_add_wl_timer.setInterval(1800)
+        self._reset_w_add_wl_timer.timeout.connect(
+            lambda: self._w_add_wl_btn.setText("★ 将本套改枪配件加入愿望单")
+        )
+        self._reset_w_copy_timer = QTimer(self)
+        self._reset_w_copy_timer.setSingleShot(True)
+        self._reset_w_copy_timer.setInterval(1600)
+        self._reset_w_copy_timer.timeout.connect(
+            lambda: self._w_copy_btn.setText("📋 复制改枪清单")
+        )
+        self._reset_copy_hist_timer = QTimer(self)
+        self._reset_copy_hist_timer.setSingleShot(True)
+        self._reset_copy_hist_timer.setInterval(1600)
+        self._reset_copy_hist_timer.timeout.connect(
+            lambda: self._copy_hist_btn.setText("📋 复制估价清单")
+        )
 
         self._build_ui()
         self._apply_opacity(cfg.assistant.opacity)
@@ -852,6 +913,8 @@ class BattleAssistantWindow(QWidget):
             self._detail_prices.setText("")
             self._detail_reqs.setText("")
             self._wishlist_btn.setEnabled(False)
+            self._wishlist_btn.setToolTip("")
+            self._jump_build_btn.setVisible(False)
             return
 
         pix = self._load_item_icon(item.uid)
@@ -922,9 +985,22 @@ class BattleAssistantWindow(QWidget):
             req_parts.append(f"藏身处共需 {item.hideout_total_count} 件{hfir_part}")
         self._detail_reqs.setText(" · ".join(req_parts) if req_parts else "无任务 / 藏身处升级需求")
 
-        in_wl = matches_wishlist(item, self._cfg.display.wishlist_items)
-        self._wishlist_btn.setEnabled(True)
-        self._wishlist_btn.setText("★ 已在愿望单中（点击移出）" if in_wl else "★ 加入愿望单金框高亮")
+        exact_wl, broad_wl = _matching_wishlist_rules(item, self._cfg.display.wishlist_items)
+        if exact_wl:
+            self._wishlist_btn.setEnabled(True)
+            self._wishlist_btn.setText("★ 已在愿望单中（点击移出）")
+            self._wishlist_btn.setToolTip("")
+        elif broad_wl:
+            rule_preview = "、".join(broad_wl[:2])
+            self._wishlist_btn.setEnabled(False)
+            self._wishlist_btn.setText(f"★ 已由规则「{rule_preview}」命中")
+            self._wishlist_btn.setToolTip(
+                f"当前物品由自定义宽泛规则「{rule_preview}」高亮；为防止误删同类物品，如需移出请在托盘「设置」中编辑愿望单。"
+            )
+        else:
+            self._wishlist_btn.setEnabled(True)
+            self._wishlist_btn.setText("★ 加入愿望单金框高亮")
+            self._wishlist_btn.setToolTip("")
 
         w_prof = lookup_weapon_tier(item)
         if w_prof is not None:
@@ -940,9 +1016,17 @@ class BattleAssistantWindow(QWidget):
         prof = lookup_weapon_tier(item)
         if prof is None:
             return
-        self._set_weapon_tier_filter("ALL")
+        # 批量重置筛选控件时屏蔽信号，避免连续 3 次重复扫描全库
+        self._weapon_tier_filter = "ALL"
+        for k, btn in self._wtier_btns.items():
+            btn.setChecked(k == "ALL")
+        self._wcat_combo.blockSignals(True)
         self._wcat_combo.setCurrentIndex(0)
+        self._wcat_combo.blockSignals(False)
+        self._wsearch_input.blockSignals(True)
         self._wsearch_input.clear()
+        self._wsearch_input.blockSignals(False)
+        self._refresh_weapon_list()
         self._tabs.setCurrentIndex(1)
         for idx, p in enumerate(self._weapon_profiles):
             if p.key == prof.key:
@@ -1063,7 +1147,7 @@ class BattleAssistantWindow(QWidget):
                 self._on_wishlist_changed(cur)
             self._on_build_plan_changed(self._current_build_idx)
         self._w_add_wl_btn.setText(f"✓ 已加入 {added} 件配件至愿望单" if added > 0 else "✓ 配件均已在愿望单中")
-        QTimer.singleShot(1800, lambda: self._w_add_wl_btn.setText("★ 将本套改枪配件加入愿望单"))
+        self._reset_w_add_wl_timer.start()
 
     def _copy_current_weapon_build(self) -> None:
         prof = self._current_weapon_profile
@@ -1080,16 +1164,20 @@ class BattleAssistantWindow(QWidget):
         if cb is not None:
             cb.setText(text)
             self._w_copy_btn.setText("✓ 已复制方案")
-            QTimer.singleShot(1600, lambda: self._w_copy_btn.setText("📋 复制改枪清单"))
+            self._reset_w_copy_timer.start()
 
     def _toggle_current_wishlist(self) -> None:
         item = self._current_item
         if item is None:
             return
         cur = list(self._cfg.display.wishlist_items)
-        if matches_wishlist(item, cur):
-            # 移除所有能命中当前物品的精确名称/简称/UID 条目
-            new_list = [kw for kw in cur if not matches_wishlist(item, [kw])]
+        exact_wl, broad_wl = _matching_wishlist_rules(item, cur)
+        if exact_wl:
+            # 仅移除精确命中该物品的条目，绝不误删玩家手写的宽泛子串规则（如“钥匙”）
+            exact_low = {k.strip().lower() for k in exact_wl}
+            new_list = [kw for kw in cur if kw.strip().lower() not in exact_low]
+        elif broad_wl:
+            return
         else:
             key = (item.name or item.short_name or item.uid).strip()
             if key:
@@ -1210,7 +1298,7 @@ class BattleAssistantWindow(QWidget):
         if cb is not None:
             cb.setText(text)
             self._copy_hist_btn.setText("✓ 已复制清单")
-            QTimer.singleShot(1600, lambda: self._copy_hist_btn.setText("📋 复制估价清单"))
+            self._reset_copy_hist_timer.start()
 
     def apply_config(self, cfg: AppConfig) -> None:
         self._cfg = cfg
@@ -1240,6 +1328,9 @@ class BattleAssistantWindow(QWidget):
             self._tabs.setCurrentIndex(tab_index)
         self._mode_badge.setText(self._cfg.game.mode.upper())
         self._run_search()
+        if self._current_weapon_profile is not None:
+            self._on_build_plan_changed(self._current_build_idx)
+        self._ensure_on_screen()
         self.show()
         self._apply_capture_exclusion()
         self.raise_()
@@ -1256,11 +1347,25 @@ class BattleAssistantWindow(QWidget):
         if sys.platform != "win32":
             return
         try:
+            from ctypes import wintypes
+
             hwnd = int(self.winId())
+            if hwnd == 0:
+                return
+            user32 = ctypes.windll.user32
+            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
             affinity = 0x00000011 if self._cfg.assistant.exclude_from_capture else 0x00000000
-            ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, affinity)
+            user32.SetWindowDisplayAffinity(hwnd, affinity)
         except Exception:
             pass
+
+    def _ensure_on_screen(self) -> None:
+        screens = QGuiApplication.screens()
+        cur_rect = self.geometry()
+        if any(s.availableGeometry().intersects(cur_rect.adjusted(40, 20, -40, -40)) for s in screens):
+            return
+        self._center_on_screen()
 
     def _restore_ui_state(self) -> None:
         if self._state_file is None or not self._state_file.exists():
@@ -1274,8 +1379,14 @@ class BattleAssistantWindow(QWidget):
                 if isinstance(geom, list) and len(geom) == 4:
                     x, y, w, h = [int(v) for v in geom]
                     if w >= 640 and h >= 420:
-                        self.setGeometry(x, y, w, h)
-                        return
+                        screens = QGuiApplication.screens()
+                        cand = QRect(x, y, w, h)
+                        if (not screens) or any(
+                            s.availableGeometry().intersects(cand.adjusted(40, 20, -40, -40))
+                            for s in screens
+                        ):
+                            self.setGeometry(x, y, w, h)
+                            return
         except Exception:
             pass
         self._center_on_screen()
@@ -1303,7 +1414,9 @@ class BattleAssistantWindow(QWidget):
                 "geometry": [g.x(), g.y(), g.width(), g.height()],
             }
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
-            self._state_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_path = self._state_file.with_name(f".{self._state_file.name}.asst.{os.getpid()}.tmp")
+            tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._state_file)
         except Exception:
             pass
 

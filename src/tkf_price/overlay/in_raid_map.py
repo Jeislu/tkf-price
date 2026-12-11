@@ -100,8 +100,9 @@ def parse_tarkov_screenshot_coords(filename: str) -> ScreenshotCoord | None:
 class MapCalibration:
     """基于两点相似变换的世界坐标 (x, z) -> 地图归一化像素 (u, v) 校准参数。
 
-    原理：Unity 世界坐标 (+X 东, +Z 北) 与图片像素坐标 (+u 右, +v 下) 仅差一次 Z 翻转，
-    因此令 (wx, wy) = (x, -z) 后，任意旋转/缩放的 2D 社区地图只需 2 个锚点即可闭式精确对齐。
+    原理：Unity 世界坐标 (+X 东, +Z 北) 与图片像素坐标 (+u 右, +v 下) 仅差一次 Z 翻转；
+    在等距像素归一化空间 `(u * aspect, v)`（其中 `aspect = img_w / img_h`）求解相似变换，
+    可彻底消除 16:9 / 2:1 等非正方形社区中文地图的纵横比位移畸变与朝向角偏斜。
     """
 
     x1: float
@@ -112,18 +113,27 @@ class MapCalibration:
     z2: float
     u2: float
     v2: float
+    aspect: float = 1.0
 
-    def _solve(self) -> tuple[float, float] | None:
+    def _safe_aspect(self) -> float:
+        try:
+            asp = float(self.aspect)
+            return asp if (math.isfinite(asp) and asp > 1e-4) else 1.0
+        except Exception:
+            return 1.0
+
+    def _solve(self) -> tuple[float, float, float] | None:
         dx = self.x2 - self.x1
         dy = self.z1 - self.z2  # (-z2) - (-z1)
         denom = dx * dx + dy * dy
         if denom < 1e-4:
             return None
-        du = self.u2 - self.u1
-        dv = self.v2 - self.v1
-        a = (dx * du + dy * dv) / denom
-        b = (dx * dv - dy * du) / denom
-        return a, b
+        asp = self._safe_aspect()
+        du_iso = (self.u2 - self.u1) * asp
+        dv_iso = self.v2 - self.v1
+        a = (dx * du_iso + dy * dv_iso) / denom
+        b = (dx * dv_iso - dy * du_iso) / denom
+        return a, b, asp
 
     def is_valid(self) -> bool:
         return self._solve() is not None
@@ -132,19 +142,19 @@ class MapCalibration:
         solved = self._solve()
         if solved is None:
             return None
-        a, b = solved
+        a, b, asp = solved
         dx = world_x - self.x1
         dy = self.z1 - world_z
-        u = self.u1 + a * dx - b * dy
+        u_iso = self.u1 * asp + a * dx - b * dy
         v = self.v1 + b * dx + a * dy
-        return float(u), float(v)
+        return float(u_iso / asp), float(v)
 
     def map_heading_deg(self, world_yaw_deg: float) -> float:
         """将罗盘世界朝向角转换为当前地图图片上的顺时针绘制角度（0°=图片正上方）。"""
         solved = self._solve()
         if solved is None:
             return world_yaw_deg % 360.0
-        a, b = solved
+        a, b, _asp = solved
         map_rot_deg = math.degrees(math.atan2(b, a))
         return (world_yaw_deg + map_rot_deg) % 360.0
 
@@ -158,6 +168,7 @@ class MapCalibration:
             "z2": self.z2,
             "u2": self.u2,
             "v2": self.v2,
+            "aspect": self._safe_aspect(),
         }
 
     @classmethod
@@ -172,6 +183,7 @@ class MapCalibration:
                 z2=float(raw["z2"]),
                 u2=float(raw["u2"]),
                 v2=float(raw["v2"]),
+                aspect=float(raw.get("aspect", 1.0)),
             )
             return cal if cal.is_valid() else None
         except Exception:
@@ -179,8 +191,10 @@ class MapCalibration:
 
 
 def default_eft_screenshots_dir() -> Path:
-    """返回 Windows 默认的《逃离塔科夫》官方截屏输出目录。"""
-    return Path.home() / "Documents" / "Escape from Tarkov" / "Screenshots"
+    """返回 Windows 默认的《逃离塔科夫》官方截屏输出目录（自动兼容文档目录重定向与 OneDrive）。"""
+    from tkf_price.config import resolve_documents_dir
+
+    return resolve_documents_dir() / "Escape from Tarkov" / "Screenshots"
 
 
 @dataclass(frozen=True, slots=True)

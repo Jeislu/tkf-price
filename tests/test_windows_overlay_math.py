@@ -109,6 +109,7 @@ def test_windows_capture_backend_init_and_hotkey_mocked_win32() -> None:
         IsWindowVisible=MagicMock(return_value=1),
         IsIconic=MagicMock(return_value=0),
         GetForegroundWindow=MagicMock(return_value=0),
+        GetWindowThreadProcessId=MagicMock(return_value=0),
         GetClientRect=MagicMock(return_value=1),
         ClientToScreen=MagicMock(return_value=1),
         GetCursorPos=MagicMock(return_value=1),

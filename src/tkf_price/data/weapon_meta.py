@@ -195,7 +195,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
         caliber="7.62×51",
         recommended_ammo="M61 / M62 / M80 (高性价比)",
         base_query="沙漠科技 MDR 7.62x51",
-        match_keywords=("mdr 7.62", "7.62x51 突击步枪", "black mdr"),
+        match_keywords=("mdr 7.62", "black mdr"),
         summary="全游戏综合最舒服的大口径全自动步枪：无托短枪身不易卡墙、高人机、650RPM 极其跟手，插 4 个件即毕业。",
         builds=(
             WeaponBuildPlan(
@@ -228,7 +228,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
                 style="满改毕业",
                 ammo="7.62x39 BP gzh / PP gzh",
                 mods=(
-                    WeaponModSlot("枪口/消音", "JMAC RRD-4C 制退器（或 PRS QDC 消音）", "RRD-4C", "不消音极致压枪选 RRD-4C"),
+                    WeaponModSlot("枪口/消音", "KAC PRS/QDC 7.62 消音器（或 Lantac BMD 套件）", "QDC 7.62", "静音稳压，近战可换 Lantac BMD"),
                     WeaponModSlot("前握把", "Zenit RK-1 B-25U 斜握把", "B-25U", "后座压制最强"),
                     WeaponModSlot("枪托", "KRISS Defiance DS150 枪托", "DS150", "兼容 AR 托芯"),
                     WeaponModSlot("手枪握把", "Aeroknox Scorpius AK 握把", "Aeroknox", "AK 顶级人机握把"),
@@ -236,7 +236,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
                     WeaponModSlot("战术装置", "Steiner DBAL-PL", "DBAL-PL", "激光+手电"),
                     WeaponModSlot("弹匣", "Magpul PMAG 30 GEN M3 AK", "PMAG 30 GEN M3 7.62x39", "高人机 30 发弹匣"),
                 ),
-                tips="近中突击选 RRD-4C 响管后座最低；拉扯打野选消音套件更隐蔽。",
+                tips="配 KAC QDC 消音套件隐蔽且后座极稳；近中纯突击可换 Lantac BMD 7.62 制退套。",
             ),
         ),
     ),
@@ -256,7 +256,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
                 style="满改毕业",
                 ammo="7.62x39 BP gzh",
                 mods=(
-                    WeaponModSlot("枪口/消音", "KAC QDC 7.62 + 消音 / Lantac BMD", "Lantac BMD", "极致控垂直后座"),
+                    WeaponModSlot("枪口/消音", "Lantac BMD 7.62 爆炸缓冲套 / KAC QDC 消音", "Lantac BMD 7.62x51", "极致控垂直后座"),
                     WeaponModSlot("前握把", "Zenit RK-2 / SE-5 Express", "RK-2", "极致减后座选 RK-2"),
                     WeaponModSlot("枪托", "Magpul PRS GEN3 / DS150", "DS150", "拉低后座"),
                     WeaponModSlot("手枪握把", "HK Ergo PSG-1 握把", "Ergo PSG-1", "拉高人机"),
@@ -446,7 +446,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
                 style="满改毕业",
                 ammo="7.62x51 M80 / M62",
                 mods=(
-                    WeaponModSlot("枪口/消音", "Lantac BMD 制退套件 / KAC QDC 7.62", "Lantac BMD", "大幅降低垂直跳动"),
+                    WeaponModSlot("枪口/消音", "Lantac BMD 7.62 制退套 / KAC QDC 7.62", "Lantac BMD 7.62x51", "大幅降低垂直跳动"),
                     WeaponModSlot("前握把", "Zenit RK-2 / B-25U RK-1", "B-25U", "强力减后座"),
                     WeaponModSlot("瞄具", "EOTech EXPS3-0 / Vudu 1-6", "Vudu 1-6x24", "全距离兼顾"),
                     WeaponModSlot("战术装置", "SureFire X400 Ultra", "X400 Ultra", "必装以弥补开镜速度"),
@@ -500,7 +500,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
                     WeaponModSlot("枪口/消音", "Lantac BMD / KAC QDC 7.62", "QDC 7.62", "静音点射"),
                     WeaponModSlot("前握把", "Stark SE-5 Express 握把", "SE-5 Express", "提升人机"),
                     WeaponModSlot("枪托", "KRISS Defiance DS150 枪托", "DS150", "配 SASS 机匣安装"),
-                    WeaponModSlot("手枪握把", "HK Ergo PSG-1 握把", "Ergo PSG-1", "改善开镜速度"),
+                    WeaponModSlot("手枪握把", "Tactical Dynamics Hexgrip AR-15 握把", "Hexgrip", "配 SASS 机匣改善开镜速度"),
                     WeaponModSlot("瞄准镜", "SIG Sauer TANGO6T 1-6x24", "TANGO6T", "清晰性价比高"),
                 ),
                 tips="预算有限时可用 Archangel 聚合物枪托直接加导轨上镜，性价比极高。",
@@ -673,7 +673,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
                     WeaponModSlot("枪托", "KRISS Defiance DS150 枪托", "DS150", "AR 托芯直装"),
                     WeaponModSlot("手枪握把", "HK Ergo PSG-1 握把", "Ergo PSG-1", "拉高人机"),
                     WeaponModSlot("瞄准镜", "EOTech Vudu 1-6x24", "Vudu 1-6x24", "全距离通吃"),
-                    WeaponModSlot("弹匣", "6L31 5.45 60发弹匣", "6L31", "大弹容火力压制"),
+                    WeaponModSlot("弹匣", "6L18 5.45x39 45发弹匣", "6L18", "高可靠 45 发大弹匣"),
                 ),
                 tips="DI 版本更轻快、GP 版本更稳健，均可直接吃满 5.45 高穿弹药库。",
             ),
@@ -744,7 +744,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
                 ammo=".338 LM FMJ / AP",
                 mods=(
                     WeaponModSlot("瞄准镜", "Vortex Razor HD Gen.2 / 高倍狙击镜", "Razor HD Gen.2", "高倍清晰测距"),
-                    WeaponModSlot("手枪握把", "HK Ergo PSG-1 握把", "Ergo PSG-1", "拉高开镜持久力"),
+                    WeaponModSlot("手枪握把", "Tactical Dynamics Hexgrip AR-15 握把", "Hexgrip", "配 GTAC 转接器拉高开镜持久力"),
                 ),
                 tips="解锁后极适合单人远狙与刷 BOSS，记得带轻便冲锋枪防近身。",
             ),
@@ -758,7 +758,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
         caliber="12/70",
         recommended_ammo="箭形弹 (Flechette) / 食人鱼 / AP-20",
         base_query="Saiga-12K 12 铅径自动霰弹枪",
-        match_keywords=("saiga-12k fa", "自动霰弹枪"),
+        match_keywords=("saiga-12k fa", "saiga-12k 12 铅径自动霰弹枪", "saiga-12k 12ga automatic"),
         summary="全自动 12G 霰弹炮，配 20 发弹鼓与箭形弹/食人鱼在工厂与室内转角拥有绝对火力压制。",
         builds=(
             WeaponBuildPlan(
@@ -863,7 +863,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
         caliber="5.56×45",
         recommended_ammo="M855A1 / M856A1 / SOST",
         base_query="沙漠科技 MDR 5.56x45",
-        match_keywords=("mdr 5.56", "5.56x45 突击步枪"),
+        match_keywords=("mdr 5.56",),
         summary="沙色无托 5.56 步枪，免改枪即插即用、人机高、手感好，中前期替代高改 M4 的极佳过渡选择。",
         builds=(
             WeaponBuildPlan(
@@ -1023,7 +1023,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
     WeaponTierProfile(
         key="rpd_m60",
         tier="T2",
-        name="RPD / M60E6 轻机枪",
+        name="RPD / M60E6 / PKM 轻机枪",
         category="轻机枪",
         caliber="7.62×39 / 7.62×51",
         recommended_ammo="7.62x39 PP/BP · 7.62x51 M80",
@@ -1151,7 +1151,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
                 style="经济开荒",
                 ammo="7.62x54R LPS / PS",
                 mods=(
-                    WeaponModSlot("瞄具", "PU 3.5x 经典狙击镜（狙击型）", "PU 3.5x", "原厂廉价倍镜"),
+                    WeaponModSlot("瞄具", "PU 3.5x 经典狙击镜（狙击型）", "PU 3.5x步枪瞄准镜", "原厂廉价倍镜"),
                 ),
                 tips="近距离任务买步兵短管，远程任务买狙击型配 PU 镜，性价比拉满。",
             ),
@@ -1214,9 +1214,10 @@ def lookup_weapon_tier(item_or_name: ItemRecord | str) -> WeaponTierProfile | No
         if ".45" in haystack or "45" in haystack:
             return next((p for p in WEAPON_TIER_PROFILES if p.key == "vector_45"), None)
 
-    # 特殊区分 Saiga-12K FA（T1 全自动）与半自动版
+    # 特殊区分 Saiga-12K FA（T1 全自动）与半自动版（严禁把中文“半自动”误判为全自动！）
     if "saiga-12" in haystack:
-        if "fa" in haystack or "自动" in haystack:
+        is_semi = ("半自动" in haystack) or ("semi-automatic" in haystack) or ("semi-auto" in haystack)
+        if ("fa" in haystack) or ((not is_semi) and ("自动" in haystack or "automatic" in haystack)):
             return next((p for p in WEAPON_TIER_PROFILES if p.key == "saiga12_fa"), None)
         return None
 
@@ -1260,12 +1261,13 @@ def _match_best_db_item(
     query: str,
     *,
     want_gun: bool,
+    allowed_uids: frozenset[str] | None = None,
 ) -> ItemRecord | None:
     ql = (query or "").strip().lower()
     if not ql or not items:
         return None
     tokens = [tok for tok in ql.split() if tok]
-    cands: list[tuple[int, int, int, ItemRecord]] = []
+    cands: list[tuple[int, int, int, int, ItemRecord]] = []
     for it in items:
         tags = it.tags or []
         is_gun = "gun" in tags
@@ -1283,12 +1285,37 @@ def _match_best_db_item(
             score = 1
         else:
             continue
+        is_legal = 1 if (allowed_uids is not None and it.uid in allowed_uids) else 0
         has_price = 1 if it.best_price > 0 else 0
-        cands.append((score, has_price, -len(it.name), it))
+        cands.append((is_legal, score, has_price, -len(it.name), it))
     if not cands:
         return None
-    cands.sort(key=lambda r: (r[0], r[1], r[2]), reverse=True)
-    return cands[0][3]
+    cands.sort(key=lambda r: (r[0], r[1], r[2], r[3]), reverse=True)
+    return cands[0][4]
+
+
+def _resolve_default_preset_price(all_items: list[ItemRecord], base_item: ItemRecord) -> int:
+    """对 noFlea 裸机匣底枪（如 SPEAR 6.8 / SCAR-H / RPDN），回退读取官方默认整枪预设价避免成本严重低估。"""
+    base_price = int(base_item.best_price or 0)
+    tags = base_item.tags or []
+    if base_price >= 25_000 or "noFlea" not in tags:
+        return base_price
+    b_name = (base_item.name or "").strip().lower()
+    b_en = (base_item.en_name or "").strip().lower()
+    best_preset_price = base_price
+    for it in all_items:
+        it_tags = it.tags or []
+        if "preset" not in it_tags or it.best_price <= best_preset_price:
+            continue
+        nm = (it.name or "").lower()
+        en = (it.en_name or "").lower()
+        if not (("默认" in nm) or ("default" in en)):
+            continue
+        if (b_name and b_name in nm) or (b_en and b_en in en):
+            best_preset_price = int(it.best_price)
+    if best_preset_price > int(base_price * 1.5):
+        return best_preset_price
+    return base_price
 
 
 def resolve_weapon_build_pricing(
@@ -1296,15 +1323,17 @@ def resolve_weapon_build_pricing(
     build: WeaponBuildPlan,
     db: PriceDatabase,
 ) -> ResolvedWeaponBuild:
-    """结合当前 PvE/PvP 物价库，实时解析底枪与推荐改枪配件的市场价格。"""
+    """结合当前 PvE/PvP 物价库，实时解析底枪与推荐改枪配件的市场价格（优先遵循官方合法配件图谱）。"""
     all_items = db.all_items()
     base_item = _match_best_db_item(all_items, profile.base_query, want_gun=True)
-    base_price = int(base_item.best_price) if base_item is not None else 0
+    base_price = _resolve_default_preset_price(all_items, base_item) if base_item is not None else 0
+    legal_mods = db.legal_mods_for_weapon(base_item.uid) if base_item is not None else frozenset()
+    allowed = legal_mods if legal_mods else None
 
     resolved_mods: list[ResolvedBuildMod] = []
     mods_total = 0
     for m in build.mods:
-        matched = _match_best_db_item(all_items, m.query, want_gun=False)
+        matched = _match_best_db_item(all_items, m.query, want_gun=False, allowed_uids=allowed)
         p = int(matched.best_price) if matched is not None else 0
         mods_total += p
         resolved_mods.append(
