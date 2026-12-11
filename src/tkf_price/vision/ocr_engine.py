@@ -63,6 +63,7 @@ _SHORTNAME_OCR_FIXES: dict[str, str] = {
     "laska": "Maska",
     "RGO-5": "RGD-5",
     "SV=98": "SV-98",
+    "空日": "空白",
 }
 
 
@@ -136,6 +137,8 @@ class OcrEngine:
                 for rec_ver, rec_mt in rec_candidates:
                     try:
                         # RapidOCR 统一走零告警稳定 CPUExecutionProvider（避免 DML EP 配置兼容性回退与显存争用）。
+                        # 关键提速：Det 采用 limit_type="max", limit_side_len=1280（防止默认 min=736 把宽扁 1000×96 拼图
+                        # 暴力放大 7.7× 到 7680×736 烧掉 600–1000ms CPU；max=1280 在 1:1 保持 44–48px 最佳字高的同时提速 6×–15×！）
                         cpu_params: dict[str, Any] = {
                             "Global.use_cls": False,
                             "Global.log_level": "error",
@@ -144,6 +147,8 @@ class OcrEngine:
                             "Det.engine_type": EngineType.ONNXRUNTIME,
                             "Det.model_type": ModelType.MOBILE,
                             "Det.ocr_version": OCRVersion.PPOCRV4,
+                            "Det.limit_type": "max",
+                            "Det.limit_side_len": 1280,
                             "Rec.engine_type": EngineType.ONNXRUNTIME,
                             "Rec.model_type": rec_mt,
                             "Rec.ocr_version": rec_ver,
@@ -222,9 +227,10 @@ class OcrEngine:
         ):
             try:
                 img_h, img_w = line_img.shape[:2]
-                _, rec_h, rec_w = trec.rec_image_shape[:3]
                 wh_ratio = img_w / float(max(1, img_h))
-                max_wh_ratio = max(rec_w / float(max(1, rec_h)), wh_ratio)
+                # 动态宽度：PP-OCRv6 Small Rec 原生支持动态宽，为短标签预留 0.40 右侧 CTC 空白余量并下限 2.5 (120px)，
+                # 消除 2~4 字简称强行右补黑到 320px 造成的 2.5× 冗余卷积开销（字形缩放比例 100% 不变！）
+                max_wh_ratio = max(2.5, wh_ratio + 0.40)
                 norm_img = trec.resize_norm_img(line_img, max_wh_ratio)
                 batch = norm_img[np.newaxis, :].astype(np.float32)
                 with self._infer_lock:
@@ -695,8 +701,6 @@ class OcrEngine:
             return out
 
         bsz = max(1, int(batch_size))
-        _, rec_h, rec_w = trec.rec_image_shape[:3]
-        base_wh = rec_w / float(max(1, rec_h))
 
         def _run_batch(imgs_map: dict[int, np.ndarray]) -> dict[int, tuple[str, float, np.ndarray | None]]:
             order = sorted(
@@ -711,7 +715,8 @@ class OcrEngine:
                 whs = [
                     imgs_map[k].shape[1] / float(max(1, imgs_map[k].shape[0])) for k in chunk
                 ]
-                max_wh = max(base_wh, max(whs))
+                # 动态宽度下限 2.5 (120px) + 0.40 CTC 尾部空白余量：按宽高比排序分批后短标签批次提速 ~2.5× 且字形缩放 100% 无损
+                max_wh = max(2.5, max(whs) + 0.40)
                 batch = np.stack(
                     [trec.resize_norm_img(imgs_map[k], max_wh) for k in chunk], axis=0
                 ).astype(np.float32)
@@ -984,10 +989,21 @@ class OcrEngine:
         gutter = 24
         for start in range(0, len(prepared), eff_chunk):
             chunk = prepared[start : start + eff_chunk]
-            cols_g = min(4, len(chunk))
-            rows_g = (len(chunk) + cols_g - 1) // cols_g
             tile_w = max(im.shape[1] for _, im, _ in chunk)
             tile_h = max(im.shape[0] for _, im, _ in chunk)
+            # 紧凑方阵排布：兼顾 1:1 不超 1280px 宽且避免 4×1 扁长条，显著压低 DBNet 卷积像素量
+            max_cols_fit = max(1, min(4, (1240 - gutter) // max(1, tile_w + gutter)))
+            n_ch = len(chunk)
+            if n_ch <= 2:
+                cols_g = n_ch
+            elif n_ch <= 4:
+                cols_g = min(2, max_cols_fit)
+            elif n_ch <= 9:
+                cols_g = min(3, max_cols_fit)
+            else:
+                cols_g = max_cols_fit
+            cols_g = max(1, min(cols_g, n_ch))
+            rows_g = (n_ch + cols_g - 1) // cols_g
 
             canvas_h = rows_g * (tile_h + gutter) + gutter
             canvas_w = cols_g * (tile_w + gutter) + gutter
@@ -1083,13 +1099,16 @@ class OcrEngine:
             return self._run_rec_only(resized)
 
         # 同时扫描左顶栏 (0..42%，含角色/背包主标签与商人买卖) 与居中顶栏 (28%..72%，含“商人|跳蚤市场|拍卖”与“武器构建”)
-        left_text, left_conf = _scan_strip(0, max(120, int(round(w * 0.42))))
+        from tkf_price.vision.grid_detector import compute_ui_horizontal_bounds
+
+        ui_x0, ui_w = compute_ui_horizontal_bounds(w, h)
+        left_text, left_conf = _scan_strip(ui_x0, min(w, ui_x0 + max(120, int(round(ui_w * 0.42)))))
         if left_text and left_conf >= 0.45:
             # 若已明确包含背包主栏关键字（总览/装备/健康/技能/地图），绝不因主播顶栏滚动文字误杀真实背包！
             if any(k in left_text for k in ("总览", "装备", "装各", "健康", "技能", "character", "gear", "health")):
                 return None
-        mid_x0 = int(round(w * 0.28))
-        mid_x1 = max(mid_x0 + 120, int(round(w * 0.72)))
+        mid_x0 = ui_x0 + int(round(ui_w * 0.28))
+        mid_x1 = min(w, max(mid_x0 + 120, ui_x0 + int(round(ui_w * 0.72))))
         mid_text, mid_conf = _scan_strip(mid_x0, mid_x1)
 
         parts: list[str] = []
@@ -1165,21 +1184,24 @@ class OcrEngine:
         h, w = bgr_frame.shape[:2]
         if h < 640 or w < 1000:
             return False
+        from tkf_price.vision.grid_detector import compute_ui_horizontal_bounds
+
+        ui_x0, ui_w = compute_ui_horizontal_bounds(w, h)
         y0 = max(0, int(round(h * 0.004)))
         y1 = max(y0 + 18, int(round(h * 0.044)))
-        x1 = max(240, int(round(w * 0.42)))
-        strip = bgr_frame[y0:y1, :x1]
+        x1 = min(w, ui_x0 + max(240, int(round(ui_w * 0.42))))
+        strip = bgr_frame[y0:y1, ui_x0:x1]
         if strip.size == 0:
             return False
 
-        # 1) 激活标签亮条水平峰值定位（< 0.3ms）
+        # 1) 激活标签亮条水平峰值定位（< 0.3ms，相对 16:9 主 UI 宽度计算兼容 21:9 带鱼屏）
         v_col = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)[:, :, 2].mean(axis=0)
-        win = max(20, int(round(w * 0.042)))
+        win = max(20, int(round(ui_w * 0.042)))
         if v_col.size <= win:
             return False
         sm = np.convolve(v_col, np.ones(win, dtype=np.float32) / float(win), mode="valid")
         peak_i = int(np.argmax(sm))
-        peak_xc = (peak_i + win * 0.5) / float(w)
+        peak_xc = (peak_i + win * 0.5) / float(max(1, ui_w))
         peak_v = float(sm[peak_i])
         med_v = float(np.median(sm))
         if not (0.055 <= peak_xc <= 0.165 and peak_v >= med_v + 18.0 and peak_v >= 115.0):

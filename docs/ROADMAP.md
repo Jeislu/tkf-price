@@ -185,3 +185,24 @@ uv run tkf-price
 4. **图形化设置窗口**：
    - 新增 `overlay/settings_dialog.py`（`SettingsDialog`）与 `config.save_config()` 原子落盘，覆盖模式/快捷键/分辨率、跳蚤策略/手续费/情报中心/单格价/四档阈值取色器、任务与藏身处角标及地图目录；内置冲突校验并直连 `TarkovPriceApp._apply_config()` 即时热生效。
 5. **回归门禁**：`pytest -q` **115 passed**、`ruff check src/ tests/ scripts/` 零告警。
+
+---
+
+## 7. Phase 4B-6 极速引擎与 21:9/4K 适配落地记录（`v0.6.0`）
+
+1. **核心推理延迟压降（实机满仓 `2.1–2.7s → 0.7–1.2s`，提速 `2.1×–3.3×`）**：
+   - **消除 RapidOCR DBNet `min-736` 宽条放大黑洞**：`RapidOCR 3.x` 默认 `Det.limit_type="min", Det.limit_side_len=736` 会把 Wave 2/3 宽长条拼图（`1000×92` ~ `1240×160`）强行放大 `4.6×–7.7×` 至最高 `7680×736`；改为 `Det.limit_type="max", Det.limit_side_len=1280` 并在 `read_short_names_batch_precise` 采用紧凑方阵排版（宽上限 `1240px`，保持 `44–48px` 原生 1:1 字高零缩放），DBNet 耗时骤降 `6×–15×`。
+   - **PP-OCRv6 Small Rec 动态宽度**：放开 `_run_rec_only_with_probs` 与 `read_short_names_from_boxes_batch_with_probs` 强制 `320px` 固定右侧留白填充，按批内最大纵横比 `max(2.5, max(whs) + 0.40)` 动态构造张量（字形缩放比例与原逻辑严格一致，短词批推理提速 `2.84×`）。
+   - **数据库检索 `O(1)` 与 100% 无损预筛**：`_DbSnapshot` 预构建 `dim_short_counts`（消除冷启动首次扫描 `301,229` 次 `normalize_text()` = `524ms` 热点并修复切换 PvE/PvP 模式时的旧缓存隐患）与每尺寸桶字符倒排索引 `dim_char_uids`，叠加数学无损长度比上下界及 RapidFuzz C++ `score_cutoff` 早停；实测与穷举打分结果 100% 等价。
+   - **DINOv2 CPU 线程对齐与死代码清理**：默认线程对齐 `min(6, max(2, cpu_count // 2))`（`238–259ms → 140–216ms`），移除已进入维护态且始终被回退的 `DmlExecutionProvider` 探活块。
+   - **像素字体 OCR 纠偏**：新增 `"空日" → "空白"`（已核验全库 5,498 件物品零真实冲突）。
+2. **21:9 带鱼屏与 4K 全链路原生适配**：
+   - `grid_detector.py` 提升 `MAX_CELL_PX` 至 `140`（覆盖 4K `126px`），新增 `2560x1080`、`3440x1440`、`3840x2160` / `4k` / `2160p` 预设与共享视口计算函数 `compute_ui_horizontal_bounds(frame_w, frame_h)`（16:9/16:10/4:3 零行为变更，宽屏自动定位居中 16:9 仓库视口）。
+   - `rtmdet_detector.py` 对 `aspect > 1.88` 宽屏自动裁切居中 16:9 UI 带（左右各留 `10% * fh` 边距兼容拖拽弹窗）并还原输出 X 坐标，将 21:9 检出数从 `57/69` 恢复至 `73/85`（与 1080p 持平）。
+   - `state_detector.py`、`ocr_engine.py`、`pipeline.py`、`weapon_inspector.py`、`settings_dialog.py` 与 `config.default.yaml` 同步完成 21:9 与 4K 边界对齐。
+3. **Windows CPU 验收数据（vs `v0.4.0/v0.5.0` 基线）**：
+   - `real_live_cross_v2`（4 张实机满仓/武器检视，171 人工核验 GT）：冷启动首帧 `2740/2563/2320/1937ms → 1095/1196/705/842ms`；热态 **`P50 = 755.2ms` / `Max = 811.6ms`**（原 `2128ms / 2690ms`），覆盖 **`99.42%`**，UID 错率 **`0.00%`（0/170）**，`0` 次 OCR 预算截断。
+   - `dev`（24 正 + 4 负，1,787 GT）：**`P50 = 650.4ms` / `Max = 1017.0ms`**（原 `1582.5ms / 2368.1ms`），`neg_fp = 0`，`cov = 95.08%`，`uid_err = 0.53%`。
+   - `dev_hard_v2`（24 正 + 4 负，1,823 GT）：**`P50 = 618.9ms` / `Max = 767.6ms`**（原 `1699.0ms / 2206.4ms`），`neg_fp = 0`，`cov = 94.95%`，`real_price_err = 0.40%`（7/1731）。
+   - 21:9 / 4K 端到端实测：`2560×1080` `975ms`（`72/85` 贴标、`cpx=64.0`）、`3440×1440` `954ms`（`73/85` 贴标、`cpx=86.0`）、`3840×2160` `983ms`（`73/81` 贴标、`cpx=127.0`，与 1080p 100% 持平）。
+4. **回归门禁**：`pytest -q` **120 passed**、`ruff check src/ tests/ scripts/` 零告警、`pyproject.toml` 零 PyTorch/Ultralytics 依赖；无需额外替换 `DINOv2`（按本路线图「数据达标即止」原则收口）。

@@ -5,6 +5,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from tkf_price.vision.grid_detector import compute_ui_horizontal_bounds
+
 
 class InventoryStateDetector:
     """快速判断当前帧是否打开了塔科夫背包、仓库或搜索箱子界面（< 2ms）。
@@ -31,16 +33,21 @@ class InventoryStateDetector:
         self._negative_streak = 0
 
     def detect_raw(self, bgr_frame: np.ndarray, already_active: bool = False) -> bool:
-        """单帧毫秒级判定：暗色 UI 面板 + 塔科夫标准格距正交周期峰（兼容战局内白天开包与仓库）。"""
+        """单帧毫秒级判定：暗色 UI 面板 + 塔科夫标准格距正交周期峰（兼容 1080p/2K/21:9/4K 及白天开包）。"""
         h, w = bgr_frame.shape[:2]
         if h < 360 or w < 640:
             return False
 
-        # 2K/4K 使用宽 960 下采样避免 2px 细网格线模糊消失（修复 2K 白天舔包 scale_03 漏唤醒！）
-        target_w = 960.0 if w >= 2200 else 640.0
-        scale = target_w / w
-        sw, sh = int(target_w), max(180, int(round(h * scale)))
-        small = cv2.resize(bgr_frame, (sw, sh), interpolation=cv2.INTER_AREA)
+        # 21:9 超宽带鱼屏下塔科夫背包 UI 居中在 16:9 画幅内，裁取中心有效 UI 区防止两侧留白稀释网格密度
+        ui_x0, ui_w = compute_ui_horizontal_bounds(w, h)
+        work_bgr = bgr_frame[:, ui_x0 : ui_x0 + ui_w] if (ui_x0 > 0 and ui_w < w) else bgr_frame
+        wh, ww = work_bgr.shape[:2]
+
+        # 4K 使用宽 1280、2K 使用宽 960、1080p 使用宽 640 下采样避免细网格线模糊消失
+        target_w = 1280.0 if ww >= 3200 else (960.0 if ww >= 2200 else 640.0)
+        scale = target_w / ww
+        sw, sh = int(target_w), max(180, int(round(wh * scale)))
+        small = cv2.resize(work_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
 
         # 1. 三区暗度检查（左中 / 居中 / 中右）
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)

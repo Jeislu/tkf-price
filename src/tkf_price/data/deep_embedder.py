@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -92,9 +93,10 @@ def _letterbox_bgr_to_square(bgr: np.ndarray, size: int = DINOV2_INPUT_SIZE) -> 
 class DeepVisualEmbedder:
     """线程安全的 DINOv2-Small ONNX 批量特征提取器（延迟加载）。"""
 
-    def __init__(self, model_path: Path, num_threads: int = 4) -> None:
+    def __init__(self, model_path: Path, num_threads: int = 0) -> None:
         self.model_path = model_path
-        self.num_threads = max(1, int(num_threads))
+        default_threads = min(6, max(2, (os.cpu_count() or 4) // 2))
+        self.num_threads = max(1, int(num_threads)) if num_threads > 0 else default_threads
         self._session = None
         self._input_name: str = ""
         self._init_failed = False
@@ -140,38 +142,12 @@ class DeepVisualEmbedder:
                 opts.intra_op_num_threads = self.num_threads
                 opts.inter_op_num_threads = 1
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                avail = ort.get_available_providers()
-                sess = None
-                if "DmlExecutionProvider" in avail:
-                    # Microsoft ORT-DirectML 动态 batch (1..32) 必须禁用内存复用模式并使用顺序执行，失败时无缝降级 CPU
-                    dml_opts = ort.SessionOptions()
-                    dml_opts.intra_op_num_threads = self.num_threads
-                    dml_opts.inter_op_num_threads = 1
-                    dml_opts.enable_mem_pattern = False
-                    dml_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-                    dml_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                    try:
-                        cand_sess = ort.InferenceSession(
-                            str(self.model_path),
-                            sess_options=dml_opts,
-                            providers=[("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"],
-                        )
-                        # 1 张哑输入端到端探活，提前捕获部分 DX12 驱动对 INT8 算子在首次 run() 抛错的风险
-                        probe_in = cand_sess.get_inputs()[0].name
-                        cand_sess.run(None, {probe_in: np.zeros((1, 3, DINOV2_INPUT_SIZE, DINOV2_INPUT_SIZE), dtype=np.float32)})
-                        sess = cand_sess
-                    except Exception as dml_exc:
-                        logger.warning(
-                            "DINOv2 DirectML 初始化/探活失败，自动降级至 CPUExecutionProvider: %s",
-                            dml_exc,
-                        )
-                        sess = None
-                if sess is None:
-                    sess = ort.InferenceSession(
-                        str(self.model_path),
-                        sess_options=opts,
-                        providers=["CPUExecutionProvider"],
-                    )
+                # 遵循 ROADMAP 稳定路径：统一使用 CPUExecutionProvider（移除已入维护期的 DirectML 探测死代码）
+                sess = ort.InferenceSession(
+                    str(self.model_path),
+                    sess_options=opts,
+                    providers=["CPUExecutionProvider"],
+                )
                 self._input_name = sess.get_inputs()[0].name
                 self._session = sess
                 active_ep = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"

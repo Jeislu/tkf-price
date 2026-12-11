@@ -27,7 +27,11 @@ from tkf_price.models import (
 from tkf_price.vision.ctc_scorer import CtcScoreResult, HybridCtcScorer
 from tkf_price.vision.frame_cache import CellFrameCache
 from tkf_price.vision.fusion_matcher import FusionMatcher
-from tkf_price.vision.grid_detector import GridDetectionOutput, GridDetector
+from tkf_price.vision.grid_detector import (
+    GridDetectionOutput,
+    GridDetector,
+    compute_ui_horizontal_bounds,
+)
 from tkf_price.vision.lab_reranker import AlignedLabReranker, LabResidualScore
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.precision_guards import (
@@ -238,11 +242,13 @@ class HybridVisionPipeline:
             self.weapon_inspector.fused_confidence = new_cfg.vision.fused_confidence
 
     def _count_same_shortname_in_dim(self, short_name: str, cols: int, rows: int) -> int:
-        """O(1) 缓存统计同尺寸桶内共享相同标准化简称的在库物品数（用于防止同简称异色变体绕过 DINOv2/Wave2）。"""
+        """O(1) 统计同尺寸桶内共享相同标准化简称的在库有价物品数（委派给 PriceDatabase 预构建索引）。"""
+        if hasattr(self.db, "count_same_shortname_in_dim"):
+            return self.db.count_same_shortname_in_dim(short_name, cols, rows)
         norm_sn = normalize_text(short_name)
         if not norm_sn:
             return 1
-        snap_id = id(getattr(self.db, "_items_by_uid", None))
+        snap_id = id(getattr(self.db, "_snap", None))
         if snap_id != self._same_sn_dim_snap_id:
             self._same_sn_dim_count_cache.clear()
             self._same_sn_dim_snap_id = snap_id
@@ -581,7 +587,8 @@ class HybridVisionPipeline:
                 hard_queries: list[tuple[np.ndarray, int, int]] = []
                 hard_equip_flags: list[bool] = []
                 max_deep_batch = 12 if live_mode else 0
-                equip_x_limit = int(round(fw * 0.62))
+                ui_x0, ui_w = compute_ui_horizontal_bounds(fw, fh)
+                equip_x_limit = ui_x0 + int(round(ui_w * 0.62))
                 for idx_i, ((_, cell, crop), vc) in enumerate(
                     zip(pending_visual, batch_visual, strict=True)
                 ):
@@ -981,7 +988,8 @@ class HybridVisionPipeline:
 
         icon_index = self.icon_index
         deep_index = self.deep_index
-        equip_x_limit = int(round(fw * 0.62))
+        ui_x0, ui_w = compute_ui_horizontal_bounds(fw, fh)
+        equip_x_limit = ui_x0 + int(round(ui_w * 0.62))
 
         # 1) 全量平移容错像素匹配（~60~100ms，无普通网格格但有检视窗时直接跳过）
         t_stage = time.perf_counter()

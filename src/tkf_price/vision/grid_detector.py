@@ -15,24 +15,45 @@ if TYPE_CHECKING:
     from tkf_price.vision.rtmdet_detector import RtmDetDetectionResult
     from tkf_price.vision.yolo_detector import YoloDetectionResult
 
-# 专注 1080p（~63px）与 2K（~84px）两个主流分辨率，锁定物理单格范围 [56, 96] 提升格距锁定精度
+# 支持 1080p（~63px）、2K（~84px）、21:9 带鱼屏（63/84px）与 4K（~126px）主流分辨率
 BASE_CELL_RATIO = 63.0 / 1080.0
 MIN_CELL_PX = 56
-MAX_CELL_PX = 96
+MAX_CELL_PX = 140
 
-# 主流 1080p / 2K 分辨率预设 -> 标准基准单格像素（严格随垂直分辨率 H 线性缩放：H * 63 / 1080）
+# 主流 1080p / 2K / 21:9 带鱼屏 / 4K 分辨率预设 -> 标准基准单格像素（严格随垂直分辨率 H 线性缩放：H * 63 / 1080）
 RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
     "1080p": (1920, 1080),
     "1920x1080": (1920, 1080),
     "1728x1080": (1728, 1080),
     "1440x1080": (1440, 1080),
+    "2560x1080": (2560, 1080),
     "1440p": (2560, 1440),
     "2k": (2560, 1440),
     "2560x1440": (2560, 1440),
     "2304x1440": (2304, 1440),
     "1920x1440": (1920, 1440),
+    "3440x1440": (3440, 1440),
+    "4k": (3840, 2160),
+    "2160p": (3840, 2160),
+    "3840x2160": (3840, 2160),
 }
 _RES_RE = re.compile(r"^\s*(\d{3,4})\s*[xX×]\s*(\d{3,4})\s*$")
+
+
+def compute_ui_horizontal_bounds(frame_w: int, frame_h: int) -> tuple[int, int]:
+    """返回塔科夫背包/仓库主 UI 的水平基准范围 `(ui_x0, ui_w)`。
+
+    - 标准 4:3 / 16:10 / 16:9（纵横比 <= 1.85）：铺满整屏 `(0, frame_w)`；
+    - 21:9 / 32:9 超宽带鱼屏（纵横比 > 1.85，如 2560×1080 / 3440×1440）：
+      塔科夫原生将角色与仓库 UI 居中锚定在 16:9 中心画幅内，避免左右留白干扰区域划分与状态检测。
+    """
+    if frame_w <= 0 or frame_h <= 0:
+        return 0, max(0, frame_w)
+    if (frame_w / float(frame_h)) > 1.85:
+        ui_w = min(frame_w, max(1, int(round(frame_h * 16.0 / 9.0))))
+        ui_x0 = max(0, (frame_w - ui_w) // 2)
+        return ui_x0, ui_w
+    return 0, frame_w
 
 
 def parse_resolution_expected_cell(resolution_preset: str) -> float | None:
@@ -565,8 +586,8 @@ class GridDetector:
         # 网格物理格距严格随垂直高度 H 线性缩放：H * 63 / 1080，直接按标准高度判定消除遗漏 16:10 2K (2304x1440) 等格距漂移！
         expected = preset_cell or float(np.clip(frame_h * BASE_CELL_RATIO, MIN_CELL_PX, MAX_CELL_PX))
         aspect = frame_w / max(1.0, float(frame_h))
-        is_known_std = (1.25 <= aspect <= 1.90) and any(
-            abs(frame_h - std_h) <= 12 for std_h in (1080, 1200, 1440, 1600)
+        is_known_std = (1.25 <= aspect <= 2.45) and any(
+            abs(frame_h - std_h) <= 12 for std_h in (1080, 1200, 1440, 1600, 2160)
         )
 
         h_proj = np.sum(h_mask > 0, axis=1).astype(np.float64)
@@ -2204,8 +2225,8 @@ class GridDetector:
             cpx = float(preset_cell)
         else:
             aspect = fw / max(1.0, float(fh))
-            is_known_std = (1.25 <= aspect <= 1.90) and any(
-                abs(fh - std_h) <= 12 for std_h in (1080, 1200, 1440, 1600)
+            is_known_std = (1.25 <= aspect <= 2.45) and any(
+                abs(fh - std_h) <= 12 for std_h in (1080, 1200, 1440, 1600, 2160)
             )
             single_sides: list[float] = []
             sq_sides: list[float] = []
@@ -2256,12 +2277,14 @@ class GridDetector:
         if not det_out.items:
             return GridDetectionOutput(cell_px=cpx, regions=[], items=[])
 
-        # 塔科夫固定 UI 禁区（与经典检测器一致）
+        # 塔科夫固定 UI 禁区（兼容 16:9 / 16:10 / 4:3 / 21:9 居中带鱼屏 / 4K）
+        ui_x0, ui_w = compute_ui_horizontal_bounds(fw, fh)
         top_nav_y = int(round(fh * 0.048)) if fh >= 700 else 0
         quickbar_y = int(round(fh * 0.885)) if fh >= 700 else fh
         footer_y = int(round(fh * 0.915)) if fh >= 700 else fh
-        qb_x_min = 0.18 * fw if (fw / max(1, fh)) < 1.50 else 0.22 * fw
-        qb_x_max = 0.84 * fw if (fw / max(1, fh)) < 1.50 else 0.72 * fw
+        ui_aspect = ui_w / float(max(1, fh))
+        qb_x_min = ui_x0 + (0.18 * ui_w if ui_aspect < 1.50 else 0.22 * ui_w)
+        qb_x_max = ui_x0 + (0.84 * ui_w if ui_aspect < 1.50 else 0.72 * ui_w)
         status_hud_y = int(round(fh * 0.815)) if fh >= 700 else fh
         status_hud_x = int(round(fw * 0.34)) if fw >= 1000 else 0
 
@@ -2761,9 +2784,9 @@ class GridDetector:
                 if in_pop:
                     continue
                 xc = b.x + b.w * 0.5
-                if xc >= fw * 0.52:
+                if xc >= ui_x0 + ui_w * 0.52:
                     stash_grp.append(b)
-                elif xc >= fw * 0.28:
+                elif xc >= ui_x0 + ui_w * 0.28:
                     mid_grp.append(b)
                 else:
                     left_grp.append(b)

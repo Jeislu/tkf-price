@@ -56,9 +56,12 @@ HOTKEY_OPTIONS: tuple[str, ...] = (
 )
 
 RESOLUTION_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("auto", "自动识别（推荐 · 1080p / 2K）"),
+    ("auto", "自动识别（推荐 · 1080p / 2K / 21:9 / 4K）"),
     ("1920x1080", "1920 × 1080 (1080p)"),
     ("2560x1440", "2560 × 1440 (2K / 1440p)"),
+    ("2560x1080", "2560 × 1080 (21:9 1080p 带鱼屏)"),
+    ("3440x1440", "3440 × 1440 (21:9 2K 带鱼屏)"),
+    ("3840x2160", "3840 × 2160 (4K / 2160p)"),
     ("1728x1080", "1728 × 1080 (16:10 拉伸)"),
     ("1440x1080", "1440 × 1080 (4:3 拉伸)"),
     ("2304x1440", "2304 × 1440 (16:10 2K)"),
@@ -315,7 +318,7 @@ class SettingsDialog(QDialog):
         game_form.addRow("分辨率适配：", self._res_combo)
 
         self._cell_override_spin = QSpinBox(game_box)
-        self._cell_override_spin.setRange(0, 96)
+        self._cell_override_spin.setRange(0, 140)
         self._cell_override_spin.setSpecialValueText("0（自动检测）")
         self._cell_override_spin.setSuffix(" px")
         game_form.addRow("单格像素微调：", self._cell_override_spin)

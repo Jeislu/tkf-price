@@ -257,8 +257,23 @@ class RtmDetGridDetector:
         if fh < 200 or fw < 320:
             return RtmDetDetectionResult()
 
+        # 21:9 / 32:9 超宽带鱼屏适配：塔科夫仓库/角色 UI 原生居中于 16:9 画幅内，
+        # 裁取居中 UI 区（左右额外留 ±10% 高度余量兼容拖出侧边的弹窗）再送入 1024×640，
+        # 保持与 16:9 训练尺度 1:1 一致，彻底避免 1×1 小格因额外 25% 横向压缩而漏检！
+        crop_x0 = 0
+        det_img = bgr_frame
+        if (fw / float(max(1, fh))) > 1.88:
+            ui_w = min(fw, max(1, int(round(fh * 16.0 / 9.0))))
+            ui_x0 = max(0, (fw - ui_w) // 2)
+            pad_side = int(round(fh * 0.10))
+            crop_x0 = max(0, ui_x0 - pad_side)
+            crop_x1 = min(fw, ui_x0 + ui_w + pad_side)
+            if crop_x1 - crop_x0 >= 320:
+                det_img = bgr_frame[:, crop_x0:crop_x1]
+
+        crop_w = det_img.shape[1]
         tensor, scale, pad_x, pad_y = self._letterbox_bgr(
-            bgr_frame, self._input_w, self._input_h
+            det_img, self._input_w, self._input_h
         )
         try:
             with self._infer_lock:
@@ -291,9 +306,9 @@ class RtmDetGridDetector:
         bw = boxes_xywh[2] / scale
         bh = boxes_xywh[3] / scale
 
-        x0 = np.clip(cx - bw * 0.5, 0.0, float(fw - 1))
+        x0 = np.clip(cx - bw * 0.5, 0.0, float(crop_w - 1)) + float(crop_x0)
         y0 = np.clip(cy - bh * 0.5, 0.0, float(fh - 1))
-        x1 = np.clip(cx + bw * 0.5, 1.0, float(fw))
+        x1 = np.clip(cx + bw * 0.5, 1.0, float(crop_w)) + float(crop_x0)
         y1 = np.clip(cy + bh * 0.5, 1.0, float(fh))
         rw = np.maximum(1.0, x1 - x0)
         rh = np.maximum(1.0, y1 - y0)

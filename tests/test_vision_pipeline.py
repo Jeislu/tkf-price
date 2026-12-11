@@ -288,9 +288,10 @@ def test_resolution_presets_and_empty_mesh_rejection() -> None:
     assert parse_resolution_expected_cell("2560x1440") == 84.0
     assert parse_resolution_expected_cell("3440x1440") == 84.0
     assert parse_resolution_expected_cell("2K") == 84.0
-    # 专注 1080p 与 2K：超界预设安全钳位至 [56, 96]，不报错崩溃
-    assert parse_resolution_expected_cell("3840x2160") == 96.0
-    assert parse_resolution_expected_cell("4K") is None
+    # 支持 1080p / 2K / 21:9 / 4K；超界预设安全钳位至 [56, 140]，不报错崩溃
+    assert parse_resolution_expected_cell("3840x2160") == 126.0
+    assert parse_resolution_expected_cell("4K") == 126.0
+    assert parse_resolution_expected_cell("7680x4320") == 140.0
 
     # 模拟塔科夫空仓库的细密斜向网纹格（高 raw std，但 5x5 模糊后完全平坦）
     yy, xx = np.indices((52, 52))
@@ -1724,9 +1725,15 @@ def test_wave5_1080p_ga_fixes(tmp_path: Path) -> None:
         GridDetector,
     )
 
-    assert MIN_CELL_PX == 56 and MAX_CELL_PX == 96
-    assert "720p" not in RESOLUTION_PRESETS and "1280x720" not in RESOLUTION_PRESETS and "4k" not in RESOLUTION_PRESETS
-    assert "1080p" in RESOLUTION_PRESETS and "2k" in RESOLUTION_PRESETS and "1440p" in RESOLUTION_PRESETS
+    assert MIN_CELL_PX == 56 and MAX_CELL_PX == 140
+    assert "720p" not in RESOLUTION_PRESETS and "1280x720" not in RESOLUTION_PRESETS
+    assert (
+        "1080p" in RESOLUTION_PRESETS
+        and "2k" in RESOLUTION_PRESETS
+        and "1440p" in RESOLUTION_PRESETS
+        and "4k" in RESOLUTION_PRESETS
+        and "3440x1440" in RESOLUTION_PRESETS
+    )
     assert OcrEngine._fix_shortname_typos("NRC饮料") == "NRG饮料"
     # 西里尔同形字母归一（9х19 M9A3 -> 9x19m9a3）
     from tkf_price.data.price_db import normalize_text
@@ -1952,40 +1959,31 @@ def test_phase1_directml_fallback_and_half_area_guard(tmp_path: Path, monkeypatc
     assert ocr_dml._engine is not None and ocr_dml._engine.use_dml is False
     assert len(calls) == 1 and calls[0]["EngineConfig.onnxruntime.use_dml"] is False
 
-    # 1b) DeepVisualEmbedder DirectML 探活 run() 失败注入 -> 必须设 enable_mem_pattern=False + ORT_SEQUENTIAL，失败后无缝回落 CPU
+    # 1b) DeepVisualEmbedder 跳过维护态 DirectML，始终直接走 CPUExecutionProvider（零 DX12 崩溃/回退抖动）
     fake_model = tmp_path / "dinov2_small.onnx"
     fake_model.write_bytes(b"fake")
     monkeypatch.setattr(DeepVisualEmbedder, "available", property(lambda self: True))
     ort_calls: list[tuple[object, object]] = []
 
     class _FakeSession:
-        def __init__(self, fail_run: bool = False):
-            self._fail_run = fail_run
-
         def get_inputs(self):
             return [type("Inp", (), {"name": "x"})()]
 
         def get_providers(self):
-            return ["DmlExecutionProvider"] if self._fail_run else ["CPUExecutionProvider"]
+            return ["CPUExecutionProvider"]
 
         def run(self, out_names, feed):
-            if self._fail_run:
-                raise RuntimeError("Simulated DX12 INT8 op failure on first run()")
             return [np.zeros((1, 384), dtype=np.float32)]
 
     def _fake_infer_session(path, sess_options=None, providers=None):
         ort_calls.append((sess_options, providers))
-        if providers and any("DmlExecutionProvider" in str(p) for p in providers):
-            assert sess_options.enable_mem_pattern is False
-            assert sess_options.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
-            return _FakeSession(fail_run=True)
-        return _FakeSession(fail_run=False)
+        return _FakeSession()
 
     monkeypatch.setattr(ort, "InferenceSession", _fake_infer_session)
     emb = DeepVisualEmbedder(model_path=fake_model)
     assert emb.warm_up() is True
     assert emb._init_failed is False and emb._session is not None
-    assert len(ort_calls) == 2 and ort_calls[1][1] == ["CPUExecutionProvider"]
+    assert len(ort_calls) == 1 and ort_calls[0][1] == ["CPUExecutionProvider"]
 
     # 1c) "Gunsight" 头盔预设绝不因 'gun' 子串被误判为枪械保底估价 (>价格)
     helmet_preset = ItemRecord(

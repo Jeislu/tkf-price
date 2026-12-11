@@ -263,7 +263,7 @@ class WeaponInspector:
     @staticmethod
     def resolve_inspect_cpx(cell_px: float, frame_h: int) -> float:
         """按画面高度将检视窗格距约束在 [0.80, 1.32] × 预期步长内，防检视窗遮挡仓库时经典格距飘高导致漏槽。"""
-        exp_cpx = float(np.clip(frame_h * (63.0 / 1080.0), 36.0, 128.0))
+        exp_cpx = float(np.clip(frame_h * (63.0 / 1080.0), 36.0, 140.0))
         if 0.80 * exp_cpx <= cell_px <= 1.32 * exp_cpx:
             return float(cell_px)
         return exp_cpx
