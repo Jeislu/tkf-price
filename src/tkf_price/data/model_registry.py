@@ -1,17 +1,21 @@
 """统一 ONNX 模型注册与安全分发模块（SHA-256 强校验 + 官方直连/国内镜像自动容灾）。
 
-确保所有 Windows 用户在运行 `tkf-sync` 或热更新后都能自动获取并校验全部视觉模型，
-避免 `data/models/*.onnx` 未随 git 分发导致静默退化（如丢失 YOLO11n 检测器）。
+确保所有 Windows 用户在运行 `tkf-sync` 或 `.exe` 热更新后都能在 `data/models/` 中统一托管并校验
+全部核心 ONNX 视觉与 OCR 模型（RTMDet-tiny / DINOv2-Small / RapidOCR PP-OCRv4 Det + PP-OCRv6 Rec），
+避免版本更新覆盖 `_internal/` 后丢失模型或弱网静默退化。
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+
+from tkf_price import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +57,34 @@ RTMDET_4CLS_SPEC = ModelSpec(
     description="RTMDet-tiny Apache-2.0 塔科夫四类检测模型（物品格/弹窗/检视窗/简称文本框，FP32 ~22MB）",
 )
 
+RAPIDOCR_DET_V4_SPEC = ModelSpec(
+    key="rapidocr_ppocrv4_det_mobile",
+    filename="ch_PP-OCRv4_det_mobile.onnx",
+    sha256="d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+    min_bytes=2_000_000,
+    urls=(
+        "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/det/ch_PP-OCRv4_det_mobile.onnx",
+        "https://github.com/Jeislu/tkf-price/releases/download/models-v2/ch_PP-OCRv4_det_mobile.onnx",
+        "https://ghfast.top/https://github.com/Jeislu/tkf-price/releases/download/models-v2/ch_PP-OCRv4_det_mobile.onnx",
+        "https://gh-proxy.com/https://github.com/Jeislu/tkf-price/releases/download/models-v2/ch_PP-OCRv4_det_mobile.onnx",
+    ),
+    description="RapidOCR PP-OCRv4 Mobile 文本检测模型 (Apache-2.0, ~4.7MB)",
+)
+
+RAPIDOCR_REC_V6_SMALL_SPEC = ModelSpec(
+    key="rapidocr_ppocrv6_rec_small",
+    filename="PP-OCRv6_rec_small.onnx",
+    sha256="6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
+    min_bytes=10_000_000,
+    urls=(
+        "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
+        "https://github.com/Jeislu/tkf-price/releases/download/models-v2/PP-OCRv6_rec_small.onnx",
+        "https://ghfast.top/https://github.com/Jeislu/tkf-price/releases/download/models-v2/PP-OCRv6_rec_small.onnx",
+        "https://gh-proxy.com/https://github.com/Jeislu/tkf-price/releases/download/models-v2/PP-OCRv6_rec_small.onnx",
+    ),
+    description="RapidOCR PP-OCRv6 Small 中英数文本识别模型 (Apache-2.0, ~21MB)",
+)
+
 YOLO_GRID_SPEC = ModelSpec(
     key="yolo11n_tarkov_grid",
     filename="yolo11n_tarkov_grid.onnx",
@@ -69,6 +101,8 @@ YOLO_GRID_SPEC = ModelSpec(
 MODEL_SPECS: dict[str, ModelSpec] = {
     DINOV2_SPEC.key: DINOV2_SPEC,
     RTMDET_4CLS_SPEC.key: RTMDET_4CLS_SPEC,
+    RAPIDOCR_DET_V4_SPEC.key: RAPIDOCR_DET_V4_SPEC,
+    RAPIDOCR_REC_V6_SMALL_SPEC.key: RAPIDOCR_REC_V6_SMALL_SPEC,
     YOLO_GRID_SPEC.key: YOLO_GRID_SPEC,
 }
 
@@ -94,15 +128,43 @@ def verify_model_file(path: Path, spec: ModelSpec) -> bool:
         return False
 
 
+def _try_adopt_local_seed(
+    spec: ModelSpec,
+    model_path: Path,
+    seed_dirs: tuple[Path, ...],
+) -> bool:
+    """若本地旧目录（如 rapidocr/models）已存在通过 SHA-256 校验的同名权重，原子迁移至统一模型目录免重复下载。"""
+    for seed_dir in seed_dirs:
+        try:
+            cand = Path(seed_dir) / spec.filename
+            if not cand.exists() or cand.resolve() == model_path.resolve():
+                continue
+            if not verify_model_file(cand, spec):
+                continue
+            tmp_path = model_path.with_suffix(".onnx.seed.tmp")
+            shutil.copy2(cand, tmp_path)
+            if verify_model_file(tmp_path, spec):
+                tmp_path.replace(model_path)
+                logger.info("已从本地缓存迁移并通过 SHA-256 校验: %s -> %s", cand, model_path)
+                return True
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            continue
+    return False
+
+
 def ensure_model(
     spec: ModelSpec,
     models_dir: Path,
     timeout_sec: float = 120.0,
+    seed_dirs: tuple[Path, ...] = (),
 ) -> Path | None:
-    """确保指定 ONNX 模型在本地存在且通过 SHA-256 完整性校验；缺失或损坏则自动按镜像优先级下载。"""
+    """确保指定 ONNX 模型在本地存在且通过 SHA-256 完整性校验；缺失或损坏则先尝试迁移本地已校验缓存，再按镜像优先级下载。"""
     models_dir.mkdir(parents=True, exist_ok=True)
     model_path = models_dir / spec.filename
     if verify_model_file(model_path, spec):
+        return model_path
+    if seed_dirs and _try_adopt_local_seed(spec, model_path, seed_dirs):
         return model_path
 
     had_existing_size_ok = False
@@ -118,7 +180,7 @@ def ensure_model(
         pass
 
     tmp_path = model_path.with_suffix(".onnx.tmp")
-    headers = {"User-Agent": "tkf-price-overlay/0.4"}
+    headers = {"User-Agent": f"tkf-price-overlay/{__version__}"}
     for url in spec.urls:
         try:
             logger.info("正在下载 %s: %s", spec.description, url)
@@ -174,6 +236,21 @@ def ensure_model(
     return None
 
 
+def _default_rapidocr_seed_dirs() -> tuple[Path, ...]:
+    """定位 rapidocr 包自带默认 models/ 目录，用于在首次迁移到 data/models/ 时免重复下载。"""
+    try:
+        import rapidocr
+
+        ro_file = getattr(rapidocr, "__file__", None)
+        if ro_file:
+            cand = Path(ro_file).resolve().parent / "models"
+            if cand.is_dir():
+                return (cand,)
+    except Exception:
+        pass
+    return ()
+
+
 def ensure_dinov2_model(models_dir: Path, timeout_sec: float = 120.0) -> Path | None:
     """确保本地存在通过 SHA-256 校验的 DINOv2-Small INT8 ONNX 模型。"""
     return ensure_model(DINOV2_SPEC, models_dir, timeout_sec=timeout_sec)
@@ -182,6 +259,38 @@ def ensure_dinov2_model(models_dir: Path, timeout_sec: float = 120.0) -> Path | 
 def ensure_rtmdet_grid_model(models_dir: Path, timeout_sec: float = 120.0) -> Path | None:
     """确保本地存在通过 SHA-256 校验的 Apache-2.0 RTMDet-tiny 四类检测 ONNX 模型。"""
     return ensure_model(RTMDET_4CLS_SPEC, models_dir, timeout_sec=timeout_sec)
+
+
+def ensure_rapidocr_det_model(
+    models_dir: Path,
+    timeout_sec: float = 90.0,
+    seed_dirs: tuple[Path, ...] | None = None,
+) -> Path | None:
+    """确保本地 `data/models/` 存在通过 SHA-256 校验的 RapidOCR PP-OCRv4 Mobile 检测 ONNX 模型。"""
+    seeds = _default_rapidocr_seed_dirs() if seed_dirs is None else seed_dirs
+    return ensure_model(RAPIDOCR_DET_V4_SPEC, models_dir, timeout_sec=timeout_sec, seed_dirs=seeds)
+
+
+def ensure_rapidocr_rec_model(
+    models_dir: Path,
+    timeout_sec: float = 120.0,
+    seed_dirs: tuple[Path, ...] | None = None,
+) -> Path | None:
+    """确保本地 `data/models/` 存在通过 SHA-256 校验的 RapidOCR PP-OCRv6 Small 识别 ONNX 模型。"""
+    seeds = _default_rapidocr_seed_dirs() if seed_dirs is None else seed_dirs
+    return ensure_model(RAPIDOCR_REC_V6_SMALL_SPEC, models_dir, timeout_sec=timeout_sec, seed_dirs=seeds)
+
+
+def ensure_rapidocr_models(
+    models_dir: Path,
+    timeout_sec: float = 120.0,
+    seed_dirs: tuple[Path, ...] | None = None,
+) -> tuple[Path | None, Path | None]:
+    """统一校验并确保 RapidOCR 检测与识别模型落盘至 `data/models/`（防止 `.exe` 更新丢失模型）。"""
+    seeds = _default_rapidocr_seed_dirs() if seed_dirs is None else seed_dirs
+    det_path = ensure_rapidocr_det_model(models_dir, timeout_sec=min(timeout_sec, 90.0), seed_dirs=seeds)
+    rec_path = ensure_rapidocr_rec_model(models_dir, timeout_sec=timeout_sec, seed_dirs=seeds)
+    return det_path, rec_path
 
 
 def ensure_yolo_grid_model(models_dir: Path, timeout_sec: float = 120.0) -> Path | None:

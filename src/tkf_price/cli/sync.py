@@ -7,10 +7,15 @@ import asyncio
 import logging
 import sys
 
+from tkf_price import __version__
 from tkf_price.config import load_config
 from tkf_price.data.deep_embedder import DeepIndexBuilder
 from tkf_price.data.icon_index import IconIndexBuilder
-from tkf_price.data.model_registry import ensure_dinov2_model, ensure_rtmdet_grid_model
+from tkf_price.data.model_registry import (
+    ensure_dinov2_model,
+    ensure_rapidocr_models,
+    ensure_rtmdet_grid_model,
+)
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import TarkovApiClient
 
@@ -60,6 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="跳过 DINOv2-Small 深度视觉模型下载与向量索引构建（仅用轻量手工特征）",
     )
+    p.add_argument("--version", action="version", version=f"tkf-sync {__version__}")
     return p
 
 
@@ -146,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     models_dir = data_dir / "models"
     model_timeout = max(60.0, float(cfg.data.request_timeout_sec) * 4)
     ensure_rtmdet_grid_model(models_dir, timeout_sec=model_timeout)
+    ensure_rapidocr_models(models_dir, timeout_sec=model_timeout)
 
     if not args.no_deep:
         model_path = ensure_dinov2_model(models_dir, timeout_sec=model_timeout)

@@ -13,6 +13,7 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -70,9 +71,15 @@ _SHORTNAME_OCR_FIXES: dict[str, str] = {
 class OcrEngine:
     """延迟初始化且支持后台预热的 RapidOCR 封装（PP-OCRv6 Small 识别 + PP-OCRv4 Mobile 暗底检测，线程安全 CPUExecutionProvider）。"""
 
-    def __init__(self, enabled: bool = True, rec_model_type: str = "small") -> None:
+    def __init__(
+        self,
+        enabled: bool = True,
+        rec_model_type: str = "small",
+        models_dir: Path | str | None = None,
+    ) -> None:
         self.enabled = enabled
         self.rec_model_type = rec_model_type
+        self.models_dir: Path | None = Path(models_dir) if models_dir is not None else None
         self.active_rec_model: str = ""
         self._engine: Any = None
         self._is_v3_api: bool = False
@@ -130,6 +137,25 @@ class OcrEngine:
                     rec_candidates.append((OCRVersion.PPOCRV5, ModelType.SERVER))
                 rec_candidates.append((OCRVersion.PPOCRV5, ModelType.MOBILE))
 
+                det_verified_path: Path | None = None
+                rec_v6_small_path: Path | None = None
+                if self.models_dir is not None:
+                    try:
+                        from tkf_price.data.model_registry import (
+                            ensure_rapidocr_det_model,
+                            ensure_rapidocr_rec_model,
+                        )
+
+                        det_verified_path = ensure_rapidocr_det_model(self.models_dir, timeout_sec=60.0)
+                        if any(
+                            getattr(rv, "value", str(rv)) == "PP-OCRv6"
+                            and getattr(rm, "value", str(rm)) == "small"
+                            for rv, rm in rec_candidates
+                        ):
+                            rec_v6_small_path = ensure_rapidocr_rec_model(self.models_dir, timeout_sec=90.0)
+                    except Exception as reg_exc:
+                        logger.warning("RapidOCR ModelRegistry 校验/预拉取异常，回退默认加载路径: %s", reg_exc)
+
                 eng = None
                 chosen_rec_ver = None
                 chosen_rec_mt = None
@@ -153,6 +179,16 @@ class OcrEngine:
                             "Rec.model_type": rec_mt,
                             "Rec.ocr_version": rec_ver,
                         }
+                        if self.models_dir is not None:
+                            cpu_params["Global.model_root_dir"] = str(self.models_dir)
+                            if det_verified_path is not None:
+                                cpu_params["Det.model_path"] = str(det_verified_path)
+                            if (
+                                rec_v6_small_path is not None
+                                and getattr(rec_ver, "value", str(rec_ver)) == "PP-OCRv6"
+                                and getattr(rec_mt, "value", str(rec_mt)) == "small"
+                            ):
+                                cpu_params["Rec.model_path"] = str(rec_v6_small_path)
                         cand_eng = RapidOCR(params=cpu_params)
                         self._probe_v3_engine(cand_eng)
                         eng = cand_eng

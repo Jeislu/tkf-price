@@ -22,6 +22,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
+from tkf_price import __version__
 from tkf_price.models import ItemRecord
 
 logger = logging.getLogger(__name__)
@@ -736,7 +737,7 @@ class IconIndexBuilder:
     ) -> tuple[int, int]:
         """并发补全缺失的本地透明物品图标，返回 (成功数, 失败数)。"""
         sem = asyncio.Semaphore(self.concurrency)
-        headers = {"User-Agent": "tkf-price-overlay/0.1"}
+        headers = {"User-Agent": f"tkf-price-overlay/{__version__}"}
         ok = 0
         fail = 0
         total = len(items)

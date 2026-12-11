@@ -131,7 +131,7 @@ def _fetch_latest_release(
     """查询 GitHub Releases 最新正式版本，返回 (tag, title, published_at, asset_url, asset_sha256)。"""
     repo = _validate_repo_slug(repo)
     token = _resolve_token(github_token)
-    base_headers = {"User-Agent": "tkf-price-updater/0.4"}
+    base_headers = {"User-Agent": f"tkf-price-updater/{_LOCAL_APP_VERSION}"}
     api_headers = {"Accept": "application/vnd.github+json"}
     if token:
         api_headers["Authorization"] = f"Bearer {token}"
@@ -281,7 +281,7 @@ def _fetch_remote_head(
 
     token = _resolve_token(github_token)
     api_url = f"https://api.github.com/repos/{repo}/commits/{branch}"
-    base_headers = {"User-Agent": "tkf-price-updater/0.3"}
+    base_headers = {"User-Agent": f"tkf-price-updater/{_LOCAL_APP_VERSION}"}
     api_headers = {"Accept": "application/vnd.github+json"}
     if token:
         api_headers["Authorization"] = f"Bearer {token}"
@@ -524,7 +524,7 @@ def _download_archive_zip(
     """仅从 GitHub 官方域名下载代码压缩包（严禁经无完整性校验的第三方反代拉取可执行代码）。"""
     repo = _validate_repo_slug(repo)
     token = _resolve_token(github_token)
-    headers = {"User-Agent": "tkf-price-updater/0.4"}
+    headers = {"User-Agent": f"tkf-price-updater/{_LOCAL_APP_VERSION}"}
     urls: list[tuple[str, dict[str, str]]] = []
     if token:
         auth_headers = {
@@ -617,7 +617,7 @@ def _download_frozen_release_zip(
     if exp_sha and asset_url.startswith("https://github.com/"):
         candidate_urls.append(f"https://ghfast.top/{asset_url}")
 
-    headers = {"User-Agent": "tkf-price-updater/0.4"}
+    headers = {"User-Agent": f"tkf-price-updater/{_LOCAL_APP_VERSION}"}
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
     last_err: Exception | None = None
 

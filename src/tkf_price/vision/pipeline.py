@@ -117,7 +117,6 @@ class HybridVisionPipeline:
         self.db = db
         self.icon_index = icon_index
         self.deep_index = deep_index
-        self.ocr = ocr if ocr is not None else OcrEngine(enabled=True)
         self.skip_state_gate = skip_state_gate
         self.enable_ctc = bool(enable_ctc)
         self.enable_lab_reranker = bool(enable_lab_reranker)
@@ -135,6 +134,8 @@ class HybridVisionPipeline:
                 resolved_data_dir = db_file.parent
             elif (not resolved_data_dir.exists()) and db_file.parent.exists():
                 resolved_data_dir = db_file.parent
+
+        self.ocr = ocr if ocr is not None else OcrEngine(enabled=True, models_dir=resolved_data_dir / "models")
 
         # Step 4B-5：优先加载纯 Apache-2.0 四类 RTMDet-tiny 检测器（结构性退役热路径重型网格 + 直喂 shortname_text rec-only）
         if rtmdet_detector is not None:

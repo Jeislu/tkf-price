@@ -20,6 +20,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
+from tkf_price import __version__
 from tkf_price.capture.base import CaptureBackend
 from tkf_price.config import AppConfig, _runtime_app_dir, load_config, save_config
 from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
@@ -767,7 +768,7 @@ class TarkovPriceApp(QObject):
             db=self.db,
             icon_index=self.icon_index,
             deep_index=self.deep_index,
-            ocr=OcrEngine(enabled=True),
+            ocr=OcrEngine(enabled=True, models_dir=data_dir / "models"),
         )
 
         self.overlay = PriceOverlayWindow(cfg.display)
@@ -1496,9 +1497,45 @@ class TarkovPriceApp(QObject):
                 app.quit()
 
 
+def _run_runtime_self_check() -> int:
+    """无窗口离线自检：验证 Qt 核心界面、OpenCV、ONNXRuntime、RapidOCR 与截图依赖完整无缺失 DLL。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import mss  # noqa: F401
+    import onnxruntime as ort
+    import rapidfuzz  # noqa: F401
+    import rapidocr  # noqa: F401
+    from PySide6.QtCore import Qt  # noqa: F401
+
+    if sys.platform == "win32":
+        import dxcam  # noqa: F401
+
+    cfg = load_config()
+    probe = np.zeros((32, 32, 3), dtype=np.uint8)
+    resized = cv2.resize(probe, (16, 16))
+    if resized.shape != (16, 16, 3):
+        raise RuntimeError(f"OpenCV 自检失败: {resized.shape}")
+    providers = ort.get_available_providers()
+    if "CPUExecutionProvider" not in providers:
+        raise RuntimeError(f"ONNXRuntime 缺少 CPUExecutionProvider: {providers}")
+
+    app = QApplication.instance() or QApplication([])
+    overlay = PriceOverlayWindow(cfg.display)
+    overlay.close()
+    settings = SettingsDialog(cfg, config_file=_runtime_app_dir() / "config.yaml")
+    settings.close()
+    viewer = MapViewerWindow(cfg.maps)
+    viewer.close()
+    app.quit()
+    msg = f"tkf-price {__version__} self-check OK (providers={providers})"
+    logger.info(msg)
+    print(msg)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # 尽早初始化日志文件与全局未捕获异常钩子，确保 --windowed / pythonw.exe 下任何启动错误都留痕并弹窗提醒
     early_log_path = _configure_logging(_runtime_app_dir() / "data")
+    is_self_check = bool(argv and "--self-check" in argv) or ("--self-check" in sys.argv[1:])
 
     def _handle_uncaught(exc_type, exc_value, exc_tb) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
@@ -1506,11 +1543,12 @@ def main(argv: list[str] | None = None) -> int:
             return
         tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
         logger.critical("未捕获异常导致程序退出:\n%s", tb_text)
-        _show_win_dialog(
-            "tkf-price 运行异常",
-            f"程序运行遇到异常并已停止：\n{exc_value}\n\n详细日志已保存至：\n{early_log_path}",
-            is_error=True,
-        )
+        if not is_self_check:
+            _show_win_dialog(
+                "tkf-price 运行异常",
+                f"程序运行遇到异常并已停止：\n{exc_value}\n\n详细日志已保存至：\n{early_log_path}",
+                is_error=True,
+            )
 
     sys.excepthook = _handle_uncaught
 
@@ -1518,7 +1556,17 @@ def main(argv: list[str] | None = None) -> int:
         parser = argparse.ArgumentParser(description="逃离塔科夫纯视觉物品价值悬浮窗")
         parser.add_argument("--config", default=None, help="自定义 config.yaml 路径")
         parser.add_argument("--mode", choices=["pvp", "pve"], default=None, help="游戏模式")
+        parser.add_argument("--version", action="version", version=f"tkf-price {__version__}")
+        parser.add_argument(
+            "--self-check",
+            action="store_true",
+            help="执行无窗口运行时依赖与 Qt 组件自检后退出（打包校验用）",
+        )
         args = parser.parse_args(argv)
+
+        if args.self_check:
+            is_self_check = True
+            return _run_runtime_self_check()
 
         if not _acquire_single_instance_mutex():
             logger.info("检测到 tkf-price 已在运行，取消重复启动")
@@ -1540,11 +1588,14 @@ def main(argv: list[str] | None = None) -> int:
         return app.exec()
     except Exception as exc:
         logger.exception("tkf-price 启动失败")
-        _show_win_dialog(
-            "tkf-price 启动失败",
-            f"启动过程中发生错误：\n{exc}\n\n请查看日志文件排查：\n{early_log_path}",
-            is_error=True,
-        )
+        if is_self_check:
+            print(f"self-check FAILED: {exc}", file=sys.stderr)
+        else:
+            _show_win_dialog(
+                "tkf-price 启动失败",
+                f"启动过程中发生错误：\n{exc}\n\n请查看日志文件排查：\n{early_log_path}",
+                is_error=True,
+            )
         return 1
 
 

@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from tkf_price import __version__
 from tkf_price.config import DataConfig
 from tkf_price.data.pricing import compute_best_price
 from tkf_price.models import ItemRecord, PriceSource
@@ -107,7 +108,7 @@ class TarkovApiClient:
     def __init__(self, data_cfg: DataConfig) -> None:
         self.cfg = data_cfg
         self._headers = {
-            "User-Agent": "tkf-price-overlay/0.1 (polite-low-freq-client)",
+            "User-Agent": f"tkf-price-overlay/{__version__} (polite-low-freq-client)",
             "Accept": "application/json",
         }
 

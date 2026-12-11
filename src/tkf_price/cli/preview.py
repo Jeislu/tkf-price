@@ -126,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         db=db,
         icon_index=icon_index,
         deep_index=deep_index,
-        ocr=OcrEngine(enabled=not args.no_ocr),
+        ocr=OcrEngine(enabled=not args.no_ocr, models_dir=data_dir / "models"),
         skip_state_gate=True,
     )
 

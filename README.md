@@ -19,7 +19,7 @@
   * **武器检视窗口精确估价**：双击任意枪械打开检视窗后按 **`F2`**，自动识别武器本体与底部全部已装配件（支持 1080p / 2K / 21:9 / 4K、单窗及双窗对比、自动区分口径与弹匣容量），按 `max(底枪保底价, 裸机匣商人收购价 + 全部配件总价)` 零重复计算，直接输出 **不带 `>` 的精确改配总价卡片 + 高价值配件明细**，并在每个已装配件槽同步贴出独立价签。
   * **单品检视窗口全名精查**：双击任意物品或同名同外观钥匙（如海岸线 `保险箱` 钥匙）打开检视窗后按 **`F2`**，直接读取标题全名输出精确价签。
 * **纯 ONNX 多路融合视觉管线（零 PyTorch 运行依赖，纯 MIT / Apache-2.0 可商用权重）**：
-  * **四类 Apache-2.0 检测器 + 像素级网格精吸附**：内置纯 Apache-2.0 **`RTMDet-tiny`** 四类 ONNX 检测器（同步输出 `item_box` / `popup_window` / `inspect_window` / `shortname_text`，由 `ModelRegistry` 通过 GitHub Release `models-v2` + 国内镜像自动下载并执行流式 **SHA-256 完整性校验**），热路径以 `~16ms` 像素级精吸附取代重型经典网格（离线缺失模型时仍自动降级纯经典网格），并直接将 `shortname_text` 紧裁框送入批量 `rec-only` OCR 大幅削减冗余 DBNet 耗时。
+  * **四类 Apache-2.0 检测器 + 统一安全模型托管**：内置纯 Apache-2.0 **`RTMDet-tiny`** 四类 ONNX 检测器与 **`RapidOCR`（`PP-OCRv4 Mobile Det` + `PP-OCRv6 Small Rec`）**、**`DINOv2-Small INT8`** 均纳入 `ModelRegistry` 统一托管至 `data/models/`（官方源 + `models-v2` 多镜像自动回退 + 全量流式 **SHA-256 完整性校验**，`.exe` 原地热更新时永不丢失模型且支持只读安装目录），热路径以 `~16ms` 像素级精吸附取代重型经典网格并直喂 `shortname_text` 紧裁框给批量 `rec-only` OCR。
   * **四信号校准融合 + 价格感知拒识**：`DINOv2-Small INT8` 跨尺寸深度视觉向量 + 平移容错三通道前景掩码 ZNCC + `RapidOCR`（`PP-OCRv4 Mobile Det + PP-OCRv6 Small Rec`）闭集 CTC 似然差打分 + 零训练对齐 CIE Lab 色彩残差重排；结合校准融合器与价格感知拒识（同档价差 `±10%` 安全放行，滚动底缘截断跨高度高价差保守拒识），严守零 P0 错价底线。
   * **官方装备兼容图谱与防虚标**：直接解析 `json.tarkov.dev` 静态图谱中的 565 把武器/预设递归配件闭包、`defaultPreset` 原厂先验与 `lastOfferCount` PvE 低流动性防虚标护栏，大幅压缩武器检视配件搜索空间并过滤孤单天价挂单。
 * **单格价值（`₽/格`）+ 背包/容器总价汇总条（`v0.5.0`）**：
@@ -113,6 +113,7 @@ uv run ruff check src/ tests/ scripts/
 3. **✅ 已完成（v0.4.0 – v0.4.2 / Phase 4B-5 + 实机热修 + 独立版自更新）**：上线纯 Apache-2.0 四类 **`RTMDet-tiny` FP32 ONNX**（`models-v2`）、通用 PvE 亏税虚标护栏、随附 44 张中文高清地图（`takefu.cn`）与独立 `.exe` 一键 SHA-256 校验热更新。
 4. **✅ 已完成（v0.5.0 / 战局实用功能升级）**：上线单格价值（`₽/格`）与容器/背包总价汇总条、`json.tarkov.dev` 任务/藏身处需求角标（`任`/`藏`）、`F4` 快捷键置顶悬浮中文地图查阅器，以及托盘图形化设置窗口（原子落盘 + 即时热重载）。
 5. **✅ 已完成（v0.6.0 / Phase 4B-6 极速引擎与 21:9/4K 全分辨率适配）**：消除 DBNet `min-736` 宽条放大黑洞 + 方阵拼图 + `PP-OCRv6` 动态宽度 + `PriceDatabase` `O(1)` 简称计数 & 无损字符倒排预筛 + `DINOv2` 线程对齐与移除维护态 DirectML 冗余探活；全链路适配 21:9 带鱼屏（`2560×1080` / `3440×1440`）与 4K（`3840×2160`），实机满仓耗时压进 **`0.7–1.2s`**（`P50 = 755ms`，提速 `2.1×–3.3×`）。
+6. **✅ 已完成（v0.7.0 / 开源分发轻量化与全模型安全托管）**：将 `RapidOCR`（`PP-OCRv4 Mobile Det` + `PP-OCRv6 Small Rec`）全面接入 `ModelRegistry`（统一落盘 `data/models/`、支持旧缓存零流量 SHA-256 原子迁移与 `models-v2` 四路镜像容灾，彻底消除 `.exe` 热更新后重下 26 MB 模型痛点）；新增多 EXE 共享 `_internal/` 瘦身打包工具 [`scripts/build_windows_release.py`](scripts/build_windows_release.py) 与 `tkf-price --self-check` 无窗口深度自检（实测 ZIP 体积 `263.1 MB → 115.4 MB`，瘦身 `56.2%`）；彻底清除最后残留的维护态 DirectML 死代码并统一全部客户端动态版本号。
 
 ---
 

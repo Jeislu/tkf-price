@@ -2183,40 +2183,31 @@ def test_phase2_yolo_directml_fallback_and_hybrid_fusion(tmp_path: Path, monkeyp
         YoloGridDetector,
     )
 
-    # 1) YoloGridDetector DirectML 探活 run() 失败注入 -> 无缝降级 CPUExecutionProvider
+    # 1) YoloGridDetector 跳过维护态 DirectML，始终直接走稳定 CPUExecutionProvider
     fake_onnx = tmp_path / "yolo11n_tarkov_grid.onnx"
     fake_onnx.write_bytes(b"x" * 1_100_000)
     ort_calls: list[tuple[object, object]] = []
 
     class _FakeYoloSess:
-        def __init__(self, fail_run: bool = False):
-            self._fail_run = fail_run
-
         def get_inputs(self):
             return [type("Inp", (), {"name": "images"})()]
 
         def get_providers(self):
-            return ["DmlExecutionProvider"] if self._fail_run else ["CPUExecutionProvider"]
+            return ["CPUExecutionProvider"]
 
         def run(self, out_names, feed):
-            if self._fail_run:
-                raise RuntimeError("Simulated DirectML DX12 YOLO11n probe error")
             return [np.zeros((1, 7, 10), dtype=np.float32)]
 
     def _fake_sess(path, sess_options=None, providers=None):
         ort_calls.append((sess_options, providers))
-        if providers and any("DmlExecutionProvider" in str(p) for p in providers):
-            assert sess_options.enable_mem_pattern is False
-            assert sess_options.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
-            return _FakeYoloSess(fail_run=True)
-        return _FakeYoloSess(fail_run=False)
+        return _FakeYoloSess()
 
     monkeypatch.setattr(ort, "get_available_providers", lambda: ["DmlExecutionProvider", "CPUExecutionProvider"])
     monkeypatch.setattr(ort, "InferenceSession", _fake_sess)
     yd = YoloGridDetector(fake_onnx)
     assert yd.warm_up() is True
     assert yd.init_failed is False
-    assert len(ort_calls) == 2 and ort_calls[1][1] == ["CPUExecutionProvider"]
+    assert len(ort_calls) == 1 and ort_calls[0][1] == ["CPUExecutionProvider"]
 
     # 2) Hybrid Fusion 几何与空槽/检视窗门控测试
     frame = np.full((1080, 1920, 3), 20, dtype=np.uint8)

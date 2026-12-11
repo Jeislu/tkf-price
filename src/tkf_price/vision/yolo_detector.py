@@ -1,4 +1,8 @@
-"""轻量级纯 ONNX Runtime YOLO11n 塔科夫物品格/弹窗/检视窗检测器（零 PyTorch 依赖，支持 Windows DirectML + 自动 CPU 降级）。"""
+"""[Legacy] 轻量级纯 ONNX Runtime YOLO11n 塔科夫物品格/弹窗/检视窗检测器（零 PyTorch 依赖，纯 CPUExecutionProvider）。
+
+注：自 Phase 4B-5 (`v0.4.0`) 起已由 Apache-2.0 四类 `RTMDet-tiny` 取代；
+本模块仅作为既有用户手动保留旧权重时的只读兼容回退路径。
+"""
 
 from __future__ import annotations
 
@@ -46,7 +50,7 @@ class YoloDetectionResult:
 
 
 class YoloGridDetector:
-    """线程安全的纯 ONNX Runtime YOLO11n 检测器（1080p / 2K 合成数据零泄露训练，支持 DirectML 安全降级 CPU）。"""
+    """线程安全的纯 ONNX Runtime YOLO11n 检测器（仅用于旧权重兼容回退，统一走稳定 CPUExecutionProvider）。"""
 
     def __init__(self, model_path: Path, num_threads: int = 0) -> None:
         self.model_path = Path(model_path)
@@ -78,7 +82,7 @@ class YoloGridDetector:
         return self._model_mtime
 
     def warm_up(self) -> bool:
-        """后台预加载并探活 ONNX 会话（含 DirectML -> CPU 自动降级）。"""
+        """后台预加载并探活 ONNX 会话（稳定 CPUExecutionProvider）。"""
         return self._ensure_loaded() is not None
 
     def _ensure_loaded(self):
@@ -100,41 +104,12 @@ class YoloGridDetector:
                 cpu_opts.inter_op_num_threads = 1
                 cpu_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-                avail = ort.get_available_providers()
-                sess = None
-                if "DmlExecutionProvider" in avail:
-                    # Microsoft ORT-DirectML 必须禁用内存复用模式并使用顺序执行，同时跑一次 1×3×1024×1024 哑输入端到端探活
-                    dml_opts = ort.SessionOptions()
-                    dml_opts.intra_op_num_threads = self.num_threads
-                    dml_opts.inter_op_num_threads = 1
-                    dml_opts.enable_mem_pattern = False
-                    dml_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-                    dml_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                    try:
-                        cand = ort.InferenceSession(
-                            str(self.model_path),
-                            sess_options=dml_opts,
-                            providers=[("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"],
-                        )
-                        probe_in = cand.get_inputs()[0].name
-                        cand.run(
-                            None,
-                            {probe_in: np.zeros((1, 3, YOLO_INPUT_SIZE, YOLO_INPUT_SIZE), dtype=np.float32)},
-                        )
-                        sess = cand
-                    except Exception as dml_exc:
-                        logger.warning(
-                            "YOLO11n DirectML 初始化/探活失败，自动降级至 CPUExecutionProvider: %s",
-                            dml_exc,
-                        )
-                        sess = None
-
-                if sess is None:
-                    sess = ort.InferenceSession(
-                        str(self.model_path),
-                        sess_options=cpu_opts,
-                        providers=["CPUExecutionProvider"],
-                    )
+                # 遵循统一稳定策略：直接走 CPUExecutionProvider，移除维护态 DirectML 死代码
+                sess = ort.InferenceSession(
+                    str(self.model_path),
+                    sess_options=cpu_opts,
+                    providers=["CPUExecutionProvider"],
+                )
 
                 self._input_name = sess.get_inputs()[0].name
                 self._session = sess

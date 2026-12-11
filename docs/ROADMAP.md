@@ -168,6 +168,9 @@ uv run tkf-price
   - `real_live_cross_v2`（183 实机人工核验真 GT）：召回 **`100.00%`**（`+6.56%`）、覆盖 **`99.45%`**、展示价错率 **`0.00%`**（0/182，0 P0）、`Max=2690.0ms`、重复帧 `spread=0 / uid_diff=0`。
   - 全新独立盲测 `holdout_v2`（`seed=800000000`，1,722 GT）：覆盖 `95.76%`（`+1.68%`）、错率 `0.72%`（比基线 `-31%`）、`P50=1973.6ms`（`-259ms`）、`Max=2574.6ms`（比基线 `3434.3ms` 快 `-860ms`）。
 - **工程门禁**：`pytest -q` **98 passed**、`ruff check src/ tests/ scripts/` 零告警、`pyproject.toml` 零 PyTorch/Ultralytics 依赖。
+- **后续实机热修与独立版自更新补齐（`v0.4.1` / `v0.4.2`）**：
+  - `v0.4.1`：上线通用 PvE 亏税虚标护栏（结合 `lastOfferCount` 与跳蚤净赚率过滤低流动性天价挂单），修复悬停/移动鼠标导致价签误清与左右闪烁、Scav 结算页及不可上跳蚤单品检视窗扫描失败问题，并在 [`maps/`](../maps/README.md) 收录 44 张高清中文地图（来源 `takefu.cn`）。
+  - `v0.4.2`：为独立打包 `.exe` 补齐按 GitHub Releases 语义版本号检查、官方源 + 64 位 SHA-256 强校验流式下载、无黑框后台 PowerShell 原子替换（自动回滚 + 严格保留 `data/`、`maps/`、`config.yaml`）与自动重启的一键热更新闭环。
 
 ---
 
@@ -206,3 +209,17 @@ uv run tkf-price
    - `dev_hard_v2`（24 正 + 4 负，1,823 GT）：**`P50 = 618.9ms` / `Max = 767.6ms`**（原 `1699.0ms / 2206.4ms`），`neg_fp = 0`，`cov = 94.95%`，`real_price_err = 0.40%`（7/1731）。
    - 21:9 / 4K 端到端实测：`2560×1080` `975ms`（`72/85` 贴标、`cpx=64.0`）、`3440×1440` `954ms`（`73/85` 贴标、`cpx=86.0`）、`3840×2160` `983ms`（`73/81` 贴标、`cpx=127.0`，与 1080p 100% 持平）。
 4. **回归门禁**：`pytest -q` **120 passed**、`ruff check src/ tests/ scripts/` 零告警、`pyproject.toml` 零 PyTorch/Ultralytics 依赖；无需额外替换 `DINOv2`（按本路线图「数据达标即止」原则收口）。
+
+---
+
+## 8. 开源分发轻量化与全模型安全托管落地记录（`v0.7.0`）
+
+1. **RapidOCR 全模型统一接入 `ModelRegistry`（彻底解决 `.exe` 升级丢失 OCR 模型）**：
+   - 将 Apache-2.0 `ch_PP-OCRv4_det_mobile.onnx`（`4,745,517` bytes，SHA-256 `d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9`）与 `PP-OCRv6_rec_small.onnx`（`21,234,383` bytes，SHA-256 `6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884`）同步镜像至 GitHub Release `models-v2`，与官方 `modelscope.cn` 及国内加速镜像构成 4 路 SHA-256 强校验容灾链路。
+   - `model_registry.py` 新增 `RAPIDOCR_DET_V4_SPEC` / `RAPIDOCR_REC_V6_SMALL_SPEC` 与本地旧缓存零流量原子迁移 `_try_adopt_local_seed()`；`OcrEngine(models_dir=...)` 透传 `Global.model_root_dir` 与校验后的 `Det.model_path` / `Rec.model_path`，`tkf-sync` 一次性预拉全套 4 份核心 ONNX 模型至 `data/models/`。
+2. **独立 `.exe` 瘦身打包器与无窗口深度自检**：
+   - 新增 [`scripts/build_windows_release.py`](../scripts/build_windows_release.py)：通过 PyInstaller `MERGE` + 单一 `COLLECT` 实现 `tkf-price.exe` 与 `tkf-sync.exe` 共享同一 `_internal/` 目录（彻底消除旧 `--onefile tkf-sync.exe` 约 100 MB 重复打包），精准裁剪未使用的 `PySide6` 模块与工具（`QtQml`/`QtQuick`/`QtOpenGL`/`QtDesigner`/`QtPdf`/`opengl32sw.dll`/`icudtl.dat` 等，`_internal/PySide6` 由 `217.5 MB → 43.8 MB`）、`opencv_videoio_ffmpeg*.dll`（`27 MB`）及 RapidOCR 非 ONNX 后端与缓存 `.onnx`。
+   - 为 `tkf-price` 新增 `--version` 与无窗口 `--self-check` 深度自检（真实实例化 `PriceOverlayWindow`、`SettingsDialog`、`MapViewerWindow` 及校验 `cv2`、`onnxruntime`、`rapidocr`、`rapidfuzz`），实测压缩包体积由 **`263.12 MB` → `115.37 MB`（瘦身 `56.2%`）**，PE 导入表零缺失依赖。
+3. **代码卫生与工程清理**：
+   - 清除 `yolo_detector.py` 中最后残留的维护态 DirectML 探测死代码（全仓库 100% 统一为稳定 `CPUExecutionProvider`）；统一 `model_registry.py` / `tarkov_api.py` / `icon_index.py` / `updater.py` 全部硬编码旧版 `User-Agent` 为动态 `__version__`；更新 `一键启动.bat` 提示文本并保持 UTF-8 + CRLF。
+4. **回归门禁**：`pytest -q` **125 passed**、`ruff check src/ tests/ scripts/` 零告警、`pyproject.toml` 零 PyTorch/Ultralytics 依赖。
