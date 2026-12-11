@@ -15,13 +15,14 @@ from tkf_price.config import AppConfig
 from tkf_price.data.deep_embedder import DeepVisualIndex
 from tkf_price.data.icon_index import IconIndex, VisualCandidate, extract_fg_color_stats
 from tkf_price.data.price_db import PriceDatabase, normalize_text
-from tkf_price.data.pricing import build_overlay_tag
+from tkf_price.data.pricing import build_overlay_tag, compute_region_summaries
 from tkf_price.models import (
     GridCellBox,
     InspectWindowSummary,
     ItemRecord,
     OverlayTag,
     RecognitionResult,
+    RegionValueSummary,
 )
 from tkf_price.vision.ctc_scorer import CtcScoreResult, HybridCtcScorer
 from tkf_price.vision.frame_cache import CellFrameCache
@@ -87,6 +88,7 @@ class FrameOutput:
     results: list[RecognitionResult]
     elapsed_ms: float
     inspect_summaries: list[InspectWindowSummary] = field(default_factory=list)
+    region_summaries: list[RegionValueSummary] = field(default_factory=list)
     stage_ms: dict[str, float] = field(default_factory=dict)
     circuit_breakers: dict[str, int] = field(default_factory=dict)
 
@@ -706,12 +708,17 @@ class HybridVisionPipeline:
             if tag is not None:
                 tags.append(tag)
 
+        region_summaries = compute_region_summaries(
+            tags, self._active_grid_regions, self.cfg.display
+        )
+
         out = FrameOutput(
             inventory_open=True,
             cell_px=grid_out.cell_px,
             tags=tags,
             results=final_results,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            region_summaries=region_summaries,
         )
         self._last_frame_thumb = thumb
         self._last_output = out
@@ -1979,6 +1986,10 @@ class HybridVisionPipeline:
             if tag is not None:
                 tags.append(tag)
 
+        region_summaries = compute_region_summaries(
+            tags, self._active_grid_regions, self.cfg.display
+        )
+
         return FrameOutput(
             inventory_open=True,
             cell_px=grid_out.cell_px,
@@ -1986,6 +1997,7 @@ class HybridVisionPipeline:
             results=final_results,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             inspect_summaries=inspect_summaries,
+            region_summaries=region_summaries,
             stage_ms=stage_ms,
             circuit_breakers=circuit_breakers,
         )
@@ -2017,6 +2029,9 @@ class HybridVisionPipeline:
             if tag is not None:
                 new_tags.append(tag)
         locked_out.tags = new_tags
+        locked_out.region_summaries = compute_region_summaries(
+            new_tags, self._active_grid_regions, self.cfg.display
+        )
         return True
 
     def _fallback_visual_decision(

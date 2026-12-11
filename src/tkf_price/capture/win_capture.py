@@ -67,6 +67,7 @@ class WindowsCaptureBackend(CaptureBackend):
         window_title: str = "EscapeFromTarkov",
         manual_hotkey: str = "F2",
         clear_hotkey: str = "F3",
+        map_hotkey: str = "",
     ) -> None:
         if sys.platform != "win32":
             raise RuntimeError("WindowsCaptureBackend 仅支持在 Windows 系统运行")
@@ -74,8 +75,10 @@ class WindowsCaptureBackend(CaptureBackend):
         self.window_title = window_title
         self.vk_code = VK_MAP.get(manual_hotkey.upper().strip(), 0)
         self.clear_vk_code = VK_MAP.get(clear_hotkey.upper().strip(), 0)
+        self.map_vk_code = VK_MAP.get(map_hotkey.upper().strip(), 0)
         self._prev_hotkey_down = False
         self._prev_clear_down = False
+        self._prev_map_down = False
 
         self._user32 = ctypes.windll.user32
         self._configure_win32_signatures()
@@ -84,6 +87,8 @@ class WindowsCaptureBackend(CaptureBackend):
             self._user32.GetAsyncKeyState(self.vk_code)
         if self.clear_vk_code:
             self._user32.GetAsyncKeyState(self.clear_vk_code)
+        if self.map_vk_code:
+            self._user32.GetAsyncKeyState(self.map_vk_code)
 
         self._dxcam_camera = None
         self._dxcam_size: tuple[int, int] | None = None
@@ -223,8 +228,13 @@ class WindowsCaptureBackend(CaptureBackend):
             return rx, ry
         return None
 
-    def set_hotkeys(self, scan_hotkey: str, clear_hotkey: str) -> None:
-        """热更新配置时在线切换触发键与清空键。"""
+    def set_hotkeys(
+        self,
+        scan_hotkey: str,
+        clear_hotkey: str,
+        map_hotkey: str | None = None,
+    ) -> None:
+        """热更新配置时在线切换触发键、清空键与地图呼出键。"""
         self.vk_code = VK_MAP.get(scan_hotkey.upper().strip(), 0)
         self.clear_vk_code = VK_MAP.get(clear_hotkey.upper().strip(), 0)
         self._prev_hotkey_down = False
@@ -233,6 +243,11 @@ class WindowsCaptureBackend(CaptureBackend):
             self._user32.GetAsyncKeyState(self.vk_code)
         if self.clear_vk_code:
             self._user32.GetAsyncKeyState(self.clear_vk_code)
+        if map_hotkey is not None:
+            self.map_vk_code = VK_MAP.get(map_hotkey.upper().strip(), 0)
+            self._prev_map_down = False
+            if self.map_vk_code:
+                self._user32.GetAsyncKeyState(self.map_vk_code)
 
     def _poll_hotkey_edge(self) -> bool:
         if not self.vk_code:
@@ -253,6 +268,17 @@ class WindowsCaptureBackend(CaptureBackend):
         was_tapped = bool(state & 0x0001)
         triggered = (is_down or was_tapped) and not self._prev_clear_down
         self._prev_clear_down = is_down
+        return triggered
+
+    def poll_map_hotkey(self) -> bool:
+        """边缘检测悬浮地图呼出/隐藏快捷键（如 F4）。"""
+        if not self.map_vk_code:
+            return False
+        state = self._user32.GetAsyncKeyState(self.map_vk_code)
+        is_down = bool(state & 0x8000)
+        was_tapped = bool(state & 0x0001)
+        triggered = (is_down or was_tapped) and not self._prev_map_down
+        self._prev_map_down = is_down
         return triggered
 
     def poll_hotkeys(self) -> tuple[bool, bool]:

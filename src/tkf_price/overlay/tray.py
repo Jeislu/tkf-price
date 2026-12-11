@@ -41,7 +41,10 @@ class TrayController:
         on_check_update: Callable[[], None] | None = None,
         initial_trigger_mode: str = "hotkey",
         scan_hotkey: str = "F2",
+        map_hotkey: str = "F4",
         on_switch_trigger_mode: Callable[[str], None] | None = None,
+        on_toggle_map: Callable[[], None] | None = None,
+        on_open_settings: Callable[[], None] | None = None,
     ) -> None:
         self.tray = QSystemTrayIcon(_create_tray_icon())
         self.tray.setToolTip("塔科夫物价悬浮窗")
@@ -50,6 +53,24 @@ class TrayController:
         self._status_action = QAction("状态：初始化中...", menu)
         self._status_action.setEnabled(False)
         menu.addAction(self._status_action)
+        menu.addSeparator()
+
+        map_label = (
+            f"打开中文地图 ({map_hotkey.upper()})" if map_hotkey.strip() else "打开中文地图"
+        )
+        self._map_action = QAction(map_label, menu)
+        if on_toggle_map is not None:
+            self._map_action.triggered.connect(lambda _checked=False: on_toggle_map())
+        else:
+            self._map_action.setEnabled(False)
+        menu.addAction(self._map_action)
+
+        self._settings_action = QAction("设置...", menu)
+        if on_open_settings is not None:
+            self._settings_action.triggered.connect(lambda _checked=False: on_open_settings())
+        else:
+            self._settings_action.setEnabled(False)
+        menu.addAction(self._settings_action)
         menu.addSeparator()
 
         self._pause_action = QAction("暂停识别", menu)
@@ -126,6 +147,28 @@ class TrayController:
     def update_status(self, text: str) -> None:
         self._status_action.setText(f"状态：{text}")
         self.tray.setToolTip(f"塔科夫物价悬浮窗 - {text}")
+
+    def sync_preferences(
+        self,
+        *,
+        mode: str,
+        trigger_mode: str,
+        scan_hotkey: str,
+        map_hotkey: str,
+    ) -> None:
+        """配置热重载或设置窗口保存后同步托盘勾选状态与快捷键文案。"""
+        if mode.lower() == "pve":
+            self._pve_action.setChecked(True)
+        else:
+            self._pvp_action.setChecked(True)
+        if trigger_mode.lower() == "auto":
+            self._auto_mode_action.setChecked(True)
+        else:
+            self._hotkey_mode_action.setChecked(True)
+        hk = (scan_hotkey or "F2").strip().upper()
+        self._hotkey_mode_action.setText(f"快捷键高精度 ({hk} · 推荐)")
+        mhk = (map_hotkey or "").strip().upper()
+        self._map_action.setText(f"打开中文地图 ({mhk})" if mhk else "打开中文地图")
 
     def set_update_hint(self, text: str) -> None:
         self._update_action.setText(text)

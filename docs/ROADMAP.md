@@ -168,3 +168,20 @@ uv run tkf-price
   - `real_live_cross_v2`（183 实机人工核验真 GT）：召回 **`100.00%`**（`+6.56%`）、覆盖 **`99.45%`**、展示价错率 **`0.00%`**（0/182，0 P0）、`Max=2690.0ms`、重复帧 `spread=0 / uid_diff=0`。
   - 全新独立盲测 `holdout_v2`（`seed=800000000`，1,722 GT）：覆盖 `95.76%`（`+1.68%`）、错率 `0.72%`（比基线 `-31%`）、`P50=1973.6ms`（`-259ms`）、`Max=2574.6ms`（比基线 `3434.3ms` 快 `-860ms`）。
 - **工程门禁**：`pytest -q` **98 passed**、`ruff check src/ tests/ scripts/` 零告警、`pyproject.toml` 零 PyTorch/Ultralytics 依赖。
+
+---
+
+## 6. 战局实用功能升级落地记录（`v0.5.0`）
+
+1. **单格价值（`₽/格`）与区域总价汇总**：
+   - `DisplayConfig` 新增 `price_display_mode`（`"total"` / `"per_slot"`）、`tier_by_per_slot` 与 `show_region_totals`；
+   - 基于现有 `grid_out.regions` 零视觉开销聚合计算 `RegionValueSummary`（按面积升序归属防顶层弹窗与底层仓库重复计数，过滤单格装备槽与检视窗卡片），在 Qt 悬浮窗与无头离线渲染器同步绘制紧凑区域总价条并在 `F2` 扫描横幅展示整屏总值。
+2. **任务 / 藏身处需求角标（`任` / `藏`）**：
+   - `TarkovApiClient` 复用 `https://json.tarkov.dev/{pve,regular}/{tasks,hideout}` 静态 CDN（零 GraphQL 依赖），按单任务去重合并 `giveItem` / `findItem` 并跳过宽泛通配目标（`>8` 替代品）与货币；
+   - `PriceDatabase` 新增向下兼容的 `item_requirements` 独立表与 `has_item_requirements()` 自愈检查，旧库启动后后台静默补全，在物品格左上角绘制超紧凑 `任`（默认 `quest_fir_only=True`）与 `藏` 微角标。
+3. **快捷键悬浮中文地图查阅器（默认 `F4`）**：
+   - 新增 `overlay/map_viewer.py`（`MapViewerWindow`），扫描 `maps/` 44 张高清中文地图并按标准塔科夫地图顺序分组，支持鼠标滚轮定点缩放、左键拖拽平移、双击放大还原、透明度调节、上次地图与窗口几何持久化（`data/ui_state.json`），以及 Win32 `WDA_EXCLUDEFROMCAPTURE` 防截屏保护；
+   - 扩展 `WindowsCaptureBackend.poll_map_hotkey()` 与 `VisionWorker.map_toggle_requested`：仅游戏前台或地图已打开时响应 `F4`，绝不劫持桌面其他软件。
+4. **图形化设置窗口**：
+   - 新增 `overlay/settings_dialog.py`（`SettingsDialog`）与 `config.save_config()` 原子落盘，覆盖模式/快捷键/分辨率、跳蚤策略/手续费/情报中心/单格价/四档阈值取色器、任务与藏身处角标及地图目录；内置冲突校验并直连 `TarkovPriceApp._apply_config()` 即时热生效。
+5. **回归门禁**：`pytest -q` **115 passed**、`ruff check src/ tests/ scripts/` 零告警。

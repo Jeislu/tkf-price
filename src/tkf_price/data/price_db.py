@@ -93,7 +93,18 @@ CREATE TABLE IF NOT EXISTS weapon_legal_mods (
     default_mods_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS item_requirements (
+    uid TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    quest_fir_count INTEGER NOT NULL DEFAULT 0,
+    quest_total_count INTEGER NOT NULL DEFAULT 0,
+    hideout_fir_count INTEGER NOT NULL DEFAULT 0,
+    hideout_total_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (uid, mode)
+);
+
 CREATE INDEX IF NOT EXISTS idx_items_mode ON items(mode);
+CREATE INDEX IF NOT EXISTS idx_item_reqs_mode ON item_requirements(mode);
 """
 
 
@@ -291,6 +302,22 @@ class PriceDatabase:
                     new_dims,
                 )
 
+            if payload.requirements_synced or payload.item_requirements:
+                conn.execute("DELETE FROM item_requirements WHERE mode = ?", (target_mode,))
+                if payload.item_requirements:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO item_requirements (
+                            uid, mode, quest_fir_count, quest_total_count,
+                            hideout_fir_count, hideout_total_count
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (uid, target_mode, int(qf), int(qt), int(hf), int(ht))
+                            for uid, (qf, qt, hf, ht) in payload.item_requirements.items()
+                        ],
+                    )
+
             meta_rows = [
                 (f"last_synced_at:{target_mode}", payload.synced_at),
                 (f"source_endpoint:{target_mode}", payload.source_endpoint),
@@ -301,11 +328,46 @@ class PriceDatabase:
             ]
             if payload.ammo_box_unpacked:
                 meta_rows.append((f"ammo_box_unpacked_v1:{target_mode}", "1"))
+            if payload.requirements_synced:
+                meta_rows.append((f"item_requirements_v1:{target_mode}", "1"))
             conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
 
         if target_mode == self.mode:
             self.reload(self.mode)
         return len(rows)
+
+    def save_item_requirements(
+        self,
+        requirements: dict[str, tuple[int, int, int, int]],
+        mode: str | None = None,
+        *,
+        mark_complete: bool = True,
+    ) -> int:
+        """单独持久化任务/藏身处物品需求表（用于旧库零重拉物价自动补全）。"""
+        target_mode = (mode or self.mode).lower()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM item_requirements WHERE mode = ?", (target_mode,))
+            if requirements:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO item_requirements (
+                        uid, mode, quest_fir_count, quest_total_count,
+                        hideout_fir_count, hideout_total_count
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (uid, target_mode, int(qf), int(qt), int(hf), int(ht))
+                        for uid, (qf, qt, hf, ht) in requirements.items()
+                    ],
+                )
+            if mark_complete:
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    (f"item_requirements_v1:{target_mode}", "1"),
+                )
+        if target_mode == self.mode:
+            self.reload(self.mode)
+        return len(requirements)
 
     def update_dimensions(self, dims_map: dict[str, tuple[int, int]]) -> None:
         """从本地下载的透明网格图回填精确 (cols, rows) 尺寸并持久化。"""
@@ -339,6 +401,24 @@ class PriceDatabase:
             mod_graph_rows = conn.execute(
                 "SELECT weapon_uid, legal_mods_json, default_mods_json FROM weapon_legal_mods"
             ).fetchall()
+            req_rows = conn.execute(
+                """
+                SELECT uid, quest_fir_count, quest_total_count,
+                       hideout_fir_count, hideout_total_count
+                FROM item_requirements WHERE mode = ?
+                """,
+                (target_mode,),
+            ).fetchall()
+
+        req_by_uid: dict[str, tuple[int, int, int, int]] = {
+            str(r["uid"]): (
+                int(r["quest_fir_count"]),
+                int(r["quest_total_count"]),
+                int(r["hideout_fir_count"]),
+                int(r["hideout_total_count"]),
+            )
+            for r in req_rows
+        }
 
         row_keys = set(rows[0].keys()) if rows else set()
         has_en_cols = "en_name" in row_keys and "en_short_name" in row_keys
@@ -365,6 +445,7 @@ class PriceDatabase:
                     deduct_fee=self.flea_deduct_fee,
                     intel_center_level=self.intel_center_level,
                 )
+            qf_cnt, qt_cnt, hf_cnt, ht_cnt = req_by_uid.get(row["uid"], (0, 0, 0, 0))
             item = ItemRecord(
                 uid=row["uid"],
                 name=row["name"],
@@ -390,6 +471,10 @@ class PriceDatabase:
                 updated_at=row["updated_at"],
                 background_color=row["background_color"] if has_meta_cols else "",
                 last_offer_count=last_offer_count,
+                quest_fir_count=qf_cnt,
+                quest_total_count=qt_cnt,
+                hideout_fir_count=hf_cnt,
+                hideout_total_count=ht_cnt,
             )
             by_uid[item.uid] = item
             by_slots[item.slots].append(item)
@@ -536,6 +621,11 @@ class PriceDatabase:
         """检查本地库是否已完成禁售弹药包 containsItems 拆包估价（旧库升级自动穿透 304 补全）。"""
         m = (mode or self.mode).lower()
         return self.get_meta(f"ammo_box_unpacked_v1:{m}") == "1"
+
+    def has_item_requirements(self, mode: str | None = None) -> bool:
+        """检查本地库是否已落盘任务/藏身处物品需求表（旧库升级自动补全，免重拉全量物价）。"""
+        m = (mode or self.mode).lower()
+        return self.get_meta(f"item_requirements_v1:{m}") == "1"
 
     def configure_pricing(
         self,

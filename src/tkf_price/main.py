@@ -21,7 +21,7 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from tkf_price.capture.base import CaptureBackend
-from tkf_price.config import AppConfig, _runtime_app_dir, load_config
+from tkf_price.config import AppConfig, _runtime_app_dir, load_config, save_config
 from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
 from tkf_price.data.icon_index import IconIndex
 from tkf_price.data.model_registry import (
@@ -30,8 +30,11 @@ from tkf_price.data.model_registry import (
     verify_model_file,
 )
 from tkf_price.data.price_db import PriceDatabase
+from tkf_price.data.pricing import format_price_zh
 from tkf_price.data.tarkov_api import TarkovApiClient
+from tkf_price.overlay.map_viewer import MapViewerWindow
 from tkf_price.overlay.renderer import PriceOverlayWindow
+from tkf_price.overlay.settings_dialog import SettingsDialog
 from tkf_price.overlay.tray import TrayController
 from tkf_price.updater import (
     apply_hot_update,
@@ -320,6 +323,7 @@ class VisionWorker(QObject):
 
     frame_ready = Signal(object, object)  # (WindowRect | None, FrameOutput | None)
     status_banner = Signal(object, str, int)  # (WindowRect | None, banner_text, auto_clear_ms)
+    map_toggle_requested = Signal(bool)  # game_is_foreground
 
     def __init__(
         self,
@@ -383,6 +387,16 @@ class VisionWorker(QObject):
                         locked_active = False
                         locked_out = None
                         locked_snapshot = None
+                    if self.cfg.maps.enabled and hasattr(self.capture, "poll_map_hotkey"):
+                        if self.capture.poll_map_hotkey():
+                            rect_p = (
+                                self.capture.get_foreground_window_rect()
+                                if hasattr(self.capture, "get_foreground_window_rect")
+                                else None
+                            )
+                            self.map_toggle_requested.emit(
+                                bool(rect_p is not None and rect_p.is_foreground)
+                            )
                     self.frame_ready.emit(None, None)
                     self.status_banner.emit(None, "", 0)
                     self._stop_event.wait(0.20)
@@ -393,6 +407,11 @@ class VisionWorker(QObject):
                     # ===== 快捷键单次高精度扫描模式（默认推荐：平时零截屏零占用，按 F2 一次性 <3s 精扫并锁屏零闪烁） =====
                     scan_pressed, clear_pressed = self.capture.poll_hotkeys()
                     rect = self.capture.get_foreground_window_rect()
+                    if self.cfg.maps.enabled and hasattr(self.capture, "poll_map_hotkey"):
+                        if self.capture.poll_map_hotkey():
+                            self.map_toggle_requested.emit(
+                                bool(rect is not None and rect.is_foreground)
+                            )
 
                     if rect is None or not rect.is_foreground:
                         if locked_active:
@@ -490,7 +509,19 @@ class VisionWorker(QObject):
                             self.frame_ready.emit(grab.window_rect, out)
                             missed_n = max(0, len(out.results) - len(out.tags))
                             miss_tip = f"，{missed_n}格可悬停精查" if missed_n > 0 else ""
-                            hint = f"扫描完成 · {len(out.tags)}/{len(out.results)}格 · {out.elapsed_ms / 1000.0:.1f}s{miss_tip}（{scan_hk}重扫 / {clear_hk}隐藏）"
+                            grid_total = sum(
+                                t.price
+                                for t in out.tags
+                                if t.price > 0
+                                and (not t.is_low_confidence)
+                                and t.matched_via not in ("inspect_weapon", "inspect_mod", "inspect_item")
+                            )
+                            total_tip = (
+                                f" · 总值 {format_price_zh(grid_total)}"
+                                if (grid_total > 0 and len(out.tags) >= 2)
+                                else ""
+                            )
+                            hint = f"扫描完成 · {len(out.tags)}/{len(out.results)}格{total_tip} · {out.elapsed_ms / 1000.0:.1f}s{miss_tip}（{scan_hk}重扫 / {clear_hk}隐藏）"
                             self.status_banner.emit(grab.window_rect, hint, 2600)
                             stage_summary = ""
                             if getattr(out, "stage_ms", None):
@@ -620,6 +651,9 @@ class VisionWorker(QObject):
                                                         locked_out,
                                                         results=list(locked_out.results),
                                                         tags=list(locked_out.tags),
+                                                        region_summaries=list(
+                                                            locked_out.region_summaries
+                                                        ),
                                                     ),
                                                 )
                                     else:
@@ -652,6 +686,12 @@ class VisionWorker(QObject):
                     self.frame_ready.emit(None, None)
                     self._stop_event.wait(0.5)
                     continue
+
+                if self.cfg.maps.enabled and hasattr(self.capture, "poll_map_hotkey"):
+                    if self.capture.poll_map_hotkey():
+                        self.map_toggle_requested.emit(
+                            bool(grab is not None and grab.window_rect.is_foreground)
+                        )
 
                 if grab is None or not grab.window_rect.is_foreground or grab.frame_bgr.size == 0:
                     self.pipeline.reset()
@@ -731,6 +771,12 @@ class TarkovPriceApp(QObject):
         )
 
         self.overlay = PriceOverlayWindow(cfg.display)
+        self.map_viewer = MapViewerWindow(
+            cfg.maps,
+            state_file=data_dir / "ui_state.json",
+            on_maps_dir_changed=self._on_map_viewer_dir_changed,
+        )
+        self._settings_dialog: SettingsDialog | None = None
         self._data_dir = data_dir
         self._sync_lock = threading.Lock()
         self._reload_lock = threading.Lock()
@@ -750,6 +796,7 @@ class TarkovPriceApp(QObject):
             window_title=cfg.game.window_title,
             manual_hotkey=scan_hk,
             clear_hotkey=cfg.vision.clear_hotkey,
+            map_hotkey=cfg.maps.hotkey if cfg.maps.enabled else "",
         )
 
         self.worker_thread = QThread()
@@ -758,6 +805,7 @@ class TarkovPriceApp(QObject):
         self.worker_thread.started.connect(self.worker.run_loop)
         self.worker.frame_ready.connect(self._on_frame_ready)
         self.worker.status_banner.connect(self._on_status_banner)
+        self.worker.map_toggle_requested.connect(self._on_map_toggle_requested)
         self.sync_finished.connect(self._on_sync_finished)
         self.update_notice.connect(self._on_update_notice)
         self.update_restart_ready.connect(self._on_update_restart_ready)
@@ -776,7 +824,10 @@ class TarkovPriceApp(QObject):
             on_check_update=self.trigger_hot_update,
             initial_trigger_mode=cfg.vision.trigger_mode,
             scan_hotkey=scan_hk,
+            map_hotkey=cfg.maps.hotkey if cfg.maps.enabled else "",
             on_switch_trigger_mode=self._on_switch_trigger_mode,
+            on_toggle_map=self._on_toggle_map_from_tray,
+            on_open_settings=self._on_open_settings,
         )
         self._update_tray_status()
 
@@ -867,6 +918,13 @@ class TarkovPriceApp(QObject):
 
         if not self.db.is_cache_fresh(self.cfg.data.min_refresh_interval_minutes):
             self.trigger_background_price_sync(manual=False)
+        elif not self.db.has_item_requirements(self.cfg.game.mode):
+            logger.info("本地 %s 物价库已新鲜但缺少任务/藏身处需求表，后台静默补全...", self.cfg.game.mode.upper())
+            threading.Thread(
+                target=self._backfill_item_requirements_bg,
+                args=(self.cfg.game.mode,),
+                daemon=True,
+            ).start()
         else:
             logger.info("本地 %s 物价库仍新鲜，启动跳过远端拉取", self.cfg.game.mode.upper())
 
@@ -1029,7 +1087,11 @@ class TarkovPriceApp(QObject):
         if out is None or not out.inventory_open:
             self.overlay.clear_tags()
         else:
-            self.overlay.set_tags(out.tags, cell_px=out.cell_px)
+            self.overlay.set_tags(
+                out.tags,
+                cell_px=out.cell_px,
+                region_summaries=out.region_summaries,
+            )
 
     def _on_status_banner(self, rect, text: str, auto_clear_ms: int) -> None:
         self._banner_clear_timer.stop()
@@ -1089,6 +1151,61 @@ class TarkovPriceApp(QObject):
         self.overlay.debug_boxes = enabled
         self.overlay.update()
 
+    def _on_map_toggle_requested(self, game_is_foreground: bool) -> None:
+        """全局快捷键 F4 回调：游戏前台时呼出地图，地图已显示时再次按 F4 立即隐藏（不影响桌面其他软件）。"""
+        if not self.cfg.maps.enabled:
+            return
+        if self.map_viewer.isVisible():
+            self.map_viewer.hide()
+        elif game_is_foreground:
+            self.map_viewer.toggle_visible()
+
+    def _on_toggle_map_from_tray(self) -> None:
+        self.map_viewer.toggle_visible()
+
+    def _on_map_viewer_dir_changed(self, new_dir: str) -> None:
+        self.cfg.maps.maps_dir = new_dir
+        try:
+            saved = save_config(self.cfg, self._config_file)
+            self._config_mtime = saved.stat().st_mtime
+        except Exception as exc:
+            logger.warning("保存自定义地图目录失败: %s", exc)
+
+    def _on_open_settings(self) -> None:
+        if self._settings_dialog is None:
+            self._settings_dialog = SettingsDialog(
+                cfg=self.cfg,
+                config_file=self._config_file,
+                on_saved=self._on_settings_saved,
+            )
+        else:
+            self._settings_dialog.load_from_config(self.cfg)
+        self._settings_dialog.show()
+        self._settings_dialog.raise_()
+        self._settings_dialog.activateWindow()
+
+    def _on_settings_saved(self, new_cfg: AppConfig) -> None:
+        try:
+            if self._config_file.exists():
+                self._config_mtime = self._config_file.stat().st_mtime
+        except OSError:
+            pass
+        self._apply_config(new_cfg, notify_title="设置已保存", notify_body="新配置已立即热生效，无需重启。")
+
+    def _backfill_item_requirements_bg(self, mode: str) -> None:
+        if not self._sync_lock.acquire(blocking=False):
+            return
+        try:
+            reqs, ok = self.api.fetch_item_requirements(mode=mode)
+            if reqs:
+                self.db.save_item_requirements(reqs, mode=mode, mark_complete=ok)
+                self.worker.request_reset()
+                logger.info("已静默补全 %s 任务/藏身处需求角标 (%d 种物品)", mode.upper(), len(reqs))
+        except Exception as exc:
+            logger.warning("后台补全任务/藏身处需求表失败: %s", exc)
+        finally:
+            self._sync_lock.release()
+
     def trigger_background_price_sync(self, manual: bool = False) -> None:
         now = time.monotonic()
         cooldown = max(30, self.cfg.data.manual_refresh_cooldown_sec)
@@ -1121,6 +1238,10 @@ class TarkovPriceApp(QObject):
                     if_none_match=etag,
                 )
                 self.db.save_sync_payload(payload, mode=mode)
+                if payload.not_modified and not self.db.has_item_requirements(mode):
+                    reqs, reqs_ok = self.api.fetch_item_requirements(mode=mode)
+                    if reqs:
+                        self.db.save_item_requirements(reqs, mode=mode, mark_complete=reqs_ok)
                 if not payload.not_modified:
                     self.worker.request_reset()
                     logger.info("后台物价刷新成功 (%s, %d 条)", mode.upper(), len(payload.items))
@@ -1145,6 +1266,56 @@ class TarkovPriceApp(QObject):
         if self._hot_reload_ticks % 6 == 0:
             self._try_reload_icon_index()
 
+    def _apply_config(
+        self,
+        new_cfg: AppConfig,
+        *,
+        notify_title: str = "配置热更新",
+        notify_body: str = "检测到 config.yaml 修改，新设置已无需重启立即生效。",
+    ) -> None:
+        old_mode = self.cfg.game.mode
+        self.cfg = new_cfg
+        self.overlay.display_cfg = new_cfg.display
+        self.pipeline.cfg = new_cfg
+        self.pipeline.weapon_inspector.fused_confidence = new_cfg.vision.fused_confidence
+        self.pipeline.grid_detector.resolution_preset = new_cfg.game.resolution
+        self.pipeline.grid_detector.cell_px_override = new_cfg.game.cell_px_override
+        self.pipeline.cache.stable_frames_required = max(1, new_cfg.vision.stable_frames_required)
+        self.worker.cfg = new_cfg
+        scan_hk = new_cfg.vision.scan_hotkey or new_cfg.vision.manual_scan_hotkey
+        map_hk = new_cfg.maps.hotkey if new_cfg.maps.enabled else ""
+        if hasattr(self.capture, "set_hotkeys"):
+            self.capture.set_hotkeys(scan_hk, new_cfg.vision.clear_hotkey, map_hk)
+        self.map_viewer.apply_config(new_cfg.maps)
+        if not new_cfg.maps.enabled and self.map_viewer.isVisible():
+            self.map_viewer.hide()
+        self.tray.sync_preferences(
+            mode=new_cfg.game.mode,
+            trigger_mode=new_cfg.vision.trigger_mode,
+            scan_hotkey=scan_hk,
+            map_hotkey=map_hk,
+        )
+        if new_cfg.game.mode != old_mode:
+            self.db.reload(new_cfg.game.mode)
+            if self.db.item_count == 0:
+                self.trigger_background_price_sync(manual=False)
+            elif not self.db.has_item_requirements(new_cfg.game.mode):
+                threading.Thread(
+                    target=self._backfill_item_requirements_bg,
+                    args=(new_cfg.game.mode,),
+                    daemon=True,
+                ).start()
+        self.db.configure_pricing(
+            flea_price_strategy=new_cfg.data.flea_price_strategy,
+            flea_deduct_fee=new_cfg.data.flea_deduct_fee,
+            intel_center_level=new_cfg.data.intel_center_level,
+        )
+        self.worker.request_reset()
+        self.overlay.update()
+        self._update_tray_status(extra="配置已热重载")
+        if notify_body:
+            self.tray.show_message(notify_title, notify_body, duration_ms=2500)
+
     def _try_hot_reload_config(self) -> None:
         if not self._config_file.exists():
             return
@@ -1157,31 +1328,7 @@ class TarkovPriceApp(QObject):
         try:
             new_cfg = load_config(self._config_path)
             self._config_mtime = cur_mtime
-            old_mode = self.cfg.game.mode
-            self.cfg = new_cfg
-            self.overlay.display_cfg = new_cfg.display
-            self.pipeline.cfg = new_cfg
-            self.pipeline.weapon_inspector.fused_confidence = new_cfg.vision.fused_confidence
-            self.pipeline.grid_detector.resolution_preset = new_cfg.game.resolution
-            self.pipeline.grid_detector.cell_px_override = new_cfg.game.cell_px_override
-            self.pipeline.cache.stable_frames_required = max(1, new_cfg.vision.stable_frames_required)
-            self.worker.cfg = new_cfg
-            if hasattr(self.capture, "set_hotkeys"):
-                self.capture.set_hotkeys(
-                    new_cfg.vision.scan_hotkey or new_cfg.vision.manual_scan_hotkey,
-                    new_cfg.vision.clear_hotkey,
-                )
-            if new_cfg.game.mode != old_mode:
-                self.db.reload(new_cfg.game.mode)
-            self.db.configure_pricing(
-                flea_price_strategy=new_cfg.data.flea_price_strategy,
-                flea_deduct_fee=new_cfg.data.flea_deduct_fee,
-                intel_center_level=new_cfg.data.intel_center_level,
-            )
-            self.worker.request_reset()
-            self.overlay.update()
-            self._update_tray_status(extra="配置已热重载")
-            self.tray.show_message("配置热更新", "检测到 config.yaml 修改，新设置已无需重启立即生效。", duration_ms=2500)
+            self._apply_config(new_cfg)
             logger.info("检测到 config.yaml 变更，已完成不停机热重载")
         except Exception as exc:
             logger.warning("热重载 config.yaml 失败（继续沿用旧配置）: %s", exc)
@@ -1338,6 +1485,9 @@ class TarkovPriceApp(QObject):
             self.worker_thread.terminate()
             self.worker_thread.wait(1000)
         self.overlay.close()
+        self.map_viewer.close()
+        if self._settings_dialog is not None:
+            self._settings_dialog.close()
         self.tray.hide()
         if quit_app:
             _release_single_instance_mutex()

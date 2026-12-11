@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +81,10 @@ class ColorConfig:
     badge_flea_fg: str = "#FDE68A"
     badge_trader_bg: str = "#164E63"
     badge_trader_fg: str = "#BAE6FD"
+    badge_quest_bg: str = "#92400E"
+    badge_quest_fg: str = "#FEF08A"
+    badge_hideout_bg: str = "#065F46"
+    badge_hideout_fg: str = "#A7F3D0"
     pill_bg: str = "rgba(12, 14, 18, 210)"
 
 
@@ -87,6 +92,8 @@ class ColorConfig:
 class BadgeConfig:
     flea: str = "市"
     trader: str = "商"
+    quest: str = "任"
+    hideout: str = "藏"
 
 
 @dataclass
@@ -100,6 +107,17 @@ class DisplayConfig:
     # 是否对完全未匹配到候选（无任何估算价格）的格子显示单独的 "?"（默认关闭以保持画面清爽，悬停精查依然生效）
     show_unknown_question_mark: bool = False
     base_font_size: int = 11
+    # 价格显示口径: "total" (物品总价，默认) | "per_slot" (多格物品显示单格均价，如 3.2万/格)
+    price_display_mode: str = "total"
+    # 是否按单格价值（而非总价）划分四档稀有度颜色（大件垃圾不再误标蓝/紫）
+    tier_by_per_slot: bool = False
+    # 是否在每个检测到的容器/背包/仓库网格区域上方显示总价汇总条
+    show_region_totals: bool = True
+    # 是否显示任务/藏身处物品需求角标（左上角紧凑「任」「藏」）
+    show_quest_badge: bool = True
+    quest_fir_only: bool = True
+    show_hideout_badge: bool = True
+    hideout_fir_only: bool = False
 
 
 @dataclass
@@ -120,6 +138,28 @@ class VisionConfig:
 
 
 @dataclass
+class MapConfig:
+    enabled: bool = True
+    hotkey: str = "F4"
+    maps_dir: str = "maps"
+    opacity: float = 0.92
+    exclude_from_capture: bool = True
+
+    def resolved_maps_dir(self, base_dir: Path | None = None) -> Path:
+        p = Path(self.maps_dir)
+        if p.is_absolute():
+            return p
+        root = base_dir or _runtime_app_dir()
+        cand = (root / p).resolve()
+        if cand.exists():
+            return cand
+        bundle_cand = (_bundle_root() / p).resolve()
+        if bundle_cand.exists():
+            return bundle_cand
+        return cand
+
+
+@dataclass
 class UpdateConfig:
     enabled: bool = True
     repo: str = "Jeislu/tkf-price"
@@ -133,6 +173,7 @@ class AppConfig:
     data: DataConfig = field(default_factory=DataConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
+    maps: MapConfig = field(default_factory=MapConfig)
     update: UpdateConfig = field(default_factory=UpdateConfig)
 
 
@@ -167,6 +208,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     data_d = raw.get("data") or {}
     disp_d = raw.get("display") or {}
     vis_d = raw.get("vision") or {}
+    maps_d = raw.get("maps") or {}
     upd_d = raw.get("update") or {}
     if not isinstance(game_d, dict):
         game_d = {}
@@ -176,6 +218,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         disp_d = {}
     if not isinstance(vis_d, dict):
         vis_d = {}
+    if not isinstance(maps_d, dict):
+        maps_d = {}
     if not isinstance(upd_d, dict):
         upd_d = {}
     tiers_d = disp_d.get("tiers") if isinstance(disp_d.get("tiers"), dict) else {}
@@ -200,11 +244,41 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
             show_low_confidence_hint=disp_d.get("show_low_confidence_hint", True),
             show_unknown_question_mark=disp_d.get("show_unknown_question_mark", False),
             base_font_size=disp_d.get("base_font_size", 11),
+            price_display_mode=str(disp_d.get("price_display_mode", "total") or "total"),
+            tier_by_per_slot=bool(disp_d.get("tier_by_per_slot", False)),
+            show_region_totals=bool(disp_d.get("show_region_totals", True)),
+            show_quest_badge=bool(disp_d.get("show_quest_badge", True)),
+            quest_fir_only=bool(disp_d.get("quest_fir_only", True)),
+            show_hideout_badge=bool(disp_d.get("show_hideout_badge", True)),
+            hideout_fir_only=bool(disp_d.get("hideout_fir_only", False)),
         ),
         vision=VisionConfig(
             **{k: v for k, v in vis_d.items() if k in VisionConfig.__annotations__}
+        ),
+        maps=MapConfig(
+            **{k: v for k, v in maps_d.items() if k in MapConfig.__annotations__}
         ),
         update=UpdateConfig(
             **{k: v for k, v in upd_d.items() if k in UpdateConfig.__annotations__}
         ),
     )
+
+
+def save_config(cfg: AppConfig, config_path: str | Path | None = None) -> Path:
+    """将完整 AppConfig 原子写入用户 config.yaml（UTF-8），供图形化设置窗口持久化并热重载。"""
+    target = Path(config_path) if config_path is not None else (_runtime_app_dir() / "config.yaml")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = asdict(cfg)
+    yaml_text = (
+        "# 逃离塔科夫物品价值显示插件 - 用户自定义配置（可由托盘“设置”窗口自动保存并即时热重载）\n"
+        + yaml.safe_dump(
+            payload,
+            allow_unicode=True,
+            sort_keys=False,
+            default_flow_style=False,
+        )
+    )
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(yaml_text, encoding="utf-8")
+    os.replace(tmp_path, target)
+    return target

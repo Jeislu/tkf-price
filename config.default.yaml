@@ -54,11 +54,17 @@ display:
     badge_flea_fg: "#FDE68A"
     badge_trader_bg: "#164E63"
     badge_trader_fg: "#BAE6FD"
+    badge_quest_bg: "#92400E"
+    badge_quest_fg: "#FEF08A"
+    badge_hideout_bg: "#065F46"
+    badge_hideout_fg: "#A7F3D0"
     pill_bg: "rgba(12, 14, 18, 210)"
-  # 来源角标文本（「市」= 跳蚤市场最高，「商」= 商人收购最高）
+  # 来源与需求角标文本（「市」=跳蚤最高、「商」=商人最高、「任」=任务所需、「藏」=藏身处所需）
   badges:
     flea: "市"
     trader: "商"
+    quest: "任"
+    hideout: "藏"
   # 价签最小隐藏阈值（价值为 0 的无价/任务物品不显示）
   min_display_price: 1
   # 是否显示低置信度估算价（默认 false：严控高准确率、不显示满屏 "?" 猜测价；可改 true 查看低置信估算）
@@ -69,6 +75,20 @@ display:
   show_unknown_question_mark: false
   # 字体大小（基准 1080p，会自动随格距缩放）
   base_font_size: 11
+  # 价格显示口径: "total" (物品总价，默认) | "per_slot" (多格物品显示单格均价，如 3.2万/格)
+  price_display_mode: "total"
+  # 是否按单格价值（而非总价）划分四档稀有度颜色（可避免大件低均价物品标成蓝/紫）
+  tier_by_per_slot: false
+  # 是否在检测到的容器/背包/仓库网格区域上方显示总价汇总条（如 "总计 148.5万 (18件)"）
+  show_region_totals: true
+  # 是否在物品格左上角显示任务所需「任」微角标
+  show_quest_badge: true
+  # true = 仅标记需战局带出 (FIR) 的任务物品（推荐，战局内最防误丢）；false = 标记全部任务提交物品
+  quest_fir_only: true
+  # 是否在物品格左上角显示藏身处升级所需「藏」微角标
+  show_hideout_badge: true
+  # false = 标记全部藏身处升级材料（如螺丝/软管等）；true = 仅标记需带出的藏身处材料
+  hideout_fir_only: false
 
 vision:
   # 触发模式:
@@ -99,6 +119,18 @@ vision:
   max_ocr_per_frame: 8
   # auto 模式下手动强制精查光标处的快捷键（空字符串表示禁用）
   manual_scan_hotkey: "F2"
+
+maps:
+  # 是否启用快捷键悬浮中文地图查阅器（读取项目内置 maps/ 目录，支持滚轮缩放与拖拽）
+  enabled: true
+  # 呼出/隐藏悬浮地图窗口的快捷键（留空禁用）
+  hotkey: "F4"
+  # 高清中文地图根目录（相对运行目录或绝对路径）
+  maps_dir: "maps"
+  # 悬浮地图默认透明度（0.30 ~ 1.00）
+  opacity: 0.92
+  # 防截屏干扰保护（Win10 2004+ 启用 WDA_EXCLUDEFROMCAPTURE，开地图按 F2 扫描也不会扫到地图）
+  exclude_from_capture: true
 
 update:
   # 是否启用自动检查更新（托盘菜单一键热更新代码，自动保留本地 data/、.venv/、config.yaml）

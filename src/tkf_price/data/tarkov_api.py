@@ -96,6 +96,9 @@ class SyncPayload:
     # weapon_or_preset_uid -> (recursive_legal_mod_uids, default_preset_mod_uids)
     weapon_legal_mods: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
     ammo_box_unpacked: bool = False
+    # uid -> (quest_fir_count, quest_total_count, hideout_fir_count, hideout_total_count)
+    item_requirements: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
+    requirements_synced: bool = False
 
 
 class TarkovApiClient:
@@ -238,6 +241,7 @@ class TarkovApiClient:
         raw_items_dict: dict[str, dict[str, Any]] = raw_root.get("data", {}).get("items", {})
         records = self._parse_json_cdn_items(raw_items_dict, zh_map, en_map, lang=lang)
         weapon_legal_mods = self._extract_weapon_mod_graph(raw_items_dict)
+        item_reqs, reqs_ok = self._fetch_item_requirements(client, game_mode=game_mode)
         # 若英文双语词库拉取失败则不落盘 ETag，避免后续同步永久 304 无法自愈英文简称
         effective_etag = etag if en_ok else ""
         usd_rate = self.cfg.fallback_usd_to_rub
@@ -257,7 +261,151 @@ class TarkovApiClient:
             not_modified=False,
             weapon_legal_mods=weapon_legal_mods,
             ammo_box_unpacked=True,
+            item_requirements=item_reqs,
+            requirements_synced=reqs_ok,
         )
+
+    def fetch_item_requirements(self, mode: str = "pve") -> tuple[dict[str, tuple[int, int, int, int]], bool]:
+        """独立从 json.tarkov.dev 静态 CDN 拉取任务与藏身处物品需求表（零 GraphQL 依赖）。"""
+        game_mode = "pve" if mode.lower() == "pve" else "regular"
+        with httpx.Client(
+            headers=self._headers,
+            timeout=self.cfg.request_timeout_sec,
+            follow_redirects=True,
+        ) as client:
+            return self._fetch_item_requirements(client, game_mode=game_mode)
+
+    def _fetch_item_requirements(
+        self,
+        client: httpx.Client,
+        game_mode: str,
+    ) -> tuple[dict[str, tuple[int, int, int, int]], bool]:
+        """从静态 CDN `/{game_mode}/tasks` 与 `/{game_mode}/hideout` 汇总物品任务/藏身处需求（失败时静默降级）。"""
+        tasks_data: dict[str, Any] = {}
+        hideout_data: dict[str, Any] = {}
+        tasks_ok = False
+        hideout_ok = False
+
+        try:
+            t_resp = self._get_with_polite_backoff(client, f"{JSON_CDN_BASE}/{game_mode}/tasks")
+            if t_resp.status_code == 200:
+                raw_t = t_resp.json().get("data", {})
+                if isinstance(raw_t, dict) and isinstance(raw_t.get("tasks"), dict):
+                    tasks_data = raw_t["tasks"]
+                    tasks_ok = True
+        except Exception as exc:
+            logger.warning("拉取任务需求表 (%s/tasks) 失败，跳过任务角标更新: %s", game_mode, exc)
+
+        try:
+            h_resp = self._get_with_polite_backoff(client, f"{JSON_CDN_BASE}/{game_mode}/hideout")
+            if h_resp.status_code == 200:
+                raw_h = h_resp.json().get("data", {})
+                if isinstance(raw_h, dict):
+                    hideout_data = raw_h
+                    hideout_ok = True
+        except Exception as exc:
+            logger.warning("拉取藏身处需求表 (%s/hideout) 失败，跳过藏身处角标更新: %s", game_mode, exc)
+
+        if not tasks_ok and not hideout_ok:
+            return {}, False
+
+        parsed = self._parse_item_requirements(tasks_data, hideout_data)
+        logger.info(
+            "已汇总 %s 任务/藏身处需求物品 %d 种 (tasks=%s, hideout=%s)",
+            game_mode.upper(),
+            len(parsed),
+            "OK" if tasks_ok else "FAIL",
+            "OK" if hideout_ok else "FAIL",
+        )
+        return parsed, (tasks_ok and hideout_ok)
+
+    @staticmethod
+    def _parse_item_requirements(
+        tasks_raw: dict[str, Any],
+        hideout_raw: dict[str, Any],
+    ) -> dict[str, tuple[int, int, int, int]]:
+        """解析静态任务与藏身处 JSON，返回 uid -> (quest_fir, quest_total, hideout_fir, hideout_total)。"""
+        q_fir: dict[str, int] = {}
+        q_total: dict[str, int] = {}
+        h_fir: dict[str, int] = {}
+        h_total: dict[str, int] = {}
+
+        for task in (tasks_raw or {}).values():
+            if not isinstance(task, dict):
+                continue
+            # 按单任务去重合并 giveItem 与 findItem，避免同任务成对的 findItem+giveItem 双倍重复计数
+            task_give_fir: dict[str, int] = {}
+            task_give_all: dict[str, int] = {}
+            task_find_fir: dict[str, int] = {}
+            for ob in task.get("objectives") or []:
+                if not isinstance(ob, dict):
+                    continue
+                otype = str(ob.get("type") or "")
+                if otype not in ("giveItem", "findItem"):
+                    continue
+                items = ob.get("items") or []
+                # 跳过接受 >8 种宽泛替代品（如“任意食物/医疗品”）的通配目标，避免满屏无效角标
+                if not isinstance(items, list) or not (1 <= len(items) <= 8):
+                    continue
+                cnt = max(1, int(ob.get("count") or 1))
+                is_fir = bool(ob.get("foundInRaid"))
+                for raw_uid in items:
+                    uid = str(raw_uid or "")
+                    if not uid or uid in CURRENCY_UIDS:
+                        continue
+                    if otype == "giveItem":
+                        task_give_all[uid] = task_give_all.get(uid, 0) + cnt
+                        if is_fir:
+                            task_give_fir[uid] = task_give_fir.get(uid, 0) + cnt
+                    elif otype == "findItem" and is_fir:
+                        task_find_fir[uid] = task_find_fir.get(uid, 0) + cnt
+
+            for uid in set(task_give_all) | set(task_find_fir):
+                add_all = max(task_give_all.get(uid, 0), task_find_fir.get(uid, 0))
+                add_fir = max(task_give_fir.get(uid, 0), task_find_fir.get(uid, 0))
+                if add_all > 0:
+                    q_total[uid] = q_total.get(uid, 0) + add_all
+                if add_fir > 0:
+                    q_fir[uid] = q_fir.get(uid, 0) + add_fir
+
+        for station in (hideout_raw or {}).values():
+            if not isinstance(station, dict):
+                continue
+            for lvl in station.get("levels") or []:
+                if not isinstance(lvl, dict):
+                    continue
+                for req in lvl.get("itemRequirements") or []:
+                    if not isinstance(req, dict):
+                        continue
+                    uid = str(req.get("item") or "")
+                    if not uid or uid in CURRENCY_UIDS:
+                        continue
+                    cnt = max(1, int(req.get("count") or 1))
+                    attrs = req.get("attributes")
+                    is_fir = False
+                    if isinstance(attrs, dict):
+                        is_fir = bool(attrs.get("foundInRaid"))
+                    elif isinstance(attrs, list):
+                        is_fir = any(
+                            isinstance(a, dict)
+                            and a.get("name") == "foundInRaid"
+                            and str(a.get("value", "")).lower() == "true"
+                            for a in attrs
+                        )
+                    h_total[uid] = h_total.get(uid, 0) + cnt
+                    if is_fir:
+                        h_fir[uid] = h_fir.get(uid, 0) + cnt
+
+        all_uids = set(q_total) | set(q_fir) | set(h_total) | set(h_fir)
+        return {
+            uid: (
+                q_fir.get(uid, 0),
+                q_total.get(uid, 0),
+                h_fir.get(uid, 0),
+                h_total.get(uid, 0),
+            )
+            for uid in all_uids
+        }
 
     @staticmethod
     def _extract_weapon_mod_graph(

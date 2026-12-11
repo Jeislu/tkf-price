@@ -47,6 +47,10 @@ class ItemRecord:
     updated_at: str = ""
     background_color: str = ""
     last_offer_count: int = -1
+    quest_fir_count: int = 0
+    quest_total_count: int = 0
+    hideout_fir_count: int = 0
+    hideout_total_count: int = 0
 
 
 @dataclass(slots=True)
@@ -132,3 +136,23 @@ class OverlayTag:
     anchor: str = "bottom_left"  # "bottom_left" | "top"（堆叠物品在格子头顶展示）
     is_weapon_base_estimate: bool = False  # 整枪未展开配件检视时标记为 ">基础价格" 下界估算
     detail_text: str = ""  # 武器检视窗完整改配估价明细副标题（普通格为空）
+    slots: int = 1  # 实际占格数（cols * rows）
+    per_slot_price: int = 0  # 单格价值（total_price / slots）
+    need_quest: bool = False  # 是否显示任务所需「任」角标
+    need_hideout: bool = False  # 是否显示藏身处所需「藏」角标
+
+
+@dataclass(slots=True)
+class RegionValueSummary:
+    """单个容器/背包/仓库检测区域的已识别物品总价汇总条。"""
+
+    x: int
+    y: int
+    w: int
+    h: int
+    total_price: int
+    item_count: int
+    total_slots: int = 0
+    avg_per_slot: int = 0
+    tier: ValueTier = ValueTier.WHITE
+    label: str = ""

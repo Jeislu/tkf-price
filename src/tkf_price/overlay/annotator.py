@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from tkf_price.config import DisplayConfig
-from tkf_price.models import OverlayTag, PriceSource, ValueTier
+from tkf_price.models import OverlayTag, PriceSource, RegionValueSummary, ValueTier
 
 _FONT_CANDIDATES = [
     # macOS 常见中文字体
@@ -57,8 +57,9 @@ def render_tags_on_bgr(
     display_cfg: DisplayConfig,
     cell_px: float = 63.0,
     debug_boxes: bool = False,
+    region_summaries: list[RegionValueSummary] | None = None,
 ) -> np.ndarray:
-    """将价签直接渲染到 BGR 截图副本上（无需 GUI 事件循环）。"""
+    """将价签、任务/藏身处微角标与区域总价汇总条直接渲染到 BGR 截图副本上（无需 GUI 事件循环）。"""
     rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
     base = Image.fromarray(rgb).convert("RGBA")
     layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
@@ -69,7 +70,12 @@ def render_tags_on_bgr(
     flea_fg = _hex_to_rgba(display_cfg.colors.badge_flea_fg, 255)
     trader_bg = _hex_to_rgba(display_cfg.colors.badge_trader_bg, 235)
     trader_fg = _hex_to_rgba(display_cfg.colors.badge_trader_fg, 255)
+    quest_bg = _hex_to_rgba(display_cfg.colors.badge_quest_bg, 235)
+    quest_fg = _hex_to_rgba(display_cfg.colors.badge_quest_fg, 255)
+    hideout_bg = _hex_to_rgba(display_cfg.colors.badge_hideout_bg, 235)
+    hideout_fg = _hex_to_rgba(display_cfg.colors.badge_hideout_fg, 255)
     low_fg = _hex_to_rgba(display_cfg.colors.low_confidence, 230)
+    req_font = _load_cjk_font(max(8, int(round(9.0 * scale))))
 
     for tag in tags:
         if debug_boxes:
@@ -218,6 +224,65 @@ def render_tags_on_bgr(
                 f"{tag.item_name[:8]}({tag.confidence:.2f})",
                 font=dbg_font,
                 fill=(167, 243, 208, 235),
+            )
+
+        if (tag.need_quest or tag.need_hideout) and not debug_boxes:
+            req_items: list[tuple[str, tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+            if tag.need_quest and display_cfg.badges.quest:
+                req_items.append((display_cfg.badges.quest, quest_bg, quest_fg))
+            if tag.need_hideout and display_cfg.badges.hideout:
+                req_items.append((display_cfg.badges.hideout, hideout_bg, hideout_fg))
+            if req_items:
+                rx = tag.x + 2
+                ry = (py + pill_h + 2) if tag.anchor == "top" else (tag.y + 2)
+                rgap = max(2, int(round(2 * scale)))
+                for r_txt, r_bg, r_fg in req_items:
+                    rb = draw.textbbox((0, 0), r_txt, font=req_font)
+                    rw = (rb[2] - rb[0]) + max(4, int(round(4.5 * scale)))
+                    rh = (rb[3] - rb[1]) + max(3, int(round(3.5 * scale)))
+                    draw.rounded_rectangle(
+                        [rx, ry, rx + rw, ry + rh],
+                        radius=max(2, int(round(2.5 * scale))),
+                        fill=r_bg,
+                        outline=(r_fg[0], r_fg[1], r_fg[2], 140),
+                        width=1,
+                    )
+                    draw.text(
+                        (rx + (rw - (rb[2] - rb[0])) // 2 - rb[0], ry + (rh - (rb[3] - rb[1])) // 2 - rb[1]),
+                        r_txt,
+                        font=req_font,
+                        fill=r_fg,
+                    )
+                    rx += rw + rgap
+
+    if region_summaries and display_cfg.show_region_totals:
+        sum_font = _load_cjk_font(max(10, int(round(10.5 * scale))))
+        spad_x = max(5, int(round(6.5 * scale)))
+        spad_y = max(2, int(round(2.5 * scale)))
+        for summary in region_summaries:
+            if not summary.label:
+                continue
+            sb = draw.textbbox((0, 0), summary.label, font=sum_font)
+            sw = (sb[2] - sb[0]) + spad_x * 2
+            sh = (sb[3] - sb[1]) + spad_y * 2 + 2
+            sx = max(4, summary.x)
+            sy = summary.y - sh - max(2, int(round(3 * scale)))
+            if sy < 4:
+                sx = max(4, summary.x + summary.w - sw - 2)
+                sy = max(4, summary.y + 2)
+            accent = _tier_rgba(summary.tier, display_cfg, 255)
+            draw.rounded_rectangle(
+                [sx, sy, sx + sw, sy + sh],
+                radius=max(3, int(round(4 * scale))),
+                fill=(10, 14, 20, 224),
+                outline=(accent[0], accent[1], accent[2], 190),
+                width=1,
+            )
+            draw.text(
+                (sx + spad_x - sb[0], sy + (sh - (sb[3] - sb[1])) // 2 - sb[1]),
+                summary.label,
+                font=sum_font,
+                fill=accent,
             )
 
     out_rgb = Image.alpha_composite(base, layer).convert("RGB")

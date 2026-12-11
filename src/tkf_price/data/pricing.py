@@ -5,7 +5,13 @@ from __future__ import annotations
 import math
 
 from tkf_price.config import DisplayConfig, TierConfig
-from tkf_price.models import OverlayTag, PriceSource, RecognitionResult, ValueTier
+from tkf_price.models import (
+    OverlayTag,
+    PriceSource,
+    RecognitionResult,
+    RegionValueSummary,
+    ValueTier,
+)
 
 
 def format_price_zh(price: int) -> str:
@@ -183,6 +189,28 @@ def build_overlay_tag(
     else:
         unit_price = max(0, int(item.best_price))
         total_price = unit_price * qty
+
+    slots = max(1, int(cell.cols) * int(cell.rows)) if (cell.cols > 0 and cell.rows > 0) else max(
+        1, int(item.slots)
+    )
+    per_slot_price = int(round(total_price / float(slots))) if total_price > 0 else 0
+    need_quest = bool(
+        display_cfg.show_quest_badge
+        and (
+            (item.quest_fir_count > 0)
+            if display_cfg.quest_fir_only
+            else (item.quest_total_count > 0)
+        )
+    )
+    need_hideout = bool(
+        display_cfg.show_hideout_badge
+        and (
+            (item.hideout_fir_count > 0)
+            if display_cfg.hideout_fir_only
+            else (item.hideout_total_count > 0)
+        )
+    )
+
     if total_price < display_cfg.min_display_price:
         if (
             total_price <= 0
@@ -207,13 +235,23 @@ def build_overlay_tag(
                 unit_price=0,
                 anchor="bottom_left",
                 detail_text=result.detail_text,
+                slots=slots,
+                per_slot_price=0,
+                need_quest=need_quest,
+                need_hideout=need_hideout,
             )
         return None
 
     # 堆叠物品（子弹/现金等）仅显示紧凑单价并统一放左下角（绝不遮挡右上角名称与右下角原生数量），
-    # 颜色稀有度仍按整组总价（单价 × 数量）划分以体现整堆真实价值。
-    display_value = unit_price if (item.stack_max_size > 1 and qty > 1) else total_price
-    price_text = format_price_zh(display_value)
+    # 颜色稀有度仍按整组总价（或单格价值）划分以体现整堆真实价值。
+    is_stacked_multi = item.stack_max_size > 1 and qty > 1
+    is_per_slot_mode = (display_cfg.price_display_mode or "total").strip().lower() == "per_slot"
+    is_inspect_special = result.matched_via in ("inspect_weapon", "inspect_item")
+    if is_per_slot_mode and (not is_inspect_special) and slots > 1:
+        price_text = f"{format_price_zh(per_slot_price)}/格"
+    else:
+        display_value = unit_price if is_stacked_multi else total_price
+        price_text = format_price_zh(display_value)
     anchor = "bottom_left"
 
     # 整枪/枪械预设（占格 >= 2）在背包全屏扫描阶段无法确认全部改装配件，统一以 ">基础价格" 标示保底价值；
@@ -266,6 +304,8 @@ def build_overlay_tag(
     if result.is_low_confidence and display_cfg.show_low_confidence_hint:
         price_text = f"?{price_text}"
 
+    tier_basis = per_slot_price if (display_cfg.tier_by_per_slot and not is_inspect_special) else total_price
+
     return OverlayTag(
         x=cell.x,
         y=cell.y,
@@ -273,7 +313,7 @@ def build_overlay_tag(
         h=cell.h,
         price=total_price,
         price_text=price_text,
-        tier=classify_tier(total_price, display_cfg.tiers),
+        tier=classify_tier(tier_basis, display_cfg.tiers),
         source=item.best_source,
         badge_text=badge_for_source(item.best_source, display_cfg),
         is_low_confidence=result.is_low_confidence,
@@ -285,4 +325,89 @@ def build_overlay_tag(
         anchor=anchor,
         is_weapon_base_estimate=is_weapon_base_estimate,
         detail_text=result.detail_text,
+        slots=slots,
+        per_slot_price=per_slot_price,
+        need_quest=need_quest,
+        need_hideout=need_hideout,
     )
+
+
+def compute_region_summaries(
+    tags: list[OverlayTag],
+    regions: list[tuple[int, int, int, int, int, int]],
+    display_cfg: DisplayConfig,
+    *,
+    min_items: int = 2,
+) -> list[RegionValueSummary]:
+    """按已检测到的背包/容器/仓库网格区域汇总高置信识别物品总价与平均格价（零视觉开销）。"""
+    if (not display_cfg.show_region_totals) or (not tags) or (not regions):
+        return []
+
+    # 过滤单品/武器检视卡片，避免浮在网格上的检视窗被重复计入底层容器总价
+    grid_tags = [
+        t
+        for t in tags
+        if t.price > 0
+        and (not t.is_low_confidence)
+        and t.matched_via not in ("inspect_weapon", "inspect_mod", "inspect_item")
+    ]
+    if len(grid_tags) < min_items:
+        return []
+
+    # 按面积升序排列，保证顶层小弹窗（如打开的背包/箱子）优先归属内部物品而不漏计到底层仓库
+    indexed_regions = [
+        (idx, rx, ry, rw, rh, max(1, rw * rh))
+        for idx, (rx, ry, rw, rh, _rc, _rr) in enumerate(regions)
+        if rw > 0 and rh > 0
+    ]
+    indexed_regions.sort(key=lambda item: item[5])
+
+    bucket_total: dict[int, int] = {}
+    bucket_count: dict[int, int] = {}
+    bucket_slots: dict[int, int] = {}
+    bucket_rect: dict[int, tuple[int, int, int, int]] = {}
+    pad = 6
+
+    for tag in grid_tags:
+        cx = tag.x + tag.w * 0.5
+        cy = tag.y + tag.h * 0.5
+        for idx, rx, ry, rw, rh, _area in indexed_regions:
+            if (rx - pad) <= cx <= (rx + rw + pad) and (ry - pad) <= cy <= (ry + rh + pad):
+                bucket_total[idx] = bucket_total.get(idx, 0) + int(tag.price)
+                bucket_count[idx] = bucket_count.get(idx, 0) + 1
+                bucket_slots[idx] = bucket_slots.get(idx, 0) + max(1, int(tag.slots))
+                bucket_rect[idx] = (rx, ry, rw, rh)
+                break
+
+    is_per_slot = (display_cfg.price_display_mode or "total").strip().lower() == "per_slot"
+    summaries: list[RegionValueSummary] = []
+    for idx in sorted(bucket_count.keys()):
+        cnt = bucket_count[idx]
+        total = bucket_total[idx]
+        if cnt < min_items or total <= 0:
+            continue
+        rx, ry, rw, rh = bucket_rect[idx]
+        slots_sum = max(1, bucket_slots[idx])
+        avg_slot = int(round(total / float(slots_sum)))
+        tier = classify_tier(avg_slot if display_cfg.tier_by_per_slot else total, display_cfg.tiers)
+        total_txt = format_price_zh(total)
+        if is_per_slot:
+            label = f"总计 {total_txt} · {cnt}件 · 均{format_price_zh(avg_slot)}/格"
+        else:
+            label = f"总计 {total_txt} · {cnt}件"
+        summaries.append(
+            RegionValueSummary(
+                x=rx,
+                y=ry,
+                w=rw,
+                h=rh,
+                total_price=total,
+                item_count=cnt,
+                total_slots=slots_sum,
+                avg_per_slot=avg_slot,
+                tier=tier,
+                label=label,
+            )
+        )
+    summaries.sort(key=lambda s: (s.x, s.y))
+    return summaries

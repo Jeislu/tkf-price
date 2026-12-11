@@ -87,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             (not db.has_bilingual_names())
             or (not db.has_weapon_mod_graph())
             or (not db.has_unpacked_ammo_boxes(mode))
+            or (not db.has_item_requirements(mode))
         )
         if (
             not args.force

@@ -20,7 +20,7 @@ from PySide6.QtWidgets import QWidget
 
 from tkf_price.capture.base import WindowRect
 from tkf_price.config import DisplayConfig
-from tkf_price.models import OverlayTag, PriceSource, ValueTier
+from tkf_price.models import OverlayTag, PriceSource, RegionValueSummary, ValueTier
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +62,15 @@ def paint_overlay_tags(
     flea_fg = _parse_color(display_cfg.colors.badge_flea_fg)
     trader_bg = _parse_color(display_cfg.colors.badge_trader_bg)
     trader_fg = _parse_color(display_cfg.colors.badge_trader_fg)
+    quest_bg = _parse_color(display_cfg.colors.badge_quest_bg)
+    quest_fg = _parse_color(display_cfg.colors.badge_quest_fg)
+    hideout_bg = _parse_color(display_cfg.colors.badge_hideout_bg)
+    hideout_fg = _parse_color(display_cfg.colors.badge_hideout_fg)
+
+    req_font = QFont("Microsoft YaHei UI" if sys.platform == "win32" else "PingFang SC")
+    req_font.setPixelSize(max(8, int(round(8.8 * scale))))
+    req_font.setBold(True)
+    fm_req = QFontMetricsF(req_font)
 
     font_family = "Microsoft YaHei UI" if sys.platform == "win32" else "PingFang SC"
 
@@ -217,6 +226,85 @@ def paint_overlay_tags(
             info = f"{tag.item_name[:8]} ({tag.matched_via}:{tag.confidence:.2f})"
             painter.drawText(QPointF(tag.x + 2, tag.y + 11 * scale), info)
 
+        # 左上角超紧凑任务「任」/ 藏身处「藏」需求微角标（绝不侵占右上角简称与右下角耐久/数量）
+        if (tag.need_quest or tag.need_hideout) and not debug_boxes:
+            req_items: list[tuple[str, QColor, QColor]] = []
+            if tag.need_quest and display_cfg.badges.quest:
+                req_items.append((display_cfg.badges.quest, quest_bg, quest_fg))
+            if tag.need_hideout and display_cfg.badges.hideout:
+                req_items.append((display_cfg.badges.hideout, hideout_bg, hideout_fg))
+            if req_items:
+                req_x = float(tag.x + 2)
+                req_y = float(py + pill_h + 2) if tag.anchor == "top" else float(tag.y + 2)
+                req_h = fm_req.height() + 2.0 * scale
+                req_gap = 2.0 * scale
+                for r_txt, r_bg, r_fg in req_items:
+                    r_w = fm_req.horizontalAdvance(r_txt) + 4.5 * scale
+                    r_rect = QRectF(req_x, req_y, r_w, req_h)
+                    r_path = QPainterPath()
+                    r_path.addRoundedRect(r_rect, 2.5 * scale, 2.5 * scale)
+                    bg_c = QColor(r_bg.red(), r_bg.green(), r_bg.blue(), 235)
+                    painter.fillPath(r_path, bg_c)
+                    border_c = QColor(r_fg.red(), r_fg.green(), r_fg.blue(), 135)
+                    painter.setPen(QPen(border_c, 0.8))
+                    painter.drawPath(r_path)
+                    painter.setFont(req_font)
+                    painter.setPen(r_fg)
+                    painter.drawText(r_rect, Qt.AlignmentFlag.AlignCenter, r_txt)
+                    req_x += r_w + req_gap
+
+
+def paint_region_summaries(
+    painter: QPainter,
+    summaries: list[RegionValueSummary],
+    display_cfg: DisplayConfig,
+    cell_px: float = 63.0,
+) -> None:
+    """在每个检测到的背包/容器/仓库网格区域上方绘制紧凑总价汇总条。"""
+    if not summaries or not display_cfg.show_region_totals:
+        return
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+    scale = max(0.75, min(2.0, cell_px / 63.0))
+    font_family = "Microsoft YaHei UI" if sys.platform == "win32" else "PingFang SC"
+    font = QFont(font_family)
+    font.setPixelSize(max(10, int(round(10.5 * scale))))
+    font.setBold(True)
+    fm = QFontMetricsF(font)
+
+    pad_x = 6.5 * scale
+    pad_y = 2.5 * scale
+    for summary in summaries:
+        if not summary.label:
+            continue
+        tw = fm.horizontalAdvance(summary.label)
+        th = fm.height()
+        pw = tw + pad_x * 2
+        ph = th + pad_y * 2
+
+        px = max(4.0, float(summary.x))
+        py = float(summary.y) - ph - 3.0 * scale
+        if py < 4.0:
+            # 区域紧贴画面顶边时，贴区域右上角内侧展示以避免裁切且避开左上角格角标
+            px = max(4.0, float(summary.x + summary.w) - pw - 2.0)
+            py = max(4.0, float(summary.y) + 2.0)
+
+        rect = QRectF(px, py, pw, ph)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 4.0 * scale, 4.0 * scale)
+        painter.fillPath(path, QColor(10, 14, 20, 224))
+
+        accent = tier_qcolor(summary.tier, display_cfg)
+        border = QColor(accent.red(), accent.green(), accent.blue(), 190)
+        painter.setPen(QPen(border, 1.0))
+        painter.drawPath(path)
+
+        painter.setFont(font)
+        painter.setPen(accent)
+        baseline_y = py + (ph - th) / 2.0 + fm.ascent()
+        painter.drawText(QPointF(px + pad_x, baseline_y), summary.label)
+
 
 class PriceOverlayWindow(QWidget):
     """Windows 实机无焦点全穿透透明悬浮窗。"""
@@ -225,6 +313,7 @@ class PriceOverlayWindow(QWidget):
         super().__init__()
         self.display_cfg = display_cfg
         self._tags: list[OverlayTag] = []
+        self._region_summaries: list[RegionValueSummary] = []
         self._cell_px: float = 63.0
         self._status_text: str = ""
         self.debug_boxes: bool = False
@@ -367,14 +456,21 @@ class PriceOverlayWindow(QWidget):
             self.show()
             self._apply_win32_clickthrough()
 
-    def set_tags(self, tags: list[OverlayTag], cell_px: float = 63.0) -> None:
+    def set_tags(
+        self,
+        tags: list[OverlayTag],
+        cell_px: float = 63.0,
+        region_summaries: list[RegionValueSummary] | None = None,
+    ) -> None:
         self._tags = tags
+        self._region_summaries = list(region_summaries) if region_summaries else []
         self._cell_px = cell_px
         self.update()
 
     def clear_tags(self) -> None:
-        if self._tags:
+        if self._tags or self._region_summaries:
             self._tags = []
+            self._region_summaries = []
             self.update()
 
     def set_status_banner(self, text: str | None) -> None:
@@ -413,7 +509,7 @@ class PriceOverlayWindow(QWidget):
         painter.drawText(QPointF(bx + pad_x, baseline_y), self._status_text)
 
     def paintEvent(self, event) -> None:
-        if not self._tags and not self._status_text:
+        if not self._tags and not self._region_summaries and not self._status_text:
             return
         painter = QPainter(self)
         # OverlayTag 坐标与 cell_px 均以抓帧物理像素为单位；按 1/dpr 反向缩放，确保与游戏画面 1:1 像素对齐
@@ -427,6 +523,13 @@ class PriceOverlayWindow(QWidget):
                 display_cfg=self.display_cfg,
                 cell_px=self._cell_px,
                 debug_boxes=self.debug_boxes,
+            )
+        if self._region_summaries:
+            paint_region_summaries(
+                painter=painter,
+                summaries=self._region_summaries,
+                display_cfg=self.display_cfg,
+                cell_px=self._cell_px,
             )
         if self._status_text:
             phys_w = float(self.width()) * (dpr if dpr > 0.0 else 1.0)

@@ -15,7 +15,7 @@ from tkf_price.config import AppConfig, load_config
 from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
 from tkf_price.data.icon_index import IconIndex
 from tkf_price.data.price_db import PriceDatabase
-from tkf_price.models import OverlayTag
+from tkf_price.models import OverlayTag, RegionValueSummary
 from tkf_price.overlay.annotator import render_tags_on_bgr
 from tkf_price.vision.ocr_engine import OcrEngine
 from tkf_price.vision.pipeline import HybridVisionPipeline
@@ -34,12 +34,13 @@ def _launch_gui_preview(
     cfg: AppConfig,
     cell_px: float,
     debug_boxes: bool,
+    region_summaries: list[RegionValueSummary] | None = None,
 ) -> None:
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage, QPainter, QPixmap
     from PySide6.QtWidgets import QApplication, QWidget
 
-    from tkf_price.overlay.renderer import paint_overlay_tags
+    from tkf_price.overlay.renderer import paint_overlay_tags, paint_region_summaries
 
     class PreviewWindow(QWidget):
         def __init__(self) -> None:
@@ -71,6 +72,13 @@ def _launch_gui_preview(
                 cell_px=cell_px,
                 debug_boxes=debug_boxes,
             )
+            if region_summaries:
+                paint_region_summaries(
+                    painter=painter,
+                    summaries=region_summaries,
+                    display_cfg=cfg.display,
+                    cell_px=cell_px,
+                )
             painter.end()
 
     app = QApplication(sys.argv)
@@ -162,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg.display,
             cell_px=out.cell_px,
             debug_boxes=args.debug,
+            region_summaries=out.region_summaries,
         )
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -171,7 +180,14 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("已输出标注截图: %s", out_path)
 
     if args.gui:
-        _launch_gui_preview(grab.frame_bgr, out.tags, cfg, out.cell_px, args.debug)
+        _launch_gui_preview(
+            grab.frame_bgr,
+            out.tags,
+            cfg,
+            out.cell_px,
+            args.debug,
+            region_summaries=out.region_summaries,
+        )
 
     return 0
 
