@@ -804,6 +804,7 @@ class TarkovPriceApp(QObject):
             cfg.maps,
             state_file=data_dir / "ui_state.json",
             on_maps_dir_changed=self._on_map_viewer_dir_changed,
+            cache_dir=data_dir / "maps_cache" / "tactical",
         )
         self.assistant_window = BattleAssistantWindow(
             cfg,
@@ -1584,6 +1585,7 @@ def _run_runtime_self_check() -> int:
     import rapidfuzz  # noqa: F401
     import rapidocr  # noqa: F401
     from PySide6.QtCore import Qt  # noqa: F401
+    from PySide6.QtSvg import QSvgRenderer  # noqa: F401
 
     if sys.platform == "win32":
         import dxcam  # noqa: F401

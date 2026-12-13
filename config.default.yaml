@@ -134,14 +134,22 @@ maps:
   hotkey: "F4"
   # 高清中文地图根目录（相对运行目录或绝对路径）
   maps_dir: "maps"
-  # 悬浮地图默认透明度（0.30 ~ 1.00）
-  opacity: 0.92
+  # 悬浮地图默认透明度（0.35 ~ 1.00）
+  opacity: 0.94
   # 防截屏干扰保护（Win10 2004+ 启用 WDA_EXCLUDEFROMCAPTURE，开地图按 F2 扫描也不会扫到地图）
   exclude_from_capture: true
   # 局内 PrtScr 官方截屏坐标定位目录（留空自动定位 我的文档\Escape from Tarkov\Screenshots）
   screenshots_dir: ""
   # 解析坐标后是否自动清理对应 PrtScr 截图（默认 false，不自动删图）
   auto_clean_screenshots: false
+  # 默认优先使用高颜值 2D 卫星/矢量战术图（tarkov.dev 开源底图，零校准开箱自动定位，可一键切 3D/物资图）
+  prefer_tactical_2d: true
+  # 是否默认自动监听官方 PrtScr 截屏坐标（按 PrtScr 直接标位与绘制视野扇形）
+  auto_track_screenshots: true
+  # 是否通过只读监听游戏官方纯文本日志实现「进局自动切换地图」（零读内存、零注入）
+  auto_switch_from_logs: true
+  # 可选自定义游戏 Logs 目录（留空自动从注册表与常见安装路径探测）
+  logs_dir: ""
 
 assistant:
   # 是否启用快捷键悬浮战局助手窗（离线极速查价 + 跳蚤扣税净赚对比 + 愿望单管理 + 本局 F2 扫描记录）

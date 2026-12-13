@@ -495,6 +495,12 @@ class SettingsDialog(QDialog):
         self._auto_clean_ss_cb = QCheckBox("解析完 PrtScr 局内坐标后自动清理该临时截图（防占空间）", map_box)
         map_form.addRow("", self._auto_clean_ss_cb)
 
+        self._prefer_tactical_2d_cb = QCheckBox("默认打开高颜值 2D 卫星/矢量战术图（免校准、带中文撤离点图层）", map_box)
+        map_form.addRow("", self._prefer_tactical_2d_cb)
+
+        self._auto_switch_logs_cb = QCheckBox("只读监听游戏官方纯文本日志，实现进局自动切换地图", map_box)
+        map_form.addRow("", self._auto_switch_logs_cb)
+
         self._map_opacity_slider = QSlider(Qt.Orientation.Horizontal, map_box)
         self._map_opacity_slider.setRange(30, 100)
         self._map_opacity_lbl = QLabel("92%", map_box)
@@ -595,6 +601,8 @@ class SettingsDialog(QDialog):
         self._maps_dir_edit.setText(cfg.maps.maps_dir or "maps")
         self._ss_dir_edit.setText(cfg.maps.screenshots_dir or "")
         self._auto_clean_ss_cb.setChecked(bool(cfg.maps.auto_clean_screenshots))
+        self._prefer_tactical_2d_cb.setChecked(bool(cfg.maps.prefer_tactical_2d))
+        self._auto_switch_logs_cb.setChecked(bool(cfg.maps.auto_switch_from_logs))
         op_pct = int(round(max(0.30, min(1.0, float(cfg.maps.opacity))) * 100))
         self._map_opacity_slider.setValue(op_pct)
         self._map_opacity_lbl.setText(f"{op_pct}%")
@@ -657,6 +665,8 @@ class SettingsDialog(QDialog):
         cfg.maps.maps_dir = self._maps_dir_edit.text().strip() or "maps"
         cfg.maps.screenshots_dir = self._ss_dir_edit.text().strip()
         cfg.maps.auto_clean_screenshots = bool(self._auto_clean_ss_cb.isChecked())
+        cfg.maps.prefer_tactical_2d = bool(self._prefer_tactical_2d_cb.isChecked())
+        cfg.maps.auto_switch_from_logs = bool(self._auto_switch_logs_cb.isChecked())
         cfg.maps.opacity = round(self._map_opacity_slider.value() / 100.0, 2)
         cfg.maps.exclude_from_capture = bool(self._map_excl_cb.isChecked())
 

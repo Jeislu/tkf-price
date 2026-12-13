@@ -49,7 +49,7 @@ class TacticalMarker:
 
 MARKER_STYLES: dict[str, tuple[str, str, str]] = {
     "self": ("当前位置", "#22C55E", "●"),
-    "extract": ("撤离点", "#38BDF8", "⚑"),
+    "extract": ("撤离点", "#38BDF8", "◆"),
     "quest": ("任务目标", "#FACC15", "★"),
     "danger": ("危险/BOSS", "#EF4444", "▲"),
 }
@@ -190,6 +190,98 @@ class MapCalibration:
             return None
 
 
+@dataclass(frozen=True, slots=True)
+class MapHomographyCalibration:
+    """四点透视单应性校准（专为 3D 斜视角社区地图设计，消除近大远小与轴向斜切畸变）。"""
+
+    world_pts: tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]
+    uv_pts: tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]
+    aspect: float = 1.0
+
+    def _matrix(self):
+        import cv2
+        import numpy as np
+
+        src = np.array([[p[0], -p[1]] for p in self.world_pts], dtype=np.float32)
+        dst = np.array([[p[0], p[1]] for p in self.uv_pts], dtype=np.float32)
+        mat = cv2.getPerspectiveTransform(src, dst)
+        if not np.all(np.isfinite(mat)):
+            return None
+        return mat
+
+    def is_valid(self) -> bool:
+        try:
+            mat = self._matrix()
+            if mat is None:
+                return False
+            # 确认 4 点映射回自身误差极小，排除共线退化点
+            for (wx, wz), (eu, ev) in zip(self.world_pts, self.uv_pts, strict=True):
+                uv = self.world_to_uv(wx, wz)
+                if uv is None or math.hypot(uv[0] - eu, uv[1] - ev) > 0.02:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def world_to_uv(self, world_x: float, world_z: float) -> tuple[float, float] | None:
+        try:
+            mat = self._matrix()
+            if mat is None:
+                return None
+            wx, wy = float(world_x), -float(world_z)
+            denom = float(mat[2, 0] * wx + mat[2, 1] * wy + mat[2, 2])
+            if abs(denom) < 1e-8:
+                return None
+            u = float(mat[0, 0] * wx + mat[0, 1] * wy + mat[0, 2]) / denom
+            v = float(mat[1, 0] * wx + mat[1, 1] * wy + mat[1, 2]) / denom
+            if not (math.isfinite(u) and math.isfinite(v)):
+                return None
+            return u, v
+        except Exception:
+            return None
+
+    def map_heading_deg(self, world_yaw_deg: float, *, at_world: tuple[float, float] | None = None) -> float:
+        """基于单应性局部微步导数估算 3D 透视图中当前位置的朝向角。"""
+        base = at_world if at_world is not None else self.world_pts[0]
+        p0 = self.world_to_uv(base[0], base[1])
+        rad = math.radians(world_yaw_deg)
+        p1 = self.world_to_uv(base[0] + math.sin(rad) * 5.0, base[1] + math.cos(rad) * 5.0)
+        if p0 is None or p1 is None:
+            return world_yaw_deg % 360.0
+        asp = self.aspect if (math.isfinite(self.aspect) and self.aspect > 1e-4) else 1.0
+        dx = (p1[0] - p0[0]) * asp
+        dy = p1[1] - p0[1]
+        if math.hypot(dx, dy) < 1e-8:
+            return world_yaw_deg % 360.0
+        return math.degrees(math.atan2(dx, -dy)) % 360.0
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": "homography4",
+            "world_pts": [list(p) for p in self.world_pts],
+            "uv_pts": [list(p) for p in self.uv_pts],
+            "aspect": float(self.aspect),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> MapHomographyCalibration | None:
+        try:
+            if raw.get("kind") != "homography4":
+                return None
+            wpts = tuple((float(p[0]), float(p[1])) for p in raw["world_pts"])
+            upts = tuple((float(p[0]), float(p[1])) for p in raw["uv_pts"])
+            if len(wpts) != 4 or len(upts) != 4:
+                return None
+            cal = cls(
+                world_pts=wpts,  # type: ignore[arg-type]
+                uv_pts=upts,  # type: ignore[arg-type]
+                aspect=float(raw.get("aspect", 1.0)),
+            )
+            return cal if cal.is_valid() else None
+        except Exception:
+            return None
+
+
 def default_eft_screenshots_dir() -> Path:
     """返回 Windows 默认的《逃离塔科夫》官方截屏输出目录（自动兼容文档目录重定向与 OneDrive）。"""
     from tkf_price.config import resolve_documents_dir
@@ -213,7 +305,7 @@ MAP_EXTRACTS_ZH: dict[str, MapExtractGuide] = {
         map_name="中心区 (Ground Zero)",
         pmc_always=("纳卡尼地下室楼梯", "艾美莉亚检查点"),
         pmc_conditional=(
-            "警车撤离（需 5000₽ 卢布）",
+            "警车撤离（需 5000 卢布）",
             "米拉大街（需发射绿色信号弹）",
             "合作撤离：Scav 检查站（PMC+Scav）",
         ),
@@ -235,7 +327,7 @@ MAP_EXTRACTS_ZH: dict[str, MapExtractGuide] = {
         map_name="海关 (Customs)",
         pmc_always=("ZB-1011（东侧常驻）", "十字路口 / 拖车停车场（西侧常驻）"),
         pmc_conditional=(
-            "宿舍车撤（需 5000₽，有车才亮）",
+            "宿舍车撤（需 5000 卢布，有车才亮）",
             "ZB-1012（亮灯可撤）",
             "旧加油站（冒绿烟可撤）",
             "走私者的小船（有篝火可撤）",
@@ -248,7 +340,7 @@ MAP_EXTRACTS_ZH: dict[str, MapExtractGuide] = {
         map_name="森林 (Woods)",
         pmc_always=("边陲（东侧常驻）", "UN 路障（东侧）", "郊区（西侧常驻）"),
         pmc_conditional=(
-            "桥头车撤（需 5000₽，东北角）",
+            "桥头车撤（需 5000 卢布，东北角）",
             "北部 UN 路障 / RUAF 路障",
             "ZB-014（需 ZB-014 钥匙且冒绿烟）",
             "ZB-016（冒绿烟可撤）",
@@ -264,7 +356,7 @@ MAP_EXTRACTS_ZH: dict[str, MapExtractGuide] = {
             "码头小船（无明显灯标，走到底看倒计时）",
             "铁路桥（东北）",
             "攀登者小径（需红叛军冰镐 + 伞绳 + 不穿护甲）",
-            "北部围墙车撤（需 5000₽）",
+            "北部围墙车撤（需 5000 卢布）",
         ),
         scav_extracts=("通往灯塔之路", "毁坏的公路", "灯塔", "行政地下室", "海关旧路"),
         tips="疗养院东/西楼为核心红卡与钥匙房区；注意萨尼塔男团在别墅、码头与疗养院刷新。",
@@ -273,7 +365,7 @@ MAP_EXTRACTS_ZH: dict[str, MapExtractGuide] = {
         map_name="立交桥 (Interchange)",
         pmc_always=("铁路撤离点（西北）", "艾美莉亚检查点（东南）"),
         pmc_conditional=(
-            "发电站车撤（需 5000₽，东北角）",
+            "发电站车撤（需 5000 卢布，东北角）",
             "安全屋撤离（需刷 11SR 钥匙卡 + 发电站拉闸）",
             "无背包孔洞（中部围墙，丢背包可撤）",
             "Scav 营地（PMC+Scav 合作）",
@@ -299,7 +391,7 @@ MAP_EXTRACTS_ZH: dict[str, MapExtractGuide] = {
         map_name="灯塔 (Lighthouse)",
         pmc_always=("南部公路（最南常驻）", "北部检查站（最北）", "通往海岸线之路（东北）"),
         pmc_conditional=(
-            "北部公路车撤（需 5000₽，污水处理厂外）",
+            "北部公路车撤（需 5000 卢布，污水处理厂外）",
             "山间小道（需红叛军冰镐 + 伞绳 + 不穿甲）",
             "侧面隧道（PMC+Scav 合作）",
         ),
@@ -324,7 +416,7 @@ MAP_EXTRACTS_ZH: dict[str, MapExtractGuide] = {
         map_name="塔科夫街区 (Streets of Tarkov)",
         pmc_always=("受损的房屋", "崩溃的起重机", "庭院（冒绿烟）", "下水道河"),
         pmc_conditional=(
-            "普里莫斯基大道出租车（需 5000₽）",
+            "普里莫斯基大道出租车（需 5000 卢布）",
             "克里莫夫大街（需绿色信号弹防狙击手！）",
             "疏散区 / 电影院地下室",
             "松木酒店合作撤离（PMC+Scav）",

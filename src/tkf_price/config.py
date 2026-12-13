@@ -200,12 +200,20 @@ class MapConfig:
     enabled: bool = True
     hotkey: str = "F4"
     maps_dir: str = "maps"
-    opacity: float = 0.92
+    opacity: float = 0.94
     exclude_from_capture: bool = True
-    # 局内 PrtScr 截屏坐标定位目录（留空自动探测 Documents/Escape from Tarkov/Screenshots）
+    # 局内 PrtScr 截屏坐标定位目录（留空自动探测 我的文档/Escape from Tarkov/Screenshots）
     screenshots_dir: str = ""
     # 解析完 PrtScr 坐标后是否自动删除该临时截图防占空间（默认 false，不删除用户任何截图）
     auto_clean_screenshots: bool = False
+    # 默认优先开启高颜值 2D 战术交互地图（tarkov.dev 卫星/矢量底图，零校准开箱自动定位，可一键切 3D/物资图）
+    prefer_tactical_2d: bool = True
+    # 是否默认自动监听官方 PrtScr 截屏坐标（2D 战术模式下无需手动点定位/校准，按 PrtScr 直接标位）
+    auto_track_screenshots: bool = True
+    # 是否通过只读监听官方纯文本日志实现「进局自动切地图」（零读内存、零注入）
+    auto_switch_from_logs: bool = True
+    # 选配自定义游戏 Logs 目录（留空自动从注册表/默认安装路径探测）
+    logs_dir: str = ""
 
     def resolved_maps_dir(self, base_dir: Path | None = None) -> Path:
         p = Path(self.maps_dir)
