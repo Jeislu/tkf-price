@@ -1573,7 +1573,7 @@ class HybridVisionPipeline:
                     rec.stack_count = stk_val
         stage_ms["stack"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
-        # Wave 2：高吞吐自适应分块拼图 DBNet det+rec（充裕时 12 格，余量收紧时阶梯缩块至 8/4 并在 780ms 截断，严守 <3s SLA 与 CTC/Lab 尾预算）
+        # DBNet 的拼图形状会影响文字框。固定每批的分组，时间不足就停止追加整批。
         t_stage = time.perf_counter()
         need_wave2.sort(
             key=lambda i: (
@@ -1584,20 +1584,23 @@ class HybridVisionPipeline:
         )
         wave2_processed: set[int] = set()
         need_wave3: list[int] = []
-        w2_chunk_sz = 12
+        batch_reader = getattr(self.ocr, "read_short_names_batch_precise", None)
+        # 保留 260 ms 给后处理，再为一次普通或增强拼图分别预留 260 / 140 ms。
+        # 没有拼图接口的逐格识别仍使用更保守的时间限制。
+        w2_chunk_sz = 12 if batch_reader is not None else 4
+        w2_reserve_ms = 520.0 if batch_reader is not None else 780.0
         if need_wave2 and self.ocr.enabled:
             c_start = 0
             while c_start < len(need_wave2):
                 rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
-                if rem_ms <= 780.0:
+                if rem_ms <= w2_reserve_ms:
                     circuit_breakers["w2_budget_cut"] = len(need_wave2) - c_start
                     break
-                eff_sz = 4 if rem_ms < 1000.0 else (8 if rem_ms < 1350.0 else w2_chunk_sz)
-                chunk_idxs = need_wave2[c_start : c_start + eff_sz]
-                c_start += eff_sz
-                if hasattr(self.ocr, "read_short_names_batch_precise"):
+                chunk_idxs = need_wave2[c_start : c_start + w2_chunk_sz]
+                c_start += w2_chunk_sz
+                if batch_reader is not None:
                     w2_queries = [(valid_cells[i][1], valid_cells[i][0].cols, valid_cells[i][0].rows) for i in chunk_idxs]
-                    w2_texts = self.ocr.read_short_names_batch_precise(w2_queries, enhanced=False, chunk_size=eff_sz)
+                    w2_texts = batch_reader(w2_queries, enhanced=False, chunk_size=w2_chunk_sz)
                 else:
                     w2_texts = [
                         self.ocr.read_short_name_precise(
@@ -1755,21 +1758,22 @@ class HybridVisionPipeline:
             stage_ms.get("stack", 0.0) + (time.perf_counter() - t_stage) * 1000.0, 2
         )
 
-        # Wave 3：自适应分块拼图 CLAHE+锐化增强精读（余量 <= 920ms 硬截断并限块 <= 4 格，彻底杜绝单批 CLAHE 冲破 2.75s 预算！）
+        # Wave 3：只增强仍未识别的文字，继续在每批开始前检查剩余时间。
         t_stage = time.perf_counter()
         if need_wave3 and self.ocr.enabled:
+            w3_chunk_sz = 4 if batch_reader is not None else 2
+            w3_reserve_ms = 400.0 if batch_reader is not None else 920.0
             c_start = 0
             while c_start < len(need_wave3):
                 rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
-                if rem_ms <= 920.0:
+                if rem_ms <= w3_reserve_ms:
                     circuit_breakers["w3_budget_cut"] = len(need_wave3) - c_start
                     break
-                eff_w3_sz = 2 if rem_ms < 1200.0 else 4
-                chunk_idxs = need_wave3[c_start : c_start + eff_w3_sz]
-                c_start += eff_w3_sz
-                if hasattr(self.ocr, "read_short_names_batch_precise"):
+                chunk_idxs = need_wave3[c_start : c_start + w3_chunk_sz]
+                c_start += w3_chunk_sz
+                if batch_reader is not None:
                     w3_queries = [(valid_cells[i][1], valid_cells[i][0].cols, valid_cells[i][0].rows) for i in chunk_idxs]
-                    w3_texts = self.ocr.read_short_names_batch_precise(w3_queries, enhanced=True, chunk_size=eff_w3_sz)
+                    w3_texts = batch_reader(w3_queries, enhanced=True, chunk_size=w3_chunk_sz)
                 else:
                     w3_texts = [
                         self.ocr.read_short_name_enhanced(

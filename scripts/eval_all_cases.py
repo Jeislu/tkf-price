@@ -467,13 +467,18 @@ def main() -> int:
                 for r in out.results
                 if r.item is not None and not r.is_low_confidence and r.stack_count > 1
             )
+            # 价签总数相同也可能换了物品或金额，保留每次实际显示的明细供复核。
+            displayed = [item for item in _dump_items(out) if item["tagged"]]
             run_uids = sorted(
                 (int(item["x"]) // 8, int(item["y"]) // 8, str(item["uid"]))
-                for item in _dump_items(out)
-                if item["tagged"]
+                for item in displayed
             )
             uid_diffs.append(len(set(main_uids).symmetric_difference(set(run_uids))))
-            runs.append({"det": len(out.results), "tag": len(out.tags), "stk_gt1": stk_gt1, "ms": ms})
+            runs.append({
+                "det": len(out.results), "tag": len(out.tags), "stk_gt1": stk_gt1, "ms": ms,
+                "displayed": displayed, "circuit_breakers": dict(out.circuit_breakers),
+                "stage_ms": dict(out.stage_ms),
+            })
         tags_seq = [r["tag"] for r in runs]
         tags_with_main = [main_tag, *tags_seq]
         stk_seq = [r["stk_gt1"] for r in runs]

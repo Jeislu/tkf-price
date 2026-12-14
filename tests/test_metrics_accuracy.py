@@ -292,7 +292,8 @@ def _fake_evaluation(tmp_path, monkeypatch, *, e2e_visible=False, change_second_
             # E2E call 1 warms up, call 2 is the main frame, calls 3–5 repeat it.
             uid = "display-b" if change_second_repeat and self.calls == 4 else "display-a"
             return NS(inventory_open=True, cell_px=64., results=[_rec(uid="recognition-context")],
-                      tags=[_tag(uid=uid)], stage_ms={}, circuit_breakers={})
+                      tags=[_tag(uid=uid, stack=self.calls, price=self.calls * 1000)],
+                      stage_ms={"wave2": 10.0 * self.calls}, circuit_breakers={"w2_budget_cut": self.calls})
 
     class Ocr:
         def __init__(self, **kwargs):
@@ -334,6 +335,7 @@ def test_m12_repeat_uses_first_e2e_items_when_skip_output_differs(tmp_path, monk
     assert repeated["main_tag"] == 0
     assert len(repeated["runs"]) == 3
     assert [run["tag"] for run in repeated["runs"]] == [0, 0, 0]
+    assert all(run["displayed"] == [] for run in repeated["runs"])
     assert repeated["max_uid_diff_vs_main"] == 0
 
 
@@ -467,6 +469,12 @@ def test_b3_nonempty_repeat_reads_display_uid_and_detects_real_change(
     assert repeated["main_tag"] == 1
     assert [run["tag"] for run in repeated["runs"]] == [1, 1, 1]
     assert repeated["max_uid_diff_vs_main"] == (2 if change_second_repeat else 0)
+    for i, run in enumerate(repeated["runs"], start=3):
+        item, = run["displayed"]
+        assert item["uid"] == ("display-b" if change_second_repeat and i == 4 else "display-a")
+        assert (item["unit_price"], item["stack"], item["total_price"]) == (1000, i, i * 1000)
+        assert run["stage_ms"]["wave2"] == i * 10
+        assert run["circuit_breakers"]["w2_budget_cut"] == i
 
 
 def _key_generator(tmp_path, **changes):
