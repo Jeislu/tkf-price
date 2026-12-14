@@ -268,6 +268,9 @@ def _build_module():
 
 def test_packager_keeps_svg_and_requires_configuration_and_notices(tmp_path: Path) -> None:
     module = _build_module()
+    assert module.should_drop_artifact(r"onnxruntime\datasets\logreg_iris.onnx")
+    assert module.should_drop_artifact("custom/model.ONNX")
+    assert not module.should_drop_artifact("onnxruntime/capi/onnxruntime.dll")
     assert not module.should_drop_artifact("PySide6/Qt6Svg.dll")
     assert not module.should_drop_artifact("PySide6/plugins/iconengines/qsvgicon.dll")
     assert not module.should_drop_artifact("PySide6/plugins/imageformats/qwebp.dll")
@@ -286,8 +289,8 @@ def test_packager_keeps_svg_and_requires_configuration_and_notices(tmp_path: Pat
         module.package_utf8_zip(bundle, tmp_path / "release.zip")
 
 
-@pytest.mark.parametrize("problem", ["missing_source", "missing_entry", "corrupt_copy", "extra_entry"])
-def test_bad_map_bundles_cannot_replace_previous_zip(tmp_path: Path, monkeypatch, problem: str) -> None:
+@pytest.mark.parametrize("problem", ["missing_source", "missing_entry", "corrupt_copy", "extra_entry", "model"])
+def test_invalid_bundles_cannot_replace_previous_zip(tmp_path: Path, monkeypatch, problem: str) -> None:
     module = _build_module()
     source, bundle = tmp_path / "source", tmp_path / "dist"
     source_maps = source / "maps" / "索引"
@@ -312,9 +315,12 @@ def test_bad_map_bundles_cannot_replace_previous_zip(tmp_path: Path, monkeypatch
         (bundle_maps / "图3.png").unlink()
     elif problem == "corrupt_copy":
         (bundle_maps / "图3.png").write_bytes(b"x")
-    else:
+    elif problem == "extra_entry":
         (bundle_maps / "个人截图.png").write_bytes(b"private")
-    with pytest.raises(RuntimeError, match="随附地图"):
+    else:
+        (bundle / "_internal").mkdir()
+        (bundle / "_internal" / "example.ONNX").write_bytes(b"model fixture")
+    with pytest.raises(RuntimeError, match="ONNX" if problem == "model" else "随附地图"):
         module.package_utf8_zip(bundle, output)
     assert output.read_bytes() == previous
 

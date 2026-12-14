@@ -202,8 +202,8 @@ def should_drop_artifact(dest_name: str) -> bool:
     norm = "/" + dest_name.replace("\\", "/").lstrip("/").lower()
     base = norm.rsplit("/", 1)[-1]
 
-    # 绝不把开发机或缓存目录里的 rapidocr/*.onnx 模型打进安装包（统一由 ModelRegistry 托管至 data/models/）
-    if "/rapidocr/models/" in norm and base.endswith(".onnx"):
+    # 推理模型统一由 ModelRegistry 校验下载，依赖包自带的示例模型也不随程序分发。
+    if base.endswith(".onnx"):
         return True
 
     # PySide6 多语言翻译文件仅保留简体中文基础包
@@ -241,7 +241,7 @@ _DROP_FRAGS = tuple({drop_frags_repr})
 def _should_drop(dest_name: str) -> bool:
     norm = "/" + dest_name.replace("\\\\", "/").lstrip("/").lower()
     base = norm.rsplit("/", 1)[-1]
-    if "/rapidocr/models/" in norm and base.endswith(".onnx"):
+    if base.endswith(".onnx"):
         return True
     if "/pyside6/translations/" in norm:
         return base != "qtbase_zh_cn.qm"
@@ -428,6 +428,8 @@ def _write_verified_zip(src_dir: Path, zip_path: Path) -> None:
             if not file_path.is_file():
                 continue
             rel = file_path.relative_to(src_dir).as_posix()
+            if rel.lower().endswith(".onnx"):
+                raise RuntimeError(f"安装包不应包含 ONNX 模型: {rel}")
             info = zipfile.ZipInfo(rel)
             info.compress_type = zipfile.ZIP_STORED if rel.startswith("maps/") else zipfile.ZIP_DEFLATED
             # 若包含非 ASCII 字符则强制置 UTF-8 文件名标志 (bit 11 = 0x800)

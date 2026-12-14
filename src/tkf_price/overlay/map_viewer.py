@@ -1456,11 +1456,12 @@ class MapViewerWindow(QWidget):
         self._hud_footer = QWidget(canvas_wrap)
         self._hud_footer.setStyleSheet("background-color: #111D25;")
         foot = QHBoxLayout(self._hud_footer)
-        foot.setContentsMargins(12, 7, 12, 7)
+        foot.setContentsMargins(10, 4, 10, 4)
         self._hud_exit = QLabel()
         self._hud_exit.setStyleSheet("color: #FFD277; font-size: 12px; font-weight: bold;")
         self._hud_exit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._hud_time = QLabel()
+        self._hud_time.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
         self._hud_time.setStyleSheet("color: #BFCDD7; font-size: 11px;")
         foot.addWidget(self._hud_exit, 1)
         foot.addWidget(self._hud_time)
@@ -1934,6 +1935,7 @@ class MapViewerWindow(QWidget):
         self._hud_time.setStyleSheet(f"color: {tint}; font-size: 12px;")
         expand = hk if self.width() < 330 else f"{hk} 展开"
         self._hud_time.setText(f"{mode}{compact_age} · {expand}")
+        exit_name = ""
         if stale:
             detail = f"按 {self._screenshot_key_label} 更新"
         elif self._capture_timed_out():
@@ -1943,20 +1945,34 @@ class MapViewerWindow(QWidget):
         elif not self._tracking_enabled:
             detail = "展开后开启定位"
         elif near:
-            detail = f"直线 {round(near[1])} m · {near[0].poi.name}"
+            detail = f"直线 {round(near[1])} m"
+            exit_name = near[0].poi.name
         elif not self._log_watcher.live_raid:
             detail = "战局未确认"
         elif not heading and (self._cfg.read_only or not self._cfg.auto_screenshot_interval):
             detail = f"按 {self._screenshot_key_label} 定位"
         elif not self._raid_role:
-            detail = "请选择本局角色"
+            detail = "选择本局角色"
         elif not self._selected_exit:
-            detail = f"{role} · 请选择出口"
+            detail = f"{role} · 选择出口"
         else:
-            detail = f"已选 · {self._selected_exit}"
-        self._hud_exit.setText(self._hud_exit.fontMetrics().elidedText(
-            detail, Qt.TextElideMode.ElideRight, max(75, self.width() - 36 - self._hud_time.sizeHint().width())))
-        self._hud_exit.setToolTip(exit_text or detail)
+            detail = "已选"
+            exit_name = self._selected_exit
+        # 字体回退和系统缩放会改变实际字宽。操作或距离放不下时分两行，只省略出口名。
+        foot = self._hud_footer.layout()
+        inner = self.contentsRect().marginsRemoved(self.layout().contentsMargins())
+        line_width = inner.marginsRemoved(foot.contentsMargins()).width()
+        inline_width = line_width - self._hud_time.sizeHint().width() - 6
+        fm = self._hud_exit.fontMetrics()
+        stacked = fm.horizontalAdvance(detail) > inline_width
+        foot.setDirection(QHBoxLayout.Direction.TopToBottom if stacked else QHBoxLayout.Direction.LeftToRight)
+        foot.setSpacing(1 if stacked else 6)
+        text = detail
+        if exit_name:
+            remaining = (line_width if stacked else inline_width) - fm.horizontalAdvance(detail)
+            text += fm.elidedText(f" · {exit_name}", Qt.TextElideMode.ElideRight, remaining)
+        self._hud_exit.setText(text)
+        self._hud_exit.setToolTip(exit_text or (f"{detail} · {exit_name}" if exit_name else detail))
         info = "    /    ".join(filter(None, (f"{floor} ({floor_mode})" if floor else "", heading, f"自选出口  {exit_text}" if near else f"{role} · 未确认本局出口")))
         if not heading:
             info = f"{role} · 未确认本局出口    /    拖动查看    /    滚轮缩放    /    右键标记    /    {self._screenshot_key_label} 定位"

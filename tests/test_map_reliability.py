@@ -576,3 +576,37 @@ def test_hud_gives_one_action_and_keeps_distance_before_long_names(map_scene, si
     assert "过期" in w._hud_time.text() and "F8" in w._hud_exit.text()
     assert "50 m" not in w._raid_exit_hint.text() + w._hud_exit.toolTip() + w._nearest_lbl.toolTip()
     assert not map_scene.sent and w._canvas._nearest_extract is None
+
+
+def test_hud_keeps_action_and_status_when_wide_font_needs_two_rows(map_scene):
+    from PySide6.QtGui import QFont
+
+    w = map_scene.win
+    w.apply_config(replace(w._cfg, hud_size=280, read_only=True, hotkey="F10", screenshot_hotkey="F8"))
+    w.set_hud_locked(True)
+    w.show()
+    map_scene.app.processEvents()
+    map_scene.log.write_text("application|Location: bigmap\napplication|GameStarted\n")
+    w._poll_eft_logs()
+    w.apply_screenshot_coord(ScreenshotCoord(0, 0, 0, 0, 0, 0, 1, 0))
+    font = w._hud_exit.font()
+    font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 16)
+    w._hud_exit.setFont(font)
+    for size in (280, 520, 280):
+        w.apply_config(replace(w._cfg, hud_size=size))
+        w._refresh_status()
+        map_scene.app.processEvents()
+        action, status = w._hud_exit, w._hud_time
+        assert w.width() == size
+        assert "角色" in action.text() and "…" not in action.text()
+        assert "只读" in status.text() and "F10" in status.text()
+        assert not action.geometry().intersects(status.geometry())
+        for label in (action, status):
+            assert label.isVisible()
+            assert label.fontMetrics().horizontalAdvance(label.text()) <= label.contentsRect().width()
+            assert label.fontMetrics().height() <= label.contentsRect().height()
+        if size == 280:
+            assert action.geometry().bottom() < status.geometry().top()
+        else:
+            assert action.geometry().right() < status.geometry().left()
+    assert not map_scene.sent
