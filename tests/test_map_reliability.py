@@ -589,11 +589,15 @@ def test_hud_keeps_action_and_status_when_wide_font_needs_two_rows(map_scene):
     map_scene.log.write_text("application|Location: bigmap\napplication|GameStarted\n")
     w._poll_eft_logs()
     w.apply_screenshot_coord(ScreenshotCoord(0, 0, 0, 0, 0, 0, 1, 0))
+    w._refresh_status()
+    map_scene.app.processEvents()
     font = w._hud_exit.font()
     font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 16)
     w._hud_exit.setFont(font)
     for size in (280, 520, 280):
-        w.apply_config(replace(w._cfg, hud_size=size))
+        # 第一次换行只有文本宽度变化，不能依赖窗口缩放或下一次计时器刷新来修正高度。
+        if w.width() != size:
+            w.apply_config(replace(w._cfg, hud_size=size))
         w._refresh_status()
         map_scene.app.processEvents()
         action, status = w._hud_exit, w._hud_time
@@ -610,3 +614,32 @@ def test_hud_keeps_action_and_status_when_wide_font_needs_two_rows(map_scene):
         else:
             assert action.geometry().right() < status.geometry().left()
     assert not map_scene.sent
+
+
+def test_hud_expired_prompt_fits_on_first_refresh_without_resizing(map_scene):
+    from PySide6.QtGui import QFont
+
+    w = map_scene.win
+    w.apply_config(replace(w._cfg, hud_size=280, read_only=True, screenshot_hotkey="PrtScr"))
+    w.set_hud_locked(True)
+    w.show()
+    map_scene.log.write_text("application|Location: bigmap\napplication|GameStarted\n")
+    w._poll_eft_logs()
+    font = w._hud_exit.font()
+    font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 9)
+    w._hud_exit.setFont(font)
+    w.apply_screenshot_coord(ScreenshotCoord(0, 0, 0, 0, 0, 0, 1, 0))
+    w._refresh_status()
+    map_scene.app.processEvents()
+    assert "角色" in w._hud_exit.text()
+
+    map_scene.clock += 31
+    w._refresh_status()
+    map_scene.app.processEvents()
+    assert "PrtScr" in w._hud_exit.text() and "过期" in w._hud_time.text()
+    assert w.width() == 280 and not map_scene.sent
+    assert not w._hud_exit.geometry().intersects(w._hud_time.geometry())
+    for label in (w._hud_exit, w._hud_time):
+        assert label.isVisible()
+        assert label.fontMetrics().height() <= label.contentsRect().height()
+        assert label.fontMetrics().horizontalAdvance(label.text()) <= label.contentsRect().width()

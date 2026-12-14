@@ -1457,6 +1457,7 @@ class MapViewerWindow(QWidget):
         self._hud_footer.setStyleSheet("background-color: #111D25;")
         foot = QHBoxLayout(self._hud_footer)
         foot.setContentsMargins(10, 4, 10, 4)
+        foot.setSpacing(6)
         self._hud_exit = QLabel()
         self._hud_exit.setStyleSheet("color: #FFD277; font-size: 12px; font-weight: bold;")
         self._hud_exit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -1965,14 +1966,19 @@ class MapViewerWindow(QWidget):
         inline_width = line_width - self._hud_time.sizeHint().width() - 6
         fm = self._hud_exit.fontMetrics()
         stacked = fm.horizontalAdvance(detail) > inline_width
-        foot.setDirection(QHBoxLayout.Direction.TopToBottom if stacked else QHBoxLayout.Direction.LeftToRight)
-        foot.setSpacing(1 if stacked else 6)
         text = detail
         if exit_name:
             remaining = (line_width if stacked else inline_width) - fm.horizontalAdvance(detail)
             text += fm.elidedText(f" · {exit_name}", Qt.TextElideMode.ElideRight, remaining)
         self._hud_exit.setText(text)
         self._hud_exit.setToolTip(exit_text or (f"{detail} · {exit_name}" if exit_name else detail))
+        direction = QHBoxLayout.Direction.TopToBottom if stacked else QHBoxLayout.Direction.LeftToRight
+        if foot.direction() != direction:
+            foot.setDirection(direction)
+            foot.setSpacing(1 if stacked else 6)
+            # 在同一帧为新行分配高度，避免两行短暂挤在上一帧的单行区域里。
+            foot.activate()
+            self._hud_footer.parentWidget().layout().activate()
         info = "    /    ".join(filter(None, (f"{floor} ({floor_mode})" if floor else "", heading, f"自选出口  {exit_text}" if near else f"{role} · 未确认本局出口")))
         if not heading:
             info = f"{role} · 未确认本局出口    /    拖动查看    /    滚轮缩放    /    右键标记    /    {self._screenshot_key_label} 定位"
