@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
+import sys
 from pathlib import Path
+
+import pytest
 
 from tkf_price import __version__
 from tkf_price.data.model_registry import (
@@ -158,3 +162,20 @@ def test_dynamic_user_agents_and_cli_version_flags() -> None:
     version_actions = [a for a in sp._actions if "--version" in a.option_strings]
     assert len(version_actions) == 1
     assert __version__ in str(version_actions[0].version)
+
+
+@pytest.mark.parametrize(("arg", "stream", "code", "expected"), [
+    ("--help", "stdout", 0, "中文物价库"),
+    ("--未知参数", "stderr", 2, "--未知参数"),
+])
+def test_sync_redirected_output_keeps_chinese_on_legacy_code_pages(monkeypatch, arg, stream, code, expected):
+    from tkf_price.cli.sync import main
+
+    raw = io.BytesIO()
+    with io.TextIOWrapper(raw, encoding="cp1252", errors="strict") as output, monkeypatch.context() as patch:
+        patch.setattr(sys, stream, output)
+        with pytest.raises(SystemExit) as exc:
+            main([arg])
+        output.flush()
+        assert exc.value.code == code
+        assert expected in raw.getvalue().decode("utf-8")

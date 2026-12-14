@@ -495,6 +495,8 @@ def run_smoke_test(dist_dir: Path) -> None:
                 f"冒烟失败: {exe.name} {' '.join(args)} rc={proc.returncode}\n"
                 f"stdout={proc.stdout}\nstderr={proc.stderr}"
             )
+        if args == ["--help"] and "中文物价库" not in proc.stdout:
+            raise RuntimeError(f"{exe.name} --help 未正确输出 UTF-8 中文帮助")
         first_line = (proc.stdout or proc.stderr).strip().splitlines()
         msg = first_line[0] if first_line else "rc=0"
         print(f"[SMOKE OK] {exe.name} {' '.join(args)} -> {msg}")
