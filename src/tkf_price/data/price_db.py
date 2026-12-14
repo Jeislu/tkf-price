@@ -5,16 +5,22 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 from collections import defaultdict
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 from rapidfuzz import fuzz, process
 
+from tkf_price.data.market_depth import MAX_AGE, MIN_OFFERS, MarketQuote, age_seconds
 from tkf_price.data.pricing import compute_best_price
 from tkf_price.data.tarkov_api import SyncPayload
-from tkf_price.models import ItemRecord, PriceSource
+from tkf_price.models import NO_SUPPLY, ItemRecord, SupplyHistory
 
 _NORM_RE = re.compile(r"[\s\-_·•/\\()（）【】\[\]\"'‘’“”.,，。:：]+")
 # 俄文西里尔同形字母统一映射为拉丁字母（修复 tarkov.dev 中 '9х19 M9A3' / 'МP-155 Ultima' 导致 2K 简称前缀失配！）
@@ -44,6 +50,33 @@ def normalize_text(text: str) -> str:
         return ""
     pre = text.replace("×", "x").replace("✕", "x")
     return _NORM_RE.sub("", pre).lower().translate(_CYRILLIC_HOMOGLYPH_TRANS)
+
+
+@lru_cache(maxsize=8192)
+def _catalog_names(name: str, en_name: str, short: str, en_short: str):
+    """只复用公开目录里相同的双语名称，不缓存屏幕 OCR 或用户输入。"""
+    full = tuple(dict.fromkeys(filter(None, (normalize_text(name), normalize_text(en_name)))))
+    forms = dict.fromkeys(filter(None, (normalize_text(short), normalize_text(en_short))))
+    return tuple((sn, sn.translate(_OCR_CONFUSABLE_TRANS)) for sn in forms), full
+
+
+def _read_supply(raw: str | None) -> SupplyHistory:
+    if raw:
+        try:
+            data = SupplyHistory(**json.loads(raw))
+            counts = (data.samples_7d, data.full_7d, data.samples_30d, data.full_30d)
+            if (
+                all(type(n) is int and n >= 0 for n in counts)
+                and data.full_7d <= data.samples_7d <= data.samples_30d
+                and data.full_7d <= data.full_30d <= data.samples_30d
+                and data.full_30d - data.full_7d <= data.samples_30d - data.samples_7d
+                and data.pattern in ("", "短时少单", "长期少单", "供应不稳")
+                and type(data.volatile) is bool and type(data.thin_48h) is bool
+            ):
+                return data
+        except (ValueError, TypeError):
+            pass
+    return NO_SUPPLY
 
 
 SCHEMA_SQL = """
@@ -103,16 +136,50 @@ CREATE TABLE IF NOT EXISTS item_requirements (
     PRIMARY KEY (uid, mode)
 );
 
+CREATE TABLE IF NOT EXISTS pve_market_depth (
+    uid TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    band INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    as_of TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    warning TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pve_market_supply (
+    uid TEXT PRIMARY KEY,
+    as_of TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pve_band_history (
+    uid TEXT NOT NULL,
+    observed TEXT NOT NULL,
+    band INTEGER NOT NULL,
+    PRIMARY KEY (uid, observed)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_pve_band_age ON pve_band_history(observed);
+
 CREATE INDEX IF NOT EXISTS idx_items_mode ON items(mode);
 CREATE INDEX IF NOT EXISTS idx_item_reqs_mode ON item_requirements(mode);
 """
 
 
+@dataclass(frozen=True, slots=True)
+class BandHistory:
+    """只供详情页查看的税前区间价，绝不传给当前估价函数。"""
+
+    samples_7d: int = 0
+    samples_30d: int = 0
+    reference: int = 0
+    observed: str = ""
+    volatile: bool = False
+
+
 @dataclass
 class _DbSnapshot:
-    """不可变价格索引快照（reload 时单次引用替换，彻底消灭跨线程撕裂读与 PvP/PvE 缓存污染）。"""
+    """不可变 PvE 价格索引快照（reload 时单次引用替换，避免跨线程撕裂读）。"""
 
-    mode: str
     by_uid: dict[str, ItemRecord]
     by_dims: dict[tuple[int, int], list[ItemRecord]]
     by_slots: dict[int, list[ItemRecord]]
@@ -134,6 +201,7 @@ class _DbSnapshot:
     mod_uids: tuple[str, ...]
     weapon_legal_mods: dict[str, frozenset[str]]
     weapon_default_mods: dict[str, frozenset[str]]
+    pricing_token: object = field(default_factory=object)
 
 
 class PriceDatabase:
@@ -142,21 +210,18 @@ class PriceDatabase:
     def __init__(
         self,
         db_path: Path,
-        mode: str = "pve",
         *,
-        flea_price_strategy: str = "avg24h",
         flea_deduct_fee: bool = False,
         intel_center_level: int = 0,
     ) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.mode = mode.lower()
-        self.flea_price_strategy = flea_price_strategy
+        self._publish_lock = threading.RLock()
         self.flea_deduct_fee = bool(flea_deduct_fee)
         self.intel_center_level = int(intel_center_level)
 
-        self._snap = _DbSnapshot(
-            mode=self.mode,
+        self._read_view: ContextVar[_DbSnapshot | None] = ContextVar("price_view", default=None)
+        self._published = _DbSnapshot(
             by_uid={},
             by_dims={},
             by_slots={},
@@ -192,16 +257,30 @@ class PriceDatabase:
         self._all_norm_shorts = self._snap.all_norm_shorts
 
         self._init_schema()
-        self.reload(self.mode)
+        self.reload()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
 
+    @property
+    def _snap(self) -> _DbSnapshot:
+        return self._read_view.get() or self._published
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """让一次扫描的候选、价格和词表指向同一份索引，不阻塞后台发布和界面查价。"""
+        token = self._read_view.set(self._snap)
+        try:
+            yield
+        finally:
+            self._read_view.reset(token)
+
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._prune_history(conn, datetime.now(UTC))
             # 兼容旧版本地库平滑迁移新增字段（stack_max_size / 英文双语简称）
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(items)")}
             if "stack_max_size" not in cols:
@@ -215,21 +294,29 @@ class PriceDatabase:
             if "last_offer_count" not in cols:
                 conn.execute("ALTER TABLE items ADD COLUMN last_offer_count INTEGER NOT NULL DEFAULT -1")
 
-    def save_sync_payload(self, payload: SyncPayload, mode: str | None = None) -> int:
+    def save_sync_payload(self, payload: SyncPayload) -> int:
         """批量写入远程同步结果；若为 304 Not Modified 则仅更新检查时间并复用本地缓存。"""
-        target_mode = (mode or self.mode).lower()
         if payload.not_modified:
             with self._connect() as conn:
+                if not conn.execute("SELECT 1 FROM items WHERE mode='pve' LIMIT 1").fetchone():
+                    raise ValueError("304 但本地没有可用的 PvE 快照，请强制刷新")
                 conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                    (f"last_synced_at:{target_mode}", payload.synced_at),
+                    ("last_synced_at:pve", payload.synced_at),
                 )
             # 若外部 tkf-sync.exe 刚刚更新了 SQLite，此处 304 也需重新加载磁盘最新数据到内存
-            if target_mode == self.mode:
-                self.reload(self.mode)
+            self.reload()
             return self.item_count
 
+        if not payload.items or any(not it.uid.strip() or not it.name.strip() for it in payload.items):
+            raise ValueError("物品清单为空或不完整，已保留旧缓存")
+        if len({it.uid for it in payload.items}) != len(payload.items):
+            raise ValueError("物品清单含重复编号，已保留旧缓存")
         with self._connect() as conn:
+            # 大规模缺失通常是残缺的 200 响应。先核对再触碰 ETag 或现有数据。
+            previous = conn.execute("SELECT COUNT(*) FROM items WHERE mode='pve'").fetchone()[0]
+            if previous >= 100 and len(payload.items) * 2 < previous:
+                raise ValueError("物品数量异常下降，已保留旧缓存")
             known_dims = {
                 row["uid"]: (int(row["width"]), int(row["height"]))
                 for row in conn.execute("SELECT uid, width, height FROM item_dimensions")
@@ -246,7 +333,7 @@ class PriceDatabase:
                 rows.append(
                     (
                         it.uid,
-                        target_mode,
+                        "pve",
                         it.name,
                         it.short_name,
                         it.en_name,
@@ -273,7 +360,7 @@ class PriceDatabase:
                     )
                 )
 
-            conn.execute("DELETE FROM items WHERE mode = ?", (target_mode,))
+            conn.execute("DELETE FROM items WHERE mode = ?", ("pve",))
             conn.executemany(
                 """
                 INSERT INTO items (
@@ -306,8 +393,11 @@ class PriceDatabase:
                     new_dims,
                 )
 
-            if payload.requirements_synced or payload.item_requirements:
-                conn.execute("DELETE FROM item_requirements WHERE mode = ?", (target_mode,))
+            complete = payload.requirements_synced and bool(payload.item_requirements)
+            if not complete:
+                conn.execute("DELETE FROM meta WHERE key='item_requirements_v1:pve'")
+            else:
+                conn.execute("DELETE FROM item_requirements WHERE mode = ?", ("pve",))
                 if payload.item_requirements:
                     conn.executemany(
                         """
@@ -317,40 +407,41 @@ class PriceDatabase:
                         ) VALUES (?, ?, ?, ?, ?, ?)
                         """,
                         [
-                            (uid, target_mode, int(qf), int(qt), int(hf), int(ht))
+                            (uid, "pve", int(qf), int(qt), int(hf), int(ht))
                             for uid, (qf, qt, hf, ht) in payload.item_requirements.items()
                         ],
                     )
 
             meta_rows = [
-                (f"last_synced_at:{target_mode}", payload.synced_at),
-                (f"source_endpoint:{target_mode}", payload.source_endpoint),
-                (f"item_count:{target_mode}", str(len(rows))),
-                (f"usd_to_rub:{target_mode}", str(payload.usd_to_rub)),
-                (f"eur_to_rub:{target_mode}", str(payload.eur_to_rub)),
-                (f"etag:{target_mode}", payload.etag),
+                ("last_changed_at:pve", payload.synced_at),
+                ("last_synced_at:pve", payload.synced_at),
+                ("source_endpoint:pve", payload.source_endpoint),
+                ("item_count:pve", str(len(rows))),
+                ("usd_to_rub:pve", str(payload.usd_to_rub)),
+                ("eur_to_rub:pve", str(payload.eur_to_rub)),
+                ("etag:pve", payload.etag),
             ]
             if payload.ammo_box_unpacked:
-                meta_rows.append((f"ammo_box_unpacked_v1:{target_mode}", "1"))
-            if payload.requirements_synced:
-                meta_rows.append((f"item_requirements_v1:{target_mode}", "1"))
+                meta_rows.append(("ammo_box_unpacked_v1:pve", "1"))
+            if complete:
+                meta_rows.append(("item_requirements_v1:pve", "1"))
             conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta_rows)
 
-        if target_mode == self.mode:
-            self.reload(self.mode)
+        self.reload()
         return len(rows)
 
     def save_item_requirements(
         self,
         requirements: dict[str, tuple[int, int, int, int]],
-        mode: str | None = None,
         *,
         mark_complete: bool = True,
     ) -> int:
         """单独持久化任务/藏身处物品需求表（用于旧库零重拉物价自动补全）。"""
-        target_mode = (mode or self.mode).lower()
         with self._connect() as conn:
-            conn.execute("DELETE FROM item_requirements WHERE mode = ?", (target_mode,))
+            if not mark_complete or not requirements:
+                conn.execute("DELETE FROM meta WHERE key='item_requirements_v1:pve'")
+                return 0
+            conn.execute("DELETE FROM item_requirements WHERE mode = ?", ("pve",))
             if requirements:
                 conn.executemany(
                     """
@@ -360,17 +451,15 @@ class PriceDatabase:
                     ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     [
-                        (uid, target_mode, int(qf), int(qt), int(hf), int(ht))
+                        (uid, "pve", int(qf), int(qt), int(hf), int(ht))
                         for uid, (qf, qt, hf, ht) in requirements.items()
                     ],
                 )
-            if mark_complete:
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                    (f"item_requirements_v1:{target_mode}", "1"),
-                )
-        if target_mode == self.mode:
-            self.reload(self.mode)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                ("item_requirements_v1:pve", "1"),
+            )
+        self.reload()
         return len(requirements)
 
     def update_dimensions(self, dims_map: dict[str, tuple[int, int]]) -> None:
@@ -383,15 +472,18 @@ class PriceDatabase:
                 [(uid, w, h) for uid, (w, h) in dims_map.items() if w > 0 and h > 0],
             )
             conn.executemany(
-                "UPDATE items SET width = ?, height = ?, slots = ? WHERE uid = ?",
-                [(w, h, w * h, uid) for uid, (w, h) in dims_map.items() if w > 0 and h > 0],
+                "UPDATE items SET width = ?, height = ?, slots = ? WHERE uid = ? AND mode = ?",
+                [(w, h, w * h, uid, "pve") for uid, (w, h) in dims_map.items() if w > 0 and h > 0],
             )
-        self.reload(self.mode)
+        self.reload()
 
-    def reload(self, mode: str | None = None) -> int:
-        """将指定模式（PvP / PvE）的全量物品原子构建并切换内存索引（线程安全无竞态）。"""
-        target_mode = mode.lower() if mode is not None else self.mode
+    def reload(self) -> int:
+        """从 PvE 分区原子构建并切换全量物品内存索引（线程安全无竞态）。"""
+        with self._publish_lock:
+            return self._reload_locked()
 
+    def _reload_locked(self) -> int:
+        now = datetime.now(UTC)
         by_uid: dict[str, ItemRecord] = {}
         by_dims: dict[tuple[int, int], list[ItemRecord]] = defaultdict(list)
         by_slots: dict[int, list[ItemRecord]] = defaultdict(list)
@@ -401,7 +493,16 @@ class PriceDatabase:
         uid_norm_forms: dict[str, tuple[tuple[tuple[str, str], ...], tuple[str, ...]]] = {}
 
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM items WHERE mode = ?", (target_mode,)).fetchall()
+            conn.execute("BEGIN")
+            rows = conn.execute("SELECT * FROM items WHERE mode = ?", ("pve",)).fetchall()
+            quotes = {}
+            for row in conn.execute(
+                """SELECT d.*, s.summary FROM pve_market_depth d
+                   LEFT JOIN pve_market_supply s ON s.uid = d.uid AND s.as_of = d.as_of"""
+            ):
+                raw = dict(row)
+                supply = _read_supply(raw.pop("summary"))
+                quotes[row["uid"]] = MarketQuote(**raw, supply=supply)
             mod_graph_rows = conn.execute(
                 "SELECT weapon_uid, legal_mods_json, default_mods_json FROM weapon_legal_mods"
             ).fetchall()
@@ -411,7 +512,7 @@ class PriceDatabase:
                        hideout_fir_count, hideout_total_count
                 FROM item_requirements WHERE mode = ?
                 """,
-                (target_mode,),
+                ("pve",),
             ).fetchall()
 
         req_by_uid: dict[str, tuple[int, int, int, int]] = {
@@ -429,26 +530,7 @@ class PriceDatabase:
         has_meta_cols = "background_color" in row_keys and "last_offer_count" in row_keys
         for row in rows:
             tags = json.loads(row["tags_json"])
-            flea_avg24h = int(row["flea_avg24h"])
-            flea_last_low = int(row["flea_last_low"])
-            flea_price = int(row["flea_price"])
-            trader_price_rub = int(row["trader_price_rub"])
-            base_price = int(row["base_price"])
-            best_price = int(row["best_price"])
-            best_source = PriceSource(row["best_source"])
             last_offer_count = int(row["last_offer_count"]) if has_meta_cols else -1
-            if "noFlea" not in tags and (flea_avg24h > 0 or flea_last_low > 0):
-                flea_price, best_price, best_source = compute_best_price(
-                    flea_avg24h=flea_avg24h,
-                    flea_last_low=flea_last_low,
-                    trader_price_rub=trader_price_rub,
-                    strategy=self.flea_price_strategy,
-                    base_price=base_price,
-                    last_offer_count=last_offer_count,
-                    is_mod=("mods" in tags),
-                    deduct_fee=self.flea_deduct_fee,
-                    intel_center_level=self.intel_center_level,
-                )
             qf_cnt, qt_cnt, hf_cnt, ht_cnt = req_by_uid.get(row["uid"], (0, 0, 0, 0))
             item = ItemRecord(
                 uid=row["uid"],
@@ -461,53 +543,38 @@ class PriceDatabase:
                 width=int(row["width"]),
                 height=int(row["height"]),
                 stack_max_size=int(row["stack_max_size"]),
-                flea_avg24h=flea_avg24h,
-                flea_last_low=flea_last_low,
-                flea_price=flea_price,
-                trader_price_rub=trader_price_rub,
+                trader_price_rub=int(row["trader_price_rub"]),
                 trader_name=row["trader_name"],
-                base_price=base_price,
-                best_price=best_price,
-                best_source=best_source,
+                base_price=int(row["base_price"]),
                 icon_url=row["icon_url"],
                 grid_image_url=row["grid_image_url"],
                 base_image_url=row["base_image_url"],
                 updated_at=row["updated_at"],
                 background_color=row["background_color"] if has_meta_cols else "",
                 last_offer_count=last_offer_count,
+                catalog_offer_count=last_offer_count,
                 quest_fir_count=qf_cnt,
                 quest_total_count=qt_cnt,
                 hideout_fir_count=hf_cnt,
                 hideout_total_count=ht_cnt,
             )
+            # 不读旧版 items.flea_price / best_price。只有独立的分布缓存可产生市价。
+            item = self._price_item(item, quotes.get(item.uid), now)
             by_uid[item.uid] = item
             by_slots[item.slots].append(item)
             if item.width > 0 and item.height > 0:
                 by_dims[(item.width, item.height)].append(item)
 
-            full_norms: list[str] = []
-            for raw_n in (item.name, item.en_name):
-                norm_name = normalize_text(raw_n)
-                if norm_name:
-                    if norm_name not in full_norms:
-                        full_norms.append(norm_name)
-                    if item.uid not in norm_name_to_uids[norm_name]:
-                        norm_name_to_uids[norm_name].append(item.uid)
-            short_pairs: list[tuple[str, str]] = []
-            seen_sn: set[str] = set()
-            for raw_s in (item.short_name, item.en_short_name):
-                norm_short = normalize_text(raw_s)
-                if norm_short:
-                    if norm_short not in seen_sn:
-                        seen_sn.add(norm_short)
-                        short_pairs.append((norm_short, norm_short.translate(_OCR_CONFUSABLE_TRANS)))
-                    if item.uid not in norm_short_to_uids[norm_short]:
-                        norm_short_to_uids[norm_short].append(item.uid)
-                if norm_short and len(norm_short) >= 3 and not any("\u4e00" <= ch <= "\u9fff" for ch in norm_short):
-                    cs = norm_short.translate(_OCR_CONFUSABLE_TRANS)
+            forms = _catalog_names(item.name, item.en_name, item.short_name, item.en_short_name)
+            uid_norm_forms[item.uid] = forms
+            short_pairs, full_norms = forms
+            for norm_name in full_norms:
+                norm_name_to_uids[norm_name].append(item.uid)
+            for norm_short, cs in short_pairs:
+                norm_short_to_uids[norm_short].append(item.uid)
+                if len(norm_short) >= 3 and not any("\u4e00" <= ch <= "\u9fff" for ch in norm_short):
                     if item.uid not in conf_short_to_uids[cs]:
                         conf_short_to_uids[cs].append(item.uid)
-            uid_norm_forms[item.uid] = (tuple(short_pairs), tuple(full_norms))
 
         all_norm_names = list(norm_name_to_uids.keys())
         all_norm_shorts = list(norm_short_to_uids.keys())
@@ -598,7 +665,6 @@ class PriceDatabase:
                         dim_short_counts[(dc, dr, sn_norm_k)] += 1
 
         snap = _DbSnapshot(
-            mode=target_mode,
             by_uid=by_uid,
             by_dims=dict(by_dims),
             by_slots=dict(by_slots),
@@ -622,9 +688,12 @@ class PriceDatabase:
             weapon_default_mods=weapon_default_mods,
         )
 
-        # 单引用原子切换整个不可变快照（杜绝跨线程撕裂读与 PvP/PvE 切模式缓存投毒！）
-        self._snap = snap
-        self.mode = target_mode
+        self._publish(snap)
+        return len(by_uid)
+
+    def _publish(self, snap: _DbSnapshot) -> None:
+        # 单引用原子切换整个不可变快照，避免跨线程撕裂读。
+        self._published = snap
         self._by_uid = snap.by_uid
         self._by_dims = snap.by_dims
         self._by_slots = snap.by_slots
@@ -635,7 +704,203 @@ class PriceDatabase:
         self._match_short_cache = snap.match_short_cache
         self._all_norm_names = snap.all_norm_names
         self._all_norm_shorts = snap.all_norm_shorts
-        return len(by_uid)
+
+    def _price_item(self, item: ItemRecord, quote: MarketQuote | None, now: datetime) -> ItemRecord:
+        band = 0
+        item.supply = NO_SUPPLY
+        # 来源先按时间判定，再处理时效。两者过期后也不能把较新的少单证据换回旧分布。
+        catalog_age = age_seconds(item.updated_at, now)
+        sparse_catalog = 0 <= item.catalog_offer_count < MIN_OFFERS
+        conflict = (
+            quote is not None and sparse_catalog and quote.count >= MIN_OFFERS
+            and -300 <= catalog_age <= age_seconds(quote.as_of, now) < float("inf")
+        )
+        if "noFlea" in item.tags:
+            item.market_state = "unavailable"
+        elif quote and not conflict:
+            item.market_checked_at = quote.checked_at
+            item.market_as_of = quote.as_of
+            item.market_warning = quote.warning
+            item.market_state = quote.status(now)
+            if item.market_state in ("band", "thin", "empty"):
+                item.supply = quote.supply
+            item.last_offer_count = quote.count
+            if item.market_state == "band":
+                band = quote.band
+        else:
+            item.last_offer_count = item.catalog_offer_count
+            item.market_state = "pending"
+            item.market_checked_at = quote.checked_at if quote else ""
+            item.market_as_of = ""
+            item.market_warning = "两份快照不一致，已停用较早的分布" if conflict else ""
+            if sparse_catalog:
+                item.market_state = "thin" if item.last_offer_count else "empty"
+        item.flea_price, item.best_price, item.best_source = compute_best_price(
+            band, item.trader_price_rub, last_offer_count=item.last_offer_count,
+            base_price=item.base_price, deduct_fee=self.flea_deduct_fee,
+            intel_center_level=self.intel_center_level,
+        )
+        item.fee_deducted = bool(item.flea_price and item.best_price < item.flea_price)
+        if band and not item.flea_price:
+            item.market_state = "cost"
+        return self._age_quote(item, now)
+
+    @staticmethod
+    def _age_quote(item: ItemRecord, now: datetime) -> ItemRecord:
+        """少单和仅有商人价时也标明时效。已发布的记录只能替换，不能原位修改。"""
+        if item.market_state == "unavailable":
+            return item
+        stamp = item.market_as_of or (item.updated_at if item.market_state in ("thin", "empty") else "")
+        if not stamp:
+            return item
+        age = age_seconds(stamp, now)
+        mark_old = age >= 3600 and "旧快照" not in item.market_warning
+        expire = item.market_state != "expired" and not -300 <= age < MAX_AGE
+        if not mark_old and not expire:
+            return item
+        item = replace(item)
+        if mark_old:
+            item.market_warning = " · ".join(filter(None, (item.market_warning, "旧快照")))
+        if expire:
+            item.market_state = "expired"
+            item.supply = NO_SUPPLY
+            item.flea_price, item.best_price, item.best_source = compute_best_price(0, item.trader_price_rub)
+            item.fee_deducted = False
+        return item
+
+    def refresh_market_age(self) -> int:
+        """只重算跨过时限的记录，避免每次定时检查都重建离线识别库。"""
+        with self._publish_lock:
+            now = datetime.now(UTC)
+            updates = {}
+            for uid, old in self._published.by_uid.items():
+                item = self._age_quote(old, now)
+                if item is not old:
+                    updates[uid] = item
+            return self._publish_market_updates(updates)
+
+    @staticmethod
+    def _prune_history(conn: sqlite3.Connection, now: datetime) -> None:
+        conn.execute("DELETE FROM pve_band_history WHERE observed < ?", ((now - timedelta(days=30)).isoformat(),))
+
+    @staticmethod
+    def _record_history(conn: sqlite3.Connection, item: ItemRecord, quote: MarketQuote) -> None:
+        # 与分布在同一事务中写入。旧版缓存缺少置信证明，不追补成可靠历史。
+        conn.execute("DELETE FROM pve_market_supply WHERE uid = ?", (item.uid,))
+        if item.supply.samples_30d:
+            conn.execute("INSERT INTO pve_market_supply VALUES (?, ?, ?)",
+                         (item.uid, quote.as_of, json.dumps(asdict(item.supply))))
+        observed = datetime.fromisoformat(quote.as_of).astimezone(UTC).isoformat()
+        # 上游同一时刻修订为少单、缺档或低置信时必须撤回原有记录。
+        conn.execute("DELETE FROM pve_band_history WHERE uid = ? AND observed = ?", (item.uid, observed))
+        if (quote.history_ok and item.market_state == "band" and item.flea_price > 0
+                and "低置信" not in item.market_warning and not item.supply.volatile):
+            conn.execute("INSERT INTO pve_band_history VALUES (?, ?, ?)", (item.uid, observed, item.flea_price))
+
+    def band_history(self, item: ItemRecord) -> BandHistory:
+        """只在选中少单物品时按 UID 查询，避免扫描或重建词表时读全量历史。"""
+        now = datetime.now(UTC)
+        if ("noFlea" in item.tags or item.market_state not in ("thin", "empty")
+                or not -300 <= age_seconds(item.market_as_of, now) < MAX_AGE):
+            return BandHistory()
+        end = datetime.fromisoformat(item.market_as_of).astimezone(UTC)
+        start = (now - timedelta(days=30)).isoformat()
+        cutoff = (now - timedelta(days=7)).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT observed, band FROM pve_band_history
+                   WHERE uid = ? AND observed >= ? AND observed < ? AND observed <= ?
+                   AND typeof(band) = 'integer' AND band BETWEEN 1 AND 999999999999
+                   ORDER BY observed DESC""",
+                (item.uid, start, end.isoformat(), now.isoformat()),
+            ).fetchall()
+        rows = [r for r in rows if 0 <= age_seconds(r["observed"], now) <= 30 * 86400]
+        week = [r for r in rows if r["observed"] >= cutoff]
+        values = [r["band"] for r in week]
+        volatile = item.supply.volatile or (bool(values) and max(values) * 2 > min(values) * 3)
+        if len(week) >= 2 and not volatile:
+            latest = week[0]["observed"]
+            span = age_seconds(week[-1]["observed"], datetime.fromisoformat(latest))
+            if span >= 3600:
+                return BandHistory(len(week), len(rows), week[0]["band"], latest)
+        return BandHistory(len(week), len(rows), volatile=volatile)
+
+    def save_market_quotes(self, quotes: list[MarketQuote]) -> int:
+        """持久化验证过的 PvE 分布结果。仅替换改变的物品和索引桶。"""
+        with self._publish_lock:
+            snap = self._published
+            updates: dict[str, ItemRecord] = {}
+            now = datetime.now(UTC)
+            with self._connect() as conn:
+                self._prune_history(conn, now)
+                for quote in quotes:
+                    old = snap.by_uid.get(quote.uid)
+                    if not old or "noFlea" in old.tags:
+                        continue
+                    # 清理历史时已取得事务写锁。SQLite julianday 会舍入亚毫秒时间戳。
+                    age = age_seconds(quote.as_of, now)
+                    if not -300 <= age < float("inf"):
+                        continue
+                    saved = conn.execute("SELECT as_of FROM pve_market_depth WHERE uid = ?", (quote.uid,)).fetchone()
+                    if saved and age > age_seconds(saved["as_of"], now):
+                        continue
+                    conn.execute(
+                        "INSERT OR REPLACE INTO pve_market_depth VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (quote.uid, quote.count, quote.band, quote.state, quote.as_of,
+                         quote.checked_at, quote.warning),
+                    )
+                    item = self._price_item(replace(old), quote, now)
+                    self._record_history(conn, item, quote)
+                    updates[item.uid] = item
+            return self._publish_market_updates(updates)
+
+    def _publish_market_updates(self, updates: dict[str, ItemRecord]) -> int:
+        """调用方持有发布锁，旧价签与扫描历史继续引用原始快照。"""
+        snap = self._published
+        if not updates:
+            return 0
+        dims, slots = snap.by_dims.copy(), snap.by_slots.copy()
+        for key in {(it.width, it.height) for it in updates.values()} & dims.keys():
+            dims[key] = [updates.get(it.uid, it) for it in dims[key]]
+        for size in {it.slots for it in updates.values()}:
+            slots[size] = [updates.get(it.uid, it) for it in slots[size]]
+
+        counts = snap.dim_short_counts
+        pricing_token = snap.pricing_token
+        for uid, item in updates.items():
+            old = snap.by_uid[uid]
+            if (item.best_price, item.flea_price) != (old.best_price, old.flea_price):
+                pricing_token = object()
+            delta = int(item.best_price > 0) - int(old.best_price > 0)
+            if not delta:
+                continue
+            # 有价资格变化时只变更对应简称的正向和旋转计数；分桶成员与名称本身未变。
+            if counts is snap.dim_short_counts:
+                counts = counts.copy()
+            for w, h in {(item.width, item.height), (item.height, item.width)}:
+                if (w, h) not in snap.dim_uids_by_key:
+                    continue
+                for short, _ in snap.uid_norm_forms[uid][0]:
+                    key = (w, h, short)
+                    counts[key] = counts.get(key, 0) + delta
+                    if not counts[key]:
+                        del counts[key]
+        self._publish(replace(
+            snap, by_uid=snap.by_uid | updates, by_dims=dims, by_slots=slots,
+            match_short_cache={}, dim_full_score_cache={}, dim_short_counts=counts,
+            pricing_token=pricing_token,
+        ))
+        return len(updates)
+
+    @property
+    def recognition_token(self) -> object:
+        """仅比较对象身份。更新单品报价时保留词表，重建识别索引时才更换。"""
+        return self._snap.dim_short_counts
+
+    @property
+    def pricing_token(self) -> object:
+        """价格会影响候选间的消歧，仅更新时间或供应说明不影响此判断。"""
+        return self._snap.pricing_token
 
     @property
     def item_count(self) -> int:
@@ -646,9 +911,8 @@ class PriceDatabase:
             row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else None
 
-    def last_synced_at(self, mode: str | None = None) -> str | None:
-        m = (mode or self.mode).lower()
-        return self.get_meta(f"last_synced_at:{m}")
+    def last_synced_at(self) -> str | None:
+        return self.get_meta("last_synced_at:pve")
 
     def has_bilingual_names(self) -> bool:
         """检查当前已加载物价库是否包含英文双语简称（用于旧库升级后自动穿透 304 自愈）。"""
@@ -658,37 +922,34 @@ class PriceDatabase:
         """检查本地库是否已落盘武器递归配件兼容图谱（用于旧库升级后自动穿透 304 补全）。"""
         return bool(self._snap.weapon_legal_mods)
 
-    def has_unpacked_ammo_boxes(self, mode: str | None = None) -> bool:
+    def has_unpacked_ammo_boxes(self) -> bool:
         """检查本地库是否已完成禁售弹药包 containsItems 拆包估价（旧库升级自动穿透 304 补全）。"""
-        m = (mode or self.mode).lower()
-        return self.get_meta(f"ammo_box_unpacked_v1:{m}") == "1"
+        return self.get_meta("ammo_box_unpacked_v1:pve") == "1"
 
-    def has_item_requirements(self, mode: str | None = None) -> bool:
+    def has_item_requirements(self) -> bool:
         """检查本地库是否已落盘任务/藏身处物品需求表（旧库升级自动补全，免重拉全量物价）。"""
-        m = (mode or self.mode).lower()
-        return self.get_meta(f"item_requirements_v1:{m}") == "1"
+        return self.get_meta("item_requirements_v1:pve") == "1"
 
     def configure_pricing(
         self,
         *,
-        flea_price_strategy: str | None = None,
         flea_deduct_fee: bool | None = None,
         intel_center_level: int | None = None,
     ) -> bool:
         """在线更新比价/手续费配置，若发生变化则原子重载内存索引立刻生效。"""
-        changed = False
-        if flea_price_strategy is not None and flea_price_strategy != self.flea_price_strategy:
-            self.flea_price_strategy = flea_price_strategy
-            changed = True
-        if flea_deduct_fee is not None and bool(flea_deduct_fee) != self.flea_deduct_fee:
-            self.flea_deduct_fee = bool(flea_deduct_fee)
-            changed = True
-        if intel_center_level is not None and int(intel_center_level) != self.intel_center_level:
-            self.intel_center_level = int(intel_center_level)
-            changed = True
-        if changed:
-            self.reload(self.mode)
-        return changed
+        with self._publish_lock:
+            fee = self.flea_deduct_fee if flea_deduct_fee is None else bool(flea_deduct_fee)
+            level = self.intel_center_level if intel_center_level is None else int(intel_center_level)
+            if (fee, level) == (self.flea_deduct_fee, self.intel_center_level):
+                return False
+            previous = self.flea_deduct_fee, self.intel_center_level
+            self.flea_deduct_fee, self.intel_center_level = fee, level
+            try:
+                self._reload_locked()
+            except Exception:
+                self.flea_deduct_fee, self.intel_center_level = previous
+                raise
+            return True
 
     def legal_mods_for_weapon(self, weapon_uid: str) -> frozenset[str]:
         """返回指定武器（或武器预设）的递归合法配件 UID 集合；缺失时返回空集。"""
@@ -698,16 +959,15 @@ class PriceDatabase:
         """返回指定武器的原厂默认预设配件 UID 集合（用于同简称视觉孪生配件决胜先验）。"""
         return self._snap.weapon_default_mods.get(weapon_uid, frozenset())
 
-    def last_etag(self, mode: str | None = None) -> str | None:
-        m = (mode or self.mode).lower()
-        val = self.get_meta(f"etag:{m}")
+    def last_etag(self) -> str | None:
+        val = self.get_meta("etag:pve")
         return val if val else None
 
-    def is_cache_fresh(self, min_interval_minutes: int, mode: str | None = None) -> bool:
+    def is_cache_fresh(self, min_interval_minutes: int) -> bool:
         """判断本地物价库是否仍在保鲜期内，避免频繁启动重复请求远端。"""
         if self.item_count == 0:
             return False
-        ts_str = self.last_synced_at(mode)
+        ts_str = self.last_synced_at()
         if not ts_str:
             return False
         try:
@@ -715,7 +975,7 @@ class PriceDatabase:
             if synced_dt.tzinfo is None:
                 synced_dt = synced_dt.replace(tzinfo=UTC)
             age_min = (datetime.now(UTC) - synced_dt).total_seconds() / 60.0
-            return age_min < max(0, min_interval_minutes)
+            return 0 <= age_min < max(0, min_interval_minutes)
         except ValueError:
             return False
 

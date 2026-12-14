@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -95,6 +96,8 @@ class FrameOutput:
     region_summaries: list[RegionValueSummary] = field(default_factory=list)
     stage_ms: dict[str, float] = field(default_factory=dict)
     circuit_breakers: dict[str, int] = field(default_factory=dict)
+    source_frame_id: int = 0
+    grid_regions: list[tuple[int, int, int, int, int, int]] = field(default_factory=list)
 
 
 class HybridVisionPipeline:
@@ -185,7 +188,10 @@ class HybridVisionPipeline:
         self._ctc_lock = threading.Lock()
         self._ctc_scorer: HybridCtcScorer | None = None
         self._ctc_init_attempted: bool = False
-        self._ctc_db_snap_id: int = -1
+        self._ctc_db_token: object | None = None
+        self._ctc_ocr_owner: object | None = None
+        self._ctc_ocr_engine: object | None = None
+        self._ctc_vocab: tuple[str, ...] | None = None
         self._last_cell_rec_probs: np.ndarray | None = None
         self._last_cell_used_direct_sn: bool = False
         self._allow_sync_deep_embed: bool = True
@@ -193,7 +199,8 @@ class HybridVisionPipeline:
             tuple[int, int, int, int], tuple[str, float, np.ndarray | None]
         ] = {}
         self._same_sn_dim_count_cache: dict[tuple[str, int, int], int] = {}
-        self._same_sn_dim_snap_id: int = -1
+        self._same_sn_dim_db_token: object | None = None
+        self._cache_pricing_token: object = getattr(db, "pricing_token", getattr(db, "_snap", db))
         self._active_ctc_ms: float = 0.0
         self._active_lab_ms: float = 0.0
         self._active_budget_deadline_ts: float = 0.0
@@ -249,10 +256,10 @@ class HybridVisionPipeline:
         norm_sn = normalize_text(short_name)
         if not norm_sn:
             return 1
-        snap_id = id(getattr(self.db, "_snap", None))
-        if snap_id != self._same_sn_dim_snap_id:
+        token = getattr(self.db, "recognition_token", getattr(self.db, "_snap", self.db))
+        if token is not self._same_sn_dim_db_token:
             self._same_sn_dim_count_cache.clear()
-            self._same_sn_dim_snap_id = snap_id
+            self._same_sn_dim_db_token = token
         key = (norm_sn, int(cols), int(rows))
         cached = self._same_sn_dim_count_cache.get(key)
         if cached is not None:
@@ -267,6 +274,26 @@ class HybridVisionPipeline:
                 cnt += 1
         self._same_sn_dim_count_cache[key] = cnt
         return cnt
+
+    def _current_pricing_token(self) -> object | None:
+        db = getattr(self, "db", None)
+        return getattr(db, "pricing_token", getattr(db, "_snap", db))
+
+    def _refresh_price_dependent_caches(self) -> object | None:
+        """真实改价可能影响任意分支的价格拒识；同金额报价保持复用，历史对象保持冻结。"""
+        token = self._current_pricing_token()
+        if token is None:
+            return None
+        if self._cache_pricing_token is not token:
+            self.cache.clear()
+            self._last_frame_thumb = None
+            self._last_grid_out = None
+            self._last_output = None
+            self._last_sn_box_map = {}
+            self._has_pending_work = False
+            self._hover_scanned_key = None
+        self._cache_pricing_token = token
+        return token
 
     def _clear_active_frame_state(self) -> None:
         """清理全部单帧临时缓存，杜绝跨帧坐标串味与内存滞留。"""
@@ -301,7 +328,10 @@ class HybridVisionPipeline:
         with self._ctc_lock:
             self._ctc_scorer = None
             self._ctc_init_attempted = False
-            self._ctc_db_snap_id = -1
+            self._ctc_db_token = None
+            self._ctc_ocr_owner = None
+            self._ctc_ocr_engine = None
+            self._ctc_vocab = None
         self._clear_active_frame_state()
         self.lab_reranker.clear_cache()
         self._icon_fg_cache.clear()
@@ -315,12 +345,14 @@ class HybridVisionPipeline:
     ) -> FrameOutput:
         """处理单帧游戏画面，返回所有应渲染的极简价签。"""
         try:
-            return self._process_frame_impl(
-                bgr_frame=bgr_frame,
-                cursor_pos=cursor_pos,
-                force_hover_scan=force_hover_scan,
-                now_ts=now_ts,
-            )
+            with getattr(getattr(self, "db", None), "read_snapshot", nullcontext)():
+                self._refresh_price_dependent_caches()
+                return self._process_frame_impl(
+                    bgr_frame=bgr_frame,
+                    cursor_pos=cursor_pos,
+                    force_hover_scan=force_hover_scan,
+                    now_ts=now_ts,
+                )
         finally:
             self._clear_active_frame_state()
 
@@ -392,14 +424,13 @@ class HybridVisionPipeline:
 
         if is_static_frame and self._last_output is not None:
             reused_results = [
-                RecognitionResult(
-                    cell=r.cell,
-                    item=r.item,
-                    confidence=r.confidence,
-                    is_low_confidence=r.is_low_confidence,
-                    matched_via="hover_ocr" if r.matched_via == "hover_ocr" else "cache",
-                    ocr_text=r.ocr_text,
-                    stack_count=r.stack_count,
+                replace(
+                    r,
+                    matched_via=(
+                        r.matched_via
+                        if r.is_low_confidence or r.matched_via == "hover_ocr" or r.matched_via.startswith("inspect_")
+                        else "cache"
+                    ),
                 )
                 for r in self._last_output.results
             ]
@@ -423,6 +454,14 @@ class HybridVisionPipeline:
                 tags=tags,
                 results=reused_results,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                inspect_summaries=list(self._last_output.inspect_summaries),
+                region_summaries=(
+                    compute_region_summaries(tags, self._last_output.grid_regions, self.cfg.display)
+                    if self._last_output.grid_regions
+                    else list(self._last_output.region_summaries)
+                ),
+                source_frame_id=self._last_output.source_frame_id,
+                grid_regions=list(self._last_output.grid_regions),
             )
             self._last_output = out
             return out
@@ -727,6 +766,7 @@ class HybridVisionPipeline:
             results=final_results,
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             region_summaries=region_summaries,
+            grid_regions=list(self._active_grid_regions),
         )
         self._last_frame_thumb = thumb
         self._last_output = out
@@ -742,11 +782,13 @@ class HybridVisionPipeline:
     ) -> FrameOutput:
         """快捷键单次全屏高精度扫描（<3s 预算）：YOLO11n+经典网格融合 + 全量 DINOv2 + 三阶段增强 OCR + 悬停精查。"""
         try:
-            return self._scan_snapshot_high_precision_impl(
-                bgr_frame=bgr_frame,
-                cursor_pos=cursor_pos,
-                max_budget_sec=max_budget_sec,
-            )
+            with getattr(getattr(self, "db", None), "read_snapshot", nullcontext)():
+                self._refresh_price_dependent_caches()
+                return self._scan_snapshot_high_precision_impl(
+                    bgr_frame=bgr_frame,
+                    cursor_pos=cursor_pos,
+                    max_budget_sec=max_budget_sec,
+                )
         finally:
             self._clear_active_frame_state()
 
@@ -2007,6 +2049,7 @@ class HybridVisionPipeline:
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             inspect_summaries=inspect_summaries,
             region_summaries=region_summaries,
+            grid_regions=list(self._active_grid_regions),
             stage_ms=stage_ms,
             circuit_breakers=circuit_breakers,
         )
@@ -2039,7 +2082,7 @@ class HybridVisionPipeline:
                 new_tags.append(tag)
         locked_out.tags = new_tags
         locked_out.region_summaries = compute_region_summaries(
-            new_tags, self._active_grid_regions, self.cfg.display
+            new_tags, locked_out.grid_regions, self.cfg.display
         )
         return True
 
@@ -3066,49 +3109,76 @@ class HybridVisionPipeline:
         return None
 
     def _get_ctc_scorer(self) -> HybridCtcScorer | None:
-        """懒加载混合闭集 CTC 似然打分器（线程安全加锁，绑定 DB 快照 ID，避免预热线程与首帧 F2 竞态导致静默关闭）。"""
-        if not self.enable_ctc:
-            return None
-        cur_snap_id = id(getattr(self.db, "_snap", self.db))
-        if self._ctc_scorer is not None and (
-            self._ctc_db_snap_id == cur_snap_id or self._ctc_db_snap_id == -1
-        ):
-            self._ctc_db_snap_id = cur_snap_id
-            return self._ctc_scorer
+        """同一 DB 与 OCR 模型生命周期只初始化一次；失败后换来源或 reset 才重试。"""
         with self._ctc_lock:
-            cur_snap_id = id(getattr(self.db, "_snap", self.db))
-            if self._ctc_scorer is not None and (
-                self._ctc_db_snap_id == cur_snap_id or self._ctc_db_snap_id == -1
-            ):
-                self._ctc_db_snap_id = cur_snap_id
-                return self._ctc_scorer
-            if not self.ocr.enabled:
+            ocr = self.ocr
+            if not self.enable_ctc or not ocr.enabled:
+                self._ctc_scorer = None
+                self._ctc_init_attempted = False
+                self._ctc_ocr_owner = None
+                self._ctc_ocr_engine = None
+                self._ctc_vocab = None
                 return None
-            if self._ctc_init_attempted and self._ctc_db_snap_id == cur_snap_id:
-                return None
-            if not hasattr(self.ocr, "get_rec_vocab"):
-                self._ctc_db_snap_id = cur_snap_id
-                self._ctc_init_attempted = True
-                return None
-            vocab = self.ocr.get_rec_vocab()
-            if not vocab:
-                self._ctc_db_snap_id = cur_snap_id
-                self._ctc_init_attempted = True
-                return None
+            token = getattr(self.db, "recognition_token", getattr(self.db, "_snap", self.db))
+            engine = getattr(ocr, "_engine", ocr)
+            if self._ctc_ocr_owner is not ocr or self._ctc_ocr_engine is not engine:
+                self._ctc_ocr_owner = ocr
+                self._ctc_ocr_engine = engine
+                self._ctc_vocab = None
+                self._ctc_init_attempted = False
+            if self._ctc_db_token is not token:
+                self._ctc_db_token = token
+                self._ctc_init_attempted = False
             try:
-                scorer = HybridCtcScorer(db=self.db, ocr_vocab=vocab)
+                if self._ctc_vocab is None:
+                    if self._ctc_init_attempted:
+                        return None
+                    self._ctc_init_attempted = True
+                    previous = self._ctc_scorer
+                    self._ctc_scorer = None
+                    if not hasattr(ocr, "get_rec_vocab"):
+                        return None
+                    vocab = ocr.get_rec_vocab()
+                    # get_rec_vocab 可触发首次懒加载，记录加载后的固定模型引用。
+                    self._ctc_ocr_engine = getattr(ocr, "_engine", ocr)
+                    if not vocab:
+                        return None
+                    if self.ocr is not ocr or not self.enable_ctc or not ocr.enabled:
+                        return None
+                    self._ctc_vocab = tuple(vocab)
+                    self._ctc_scorer = previous
+                    self._ctc_init_attempted = False
+                scorer = self._ctc_scorer
+                if (
+                    scorer is not None
+                    and scorer.recognition_token is token
+                    and (scorer.ocr_vocab is self._ctc_vocab or scorer.ocr_vocab == self._ctc_vocab)
+                ):
+                    self._ctc_vocab = scorer.ocr_vocab
+                    return scorer
+                self._ctc_scorer = None
+                if self._ctc_init_attempted:
+                    return None
+                self._ctc_init_attempted = True
+                scorer = HybridCtcScorer(db=self.db, ocr_vocab=list(self._ctc_vocab))
+                if (
+                    getattr(self.db, "recognition_token", getattr(self.db, "_snap", self.db)) is not token
+                    or self.ocr is not ocr
+                    or getattr(ocr, "_engine", ocr) is not self._ctc_ocr_engine
+                    or not self.enable_ctc
+                    or not ocr.enabled
+                ):
+                    return None
                 self._ctc_scorer = scorer
+                self._ctc_vocab = scorer.ocr_vocab
                 logger.info(
                     "混合闭集 CTC 打分器初始化完成 (sliced_vocab=%d/%d)",
                     scorer.vocab_slice_size,
-                    len(vocab),
+                    len(self._ctc_vocab),
                 )
             except Exception as exc:
-                logger.warning("混合闭集 CTC 打分器初始化失败，跳过闭集打分: %s", exc)
                 self._ctc_scorer = None
-            finally:
-                self._ctc_db_snap_id = cur_snap_id
-                self._ctc_init_attempted = True
+                logger.warning("混合闭集 CTC 打分器初始化失败，跳过闭集打分: %s", exc)
             return self._ctc_scorer
 
     def _should_run_ctc_scoring(

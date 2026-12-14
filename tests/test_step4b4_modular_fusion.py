@@ -18,7 +18,7 @@ from tkf_price.data.icon_index import IconIndex, VisualCandidate
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import SyncPayload
 from tkf_price.models import GridCellBox, ItemRecord, PriceSource
-from tkf_price.vision.ctc_scorer import CtcScoreResult
+from tkf_price.vision.ctc_scorer import CtcScoreResult, HybridCtcScorer
 from tkf_price.vision.fusion_matcher import (
     CALIBRATION_FEATURE_NAMES,
     DEFAULT_CALIBRATED_WEIGHTS,
@@ -152,7 +152,7 @@ def test_precision_guards_single_cjk_noise_ocr_high_value_and_1char_ammo(tmp_pat
         visual_cands=[],
     )
     # 规范单字母弹药 "9 p gzh" -> "P" 精确匹配 (text_score=100.0) 不被误杀
-    db = PriceDatabase(tmp_path / "pg.db", mode="pve")
+    db = PriceDatabase(tmp_path / "pg.db")
     db.save_sync_payload(_mk_payload([ammo_p]))
     norm_p = normalize_legacy_shortname(
         cell=GridCellBox(0, 0, 63, 63, 1, 1),
@@ -228,7 +228,7 @@ def test_inspect_graph_scope_caliber_and_default_preset_prior(tmp_path: Path) ->
     mod_other = _mk_item("mod_mpx_lsha", "MPX 9x19 护木", "LSHA", 48_000, tags=["mods"])
     mod_illegal = _mk_item("mod_ak", "AK 7.62x39 枪托", "LSHA", 35_000, tags=["mods"])
 
-    db = PriceDatabase(tmp_path / "ig.db", mode="pve")
+    db = PriceDatabase(tmp_path / "ig.db")
     db.save_sync_payload(
         _mk_payload(
             [gun, mod_factory, mod_other, mod_illegal],
@@ -303,7 +303,7 @@ def test_fusion_matcher_calibration_probes_and_all_three_rejection_modes(tmp_pat
     purp_b = _mk_item("pb", "高档配件B", "XMODB", 400_000, tags=["mods"])
     barrel_18 = _mk_item("b18", "18 英寸 AR-10 枪管", "AR-10 18", 40_000, tags=["mods"], en_name="18 inch AR-10 barrel")
 
-    db = PriceDatabase(tmp_path / "fm.db", mode="pve")
+    db = PriceDatabase(tmp_path / "fm.db")
     db.save_sync_payload(
         _mk_payload([v_blue_a, v_blue_b, twin_hi, twin_lo, k306, k308, red_a, purp_b, barrel_18])
     )
@@ -411,7 +411,7 @@ def test_fusion_matcher_calibration_probes_and_all_three_rejection_modes(tmp_pat
 def test_config_hot_reload_sync_floor_and_ctc_thread_safety(tmp_path: Path) -> None:
     """验证热重载配置原子同步到 FusionMatcher/WeaponInspector、low_confidence_floor 真实生效及 CTC 并发安全。"""
     it = _mk_item("med1", "AI-2 急救包", "AI-2", 14_000, tags=["meds"])
-    db = PriceDatabase(tmp_path / "cfg_eff.db", mode="pve")
+    db = PriceDatabase(tmp_path / "cfg_eff.db")
     db.save_sync_payload(_mk_payload([it]))
     idx = IconIndex({})
     cell = GridCellBox(50, 50, 63, 63, 1, 1)
@@ -459,11 +459,10 @@ def test_config_hot_reload_sync_floor_and_ctc_thread_safety(tmp_path: Path) -> N
         def get_rec_vocab(self) -> list[str]:
             return ["blank", "A", "I", "-", "2"]
 
-    class _SlowCtc:
-        vocab_slice_size = 5
-
-        def __init__(self, db: object, ocr_vocab: list[str]) -> None:
+    class _SlowCtc(HybridCtcScorer):
+        def __init__(self, db: PriceDatabase, ocr_vocab: list[str]) -> None:
             time.sleep(0.05)
+            super().__init__(db, ocr_vocab)
 
     pipe_ctc = HybridVisionPipeline(cfg=load_config(), db=db, icon_index=idx, ocr=_FakeOcr())  # type: ignore[arg-type]
     out_scorers: list[object] = []
@@ -481,6 +480,8 @@ def test_config_hot_reload_sync_floor_and_ctc_thread_safety(tmp_path: Path) -> N
         t2.join()
     assert len(out_scorers) == 2
     assert out_scorers[0] is not None and out_scorers[0] is out_scorers[1]
+    assert isinstance(out_scorers[0], HybridCtcScorer)
+    assert out_scorers[0].ocr_vocab == ("blank", "A", "I", "-", "2")
 
 
 def test_risk_coverage_tie_permutation_invariance() -> None:

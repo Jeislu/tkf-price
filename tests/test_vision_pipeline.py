@@ -5,6 +5,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw
+from priced_catalog import save_priced_catalog
 
 from tkf_price.config import load_config
 from tkf_price.data.icon_index import IconIndexBuilder
@@ -147,10 +148,10 @@ def test_full_hybrid_pipeline_synthetic_1080p(tmp_path: Path) -> None:
     for uid, sp in sprites.items():
         sp.save(icons_dir / f"{uid}.webp", format="WEBP", lossless=True)
 
-    db = PriceDatabase(db_path, mode="pvp")
-    db.save_sync_payload(
+    db = PriceDatabase(db_path)
+    save_priced_catalog(
+        db,
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
-        mode="pvp",
     )
 
     builder = IconIndexBuilder(icons_dir=icons_dir, index_path=index_path)
@@ -372,8 +373,9 @@ def test_pipeline_suppresses_contradicted_and_low_conf_red_fallbacks(tmp_path: P
     from tkf_price.models import GridCellBox
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "p.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "p.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(uid="everclear", name="Everclear两级净水器", short_name="Everclear", width=2, height=2, best_price=1_180_000, best_source=PriceSource.FLEA),
@@ -385,7 +387,6 @@ def test_pipeline_suppresses_contradicted_and_low_conf_red_fallbacks(tmp_path: P
             eur_to_rub=165.0,
             synced_at="2026-12-01",
         ),
-        mode="pve",
     )
 
     class _FixedOcr(OcrEngine):
@@ -467,8 +468,9 @@ def test_dogtag_high_visual_not_suppressed_by_player_username(tmp_path: Path) ->
     from tkf_price.models import GridCellBox
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "dogtag.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "dogtag.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -499,7 +501,6 @@ def test_dogtag_high_visual_not_suppressed_by_player_username(tmp_path: Path) ->
             eur_to_rub=165.0,
             synced_at="2026-12-01",
         ),
-        mode="pve",
     )
 
     class _UserOcr(OcrEngine):
@@ -591,7 +592,7 @@ def test_fmj_loose_ammo_beats_ammobox_on_visual_score(tmp_path: Path) -> None:
     from tkf_price.models import GridCellBox
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "fmj.db", mode="pve")
+    db = PriceDatabase(tmp_path / "fmj.db")
     items: list[ItemRecord] = [
         ItemRecord(
             uid=f"box_fmj_{i}",
@@ -620,9 +621,9 @@ def test_fmj_loose_ammo_beats_ammobox_on_visual_score(tmp_path: Path) -> None:
             best_source=PriceSource.TRADER,
         )
     )
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
-        mode="pve",
     )
 
     class _FmjOcr(OcrEngine):
@@ -668,8 +669,9 @@ def test_punctuation_ocr_not_distinctive_and_high_price_exact_short_requires_vis
     from tkf_price.models import GridCellBox
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "high_price_guard.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "high_price_guard.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -700,7 +702,6 @@ def test_punctuation_ocr_not_distinctive_and_high_price_exact_short_requires_vis
             eur_to_rub=165.0,
             synced_at="2026-12-01",
         ),
-        mode="pve",
     )
 
     class _CardOcr(OcrEngine):
@@ -855,8 +856,9 @@ def test_scrolled_edge_clipped_item_and_single_cjk_recovery(tmp_path: Path) -> N
     from tkf_price.models import GridCellBox
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "edge.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "edge.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -885,7 +887,6 @@ def test_scrolled_edge_clipped_item_and_single_cjk_recovery(tmp_path: Path) -> N
             eur_to_rub=165.0,
             synced_at="2026-12-01",
         ),
-        mode="pve",
     )
 
     class _EdgeOcr(OcrEngine):
@@ -951,8 +952,9 @@ def test_p0_adversarial_precision_and_badge_guardrails(tmp_path: Path) -> None:
     assert OcrEngine._fix_shortname_typos("7N39") == "7N39"
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "p0_reg.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "p0_reg.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -1069,7 +1071,6 @@ def test_p0_adversarial_precision_and_badge_guardrails(tmp_path: Path) -> None:
             eur_to_rub=165.0,
             synced_at="2026-12-02",
         ),
-        mode="pve",
     )
 
     # 4) 全局混淆匹配 M4AI -> M4A1
@@ -1150,8 +1151,9 @@ def test_wave2_adversarial_p0_and_speed_regressions(tmp_path: Path) -> None:
     assert OcrEngine._parse_stack_qty("30/30", 60) is None
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "w2_reg.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "w2_reg.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -1268,7 +1270,6 @@ def test_wave2_adversarial_p0_and_speed_regressions(tmp_path: Path) -> None:
             eur_to_rub=165.0,
             synced_at="2026-12-02",
         ),
-        mode="pve",
     )
 
     dim_1x1 = [it.uid for it in db.candidates_by_dims(1, 1)]
@@ -1342,7 +1343,7 @@ def test_wave3_systems_and_p0_regressions(tmp_path: Path) -> None:
     from tkf_price.vision.grid_detector import GridDetector
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "w3_reg.db", mode="pve")
+    db = PriceDatabase(tmp_path / "w3_reg.db")
     filler = [
         ItemRecord(
             uid=f"item_{i:02d}",
@@ -1456,7 +1457,8 @@ def test_wave3_systems_and_p0_regressions(tmp_path: Path) -> None:
             best_source=PriceSource.FLEA,
         ),
     ]
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=filler + special,
             source_endpoint="test",
@@ -1464,7 +1466,6 @@ def test_wave3_systems_and_p0_regressions(tmp_path: Path) -> None:
             eur_to_rub=165.0,
             synced_at="2026-12-02",
         ),
-        mode="pve",
     )
 
     # 1) 动态 pool_uids 零缓存键碰撞
@@ -1571,8 +1572,9 @@ def test_wave4_micro_patch_regressions(tmp_path: Path) -> None:
     from tkf_price.vision.pipeline import FrameOutput
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "w4_reg.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "w4_reg.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -1629,7 +1631,6 @@ def test_wave4_micro_patch_regressions(tmp_path: Path) -> None:
             eur_to_rub=165.0,
             synced_at="2026-12-02",
         ),
-        mode="pve",
     )
 
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
@@ -1741,8 +1742,9 @@ def test_wave5_1080p_ga_fixes(tmp_path: Path) -> None:
     assert normalize_text("МP-155 Ultima") == "mp155ultima"
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "w5_ga.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "w5_ga.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -1849,7 +1851,6 @@ def test_wave5_1080p_ga_fixes(tmp_path: Path) -> None:
             eur_to_rub=165.0,
             synced_at="2026-12-02",
         ),
-        mode="pve",
     )
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
 
@@ -2011,8 +2012,9 @@ def test_phase1_directml_fallback_and_half_area_guard(tmp_path: Path, monkeypatc
 
     # 2) 通用半面积跨桶保护：3×2 格子 + ocr='1Tac2'（无视觉支持）严禁命中 3×1 Glock 17 Tac 2
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "half_area.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "half_area.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -2061,8 +2063,9 @@ def test_phase1_single_cjk_keycard_and_armband_slot_guards(tmp_path: Path, monke
     from tkf_price.models import GridCellBox
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "p0_guards.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "p0_guards.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -2318,8 +2321,9 @@ def test_phase2_1_inspect_straddle_and_ambiguous_twin_guards(tmp_path: Path) -> 
 
     # C) 同简称 + 视觉不可区分双胞胎（如 6 把 '保险箱' 钥匙 7,000 vs 51,111）对称硬拦截
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "p21_twin.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "p21_twin.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -2364,7 +2368,6 @@ def test_phase2_1_inspect_straddle_and_ambiguous_twin_guards(tmp_path: Path) -> 
             eur_to_rub=165.0,
             synced_at="2026-12-01",
         ),
-        mode="pve",
     )
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
     cell = GridCellBox(x=0, y=0, w=63, h=63, cols=1, rows=1)
@@ -2444,8 +2447,9 @@ def test_phase3_weapon_inspector_pricing_caliber_mag_and_rendering(tmp_path: Pat
     from tkf_price.vision.weapon_inspector import WeaponInspector
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "p3_winsp.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "p3_winsp.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -2559,7 +2563,6 @@ def test_phase3_weapon_inspector_pricing_caliber_mag_and_rendering(tmp_path: Pat
             eur_to_rub=165.0,
             synced_at="2026-12-02",
         ),
-        mode="pve",
     )
 
     class _FakeMagOcr(OcrEngine):
@@ -2679,7 +2682,8 @@ def test_phase3_weapon_inspector_pricing_caliber_mag_and_rendering(tmp_path: Pat
     assert tag_base_only.detail_text == ""
 
     # (c) token_set_ratio 短候选长度折算：'MCX/MPX' 绝不可高分误配短简称 'MCX' 握把！
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -2700,7 +2704,6 @@ def test_phase3_weapon_inspector_pricing_caliber_mag_and_rendering(tmp_path: Pat
             eur_to_rub=165.0,
             synced_at="2026-12-02",
         ),
-        mode="pve",
     )
     mcx_uids = db.mod_candidate_uids()
     mcx_items = [it for u in mcx_uids if (it := db.get(u)) is not None]
@@ -2845,7 +2848,7 @@ def test_step4b1_icon_index_precomputed_fg_stats_and_legacy_compat(tmp_path: Pat
     (icons_dir / "gpu.webp").unlink()
     cfg = load_config()
     cfg.data.data_dir = str(tmp_path)
-    db = PriceDatabase(tmp_path / "p.db", mode="pve")
+    db = PriceDatabase(tmp_path / "p.db")
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=reloaded, ocr=OcrEngine(enabled=False))
     assert pipe._get_icon_fg_stats("gpu", portrait=False) == st_gpu_land
     assert pipe._get_icon_fg_stats("gpu", portrait=True) == st_gpu_port
@@ -2867,8 +2870,9 @@ def test_step4b1_weapon_inspect_full_slot_coverage_and_low_conf_gate(tmp_path: P
     from tkf_price.vision.weapon_inspector import DetectedInspectWindow, WeaponInspector
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "wi_gate.db", mode="pve")
-    db.save_sync_payload(
+    db = PriceDatabase(tmp_path / "wi_gate.db")
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[
                 ItemRecord(
@@ -2929,7 +2933,6 @@ def test_step4b1_weapon_inspect_full_slot_coverage_and_low_conf_gate(tmp_path: P
             eur_to_rub=165.0,
             synced_at="2026-12-03",
         ),
-        mode="pve",
     )
 
     class _MockInspectOcr(OcrEngine):
@@ -3005,7 +3008,7 @@ def test_step4b1_noflea_ammobox_still_prefers_flea_sibling(tmp_path: Path) -> No
     from tkf_price.models import GridCellBox
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "ammosib.db", mode="pve")
+    db = PriceDatabase(tmp_path / "ammosib.db")
     bt_noflea = ItemRecord(
         uid="bt_noflea",
         name="5.45x39mm BT弹药包（120发装）",
@@ -3036,7 +3039,8 @@ def test_step4b1_noflea_ammobox_still_prefers_flea_sibling(tmp_path: Path) -> No
         best_price=70_320,
         best_source=PriceSource.TRADER,
     )
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[bt_noflea, bt_flea, bs_only_noflea],
             source_endpoint="test",
@@ -3044,7 +3048,6 @@ def test_step4b1_noflea_ammobox_still_prefers_flea_sibling(tmp_path: Path) -> No
             eur_to_rub=165.0,
             synced_at="2026-12-03",
         ),
-        mode="pve",
     )
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
     cell = GridCellBox(0, 0, 126, 63, 2, 1)
@@ -3059,7 +3062,7 @@ def test_step4b2_scroll_clipped_bottom_edge_recovery(tmp_path: Path) -> None:
     from tkf_price.models import GridCellBox
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "clipped_4b2.db", mode="pve")
+    db = PriceDatabase(tmp_path / "clipped_4b2.db")
     items = [
         ItemRecord(
             uid="rpk_mb_1x1",
@@ -3084,7 +3087,8 @@ def test_step4b2_scroll_clipped_bottom_edge_recovery(tmp_path: Path) -> None:
             background_color="blue",
         ),
     ]
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=items,
             source_endpoint="test",
@@ -3092,7 +3096,6 @@ def test_step4b2_scroll_clipped_bottom_edge_recovery(tmp_path: Path) -> None:
             eur_to_rub=165.0,
             synced_at="2026-12-03",
         ),
-        mode="pve",
     )
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
     pipe._active_cell_px = 63.0
@@ -3124,7 +3127,7 @@ def test_step4b2_bg_color_soft_feature_never_hard_filters(tmp_path: Path) -> Non
     from tkf_price.models import GridCellBox
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "bg_soft_4b2.db", mode="pve")
+    db = PriceDatabase(tmp_path / "bg_soft_4b2.db")
     items = [
         ItemRecord(
             uid="item_violet",
@@ -3149,7 +3152,8 @@ def test_step4b2_bg_color_soft_feature_never_hard_filters(tmp_path: Path) -> Non
             background_color="blue",
         ),
     ]
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=items,
             source_endpoint="test",
@@ -3157,7 +3161,6 @@ def test_step4b2_bg_color_soft_feature_never_hard_filters(tmp_path: Path) -> Non
             eur_to_rub=165.0,
             synced_at="2026-12-03",
         ),
-        mode="pve",
     )
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
     # 实机紫底 BGR=(40, 25, 36)
@@ -3197,7 +3200,7 @@ def test_step4b2_weapon_inspect_default_preset_alias_and_shared_shortname(tmp_pa
     """Step 4B-2：检视窗针对旧译名碰撞通过 `defaultPreset` 召回原厂合法配件，且同简称碰撞由 DINOv2 原始视觉分决胜。"""
     from tkf_price.vision.weapon_inspector import WeaponInspector
 
-    db = PriceDatabase(tmp_path / "inspect_4b2.db", mode="pve")
+    db = PriceDatabase(tmp_path / "inspect_4b2.db")
     sig_lsha = ItemRecord(
         uid="sig_lsha",
         name="SIG Sauer 枪托锁定铰链套件",
@@ -3242,7 +3245,8 @@ def test_step4b2_weapon_inspect_default_preset_alias_and_shared_shortname(tmp_pa
         best_price=20_000,
         best_source=PriceSource.FLEA,
     )
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=[sig_lsha, mpx_grip, svds_mb, svds_hg],
             source_endpoint="test",
@@ -3250,7 +3254,6 @@ def test_step4b2_weapon_inspect_default_preset_alias_and_shared_shortname(tmp_pa
             eur_to_rub=165.0,
             synced_at="2026-12-03",
         ),
-        mode="pve",
     )
 
     class _FakeDeep:

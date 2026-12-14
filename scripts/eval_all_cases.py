@@ -2,7 +2,7 @@
 """全量测试集自动化评测与价格导向防退化门禁脚本（Step 4B-0 升级版）。
 
 特性：
-1. 强制像素 MD5 去重校验，严禁重复图污染汇总指标；
+1. 强制包含 shape/dtype 的像素 SHA-256 去重校验，严禁重复图污染汇总指标；
 2. 统一走生产默认路径 `scan_snapshot_high_precision`（< 3s 精度优先模式），绝不抽样、绝不换路径；
 3. 支持 `--state-gate-mode {both,e2e,skip}`：同时端到端评测 `skip_state_gate=False`（真实状态门控）与 `True`；
 4. 若 `manifest.json` 含 `gt_path` 或传入 `--gt-dir`，自动调用 `auto_gt_scorer.py` 输出显示价格错误率、
@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import platform
 import subprocess
 import sys
 import time
@@ -38,6 +40,15 @@ from tkf_price.overlay.annotator import render_tags_on_bgr  # noqa: E402
 from tkf_price.vision.ocr_engine import OcrEngine  # noqa: E402
 from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline  # noqa: E402
 from tkf_price.vision.state_detector import InventoryStateDetector  # noqa: E402
+
+IMAGE_IDENTITY_VERSION = "shape-dtype-pixels-v1"
+
+
+def image_identity(image) -> str:
+    """像素身份包含尺寸及类型，避免相同字节流被不同形状解释。"""
+    metadata = json.dumps({"shape": list(image.shape), "dtype": image.dtype.str},
+                          sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(metadata + b"\0" + image.tobytes(order="C")).hexdigest()
 
 
 def _dump_items(out: FrameOutput) -> list[dict[str, Any]]:
@@ -93,7 +104,7 @@ def main() -> int:
     parser.add_argument("--manifest", required=True, help="测试集 manifest.json 路径")
     parser.add_argument("--out-dir", required=True, help="输出报告 JSON、评分卡与渲染图目录")
     parser.add_argument("--budget-sec", type=float, default=2.75, help="单帧扫描预算上限（秒，默认 2.75s < 3s）")
-    parser.add_argument("--mode", choices=["pve", "pvp"], default="pve", help="物价模式")
+    parser.add_argument("--mode", choices=["pve"], default="pve", help=argparse.SUPPRESS)
     parser.add_argument(
         "--state-gate-mode",
         choices=["both", "e2e", "skip"],
@@ -101,7 +112,9 @@ def main() -> int:
         help="状态门控模式：both=同时评测端到端 skip_state_gate=False 与 True（默认）；e2e=仅端到端；skip=仅跳过门控",
     )
     parser.add_argument("--gt-dir", type=Path, default=None, help="可选：外部 gt/*.json 目录（若 manifest 未含 gt_path）")
-    parser.add_argument("--baseline", type=Path, default=None, help="可选：基线评分 JSON，启用 CI 零退化门禁")
+    parser.add_argument("--baseline", type=Path, default=None, help="发布回归所需的基线评分 JSON")
+    parser.add_argument("--local-run", action="store_true", help="本地试跑；报告明确标记，不能视为回归门禁通过")
+    parser.add_argument("--data-dir", type=Path, default=None, help="显式指定本地评测数据库、索引和模型目录")
     parser.add_argument(
         "--rec-model-type",
         choices=["tiny", "small", "medium"],
@@ -117,9 +130,19 @@ def main() -> int:
         help="检测器选择（auto=优先 Apache-2.0 RTMDet-tiny 四类模型，否则兼容旧 YOLO/经典网格）",
     )
     parser.add_argument("--rtmdet-model", type=Path, default=None, help="可选：自定义 RTMDet-tiny ONNX 模型路径（用于 FP32 vs INT8 A/B）")
-    parser.add_argument("--cold-start-check", action="store_true", help="额外记录全新冷启动首帧耗时（不缓存 CTC/Lab）")
+    parser.add_argument("--cold-start-check", action="store_true", help="另计管线预热前首次扫描，不含进程启动与模型加载")
     parser.add_argument("--no-renders", action="store_true", help="不写出调试框渲染图（加速纯回归评测）")
     args = parser.parse_args()
+
+    if args.baseline is not None and not args.baseline.is_file():
+        print(f"ERROR: baseline not found: {args.baseline}", file=sys.stderr)
+        return 2
+    if args.baseline is None and not args.local_run:
+        print("ERROR: --baseline is required for regression; use --local-run for a local trial", file=sys.stderr)
+        return 2
+    if args.state_gate_mode == "skip" and not args.local_run:
+        print("ERROR: regression requires E2E state gating; skip mode is a local trial only", file=sys.stderr)
+        return 2
 
     manifest_path = Path(args.manifest)
     out_dir = Path(args.out_dir)
@@ -132,35 +155,49 @@ def main() -> int:
     if not manifest:
         print("ERROR: manifest is empty", file=sys.stderr)
         return 1
+    for entry in manifest:
+        for field in ("path", "gt_path"):
+            if entry.get(field) and not Path(entry[field]).is_absolute():
+                entry[field] = str((manifest_path.parent / entry[field]).resolve())
+    names = [entry["name"] for entry in manifest]
+    if len(set(names)) != len(names):
+        print("ERROR: duplicate case names in manifest", file=sys.stderr)
+        return 1
+    gt_by_case = load_gt_map(manifest_path=manifest_path, gt_dir=args.gt_dir)
+    if not args.local_run and set(gt_by_case) != set(names):
+        print("ERROR: regression requires ground truth for every manifest case, with no extra cases", file=sys.stderr)
+        return 2
 
-    # 1. 严格像素 MD5 去重校验
-    seen_md5: dict[str, str] = {}
+    # 1. 严格校验包含 shape / dtype 的像素身份。
+    seen_image_ids: dict[str, str] = {}
+    image_sha256: dict[str, str] = {}
     for entry in manifest:
         im = cv2.imread(entry["path"])
         if im is None:
             print(f"ERROR: cannot read image {entry['path']}", file=sys.stderr)
             return 1
-        md5 = hashlib.md5(im.tobytes()).hexdigest()
-        if md5 in seen_md5:
+        digest = image_identity(im)
+        if digest in seen_image_ids:
             print(
-                f"ERROR: duplicate pixel MD5 detected: {entry['name']} == {seen_md5[md5]}",
+                f"ERROR: duplicate image identity detected: {entry['name']} == {seen_image_ids[digest]}",
                 file=sys.stderr,
             )
             return 1
-        seen_md5[md5] = entry["name"]
+        seen_image_ids[digest] = entry["name"]
+        image_sha256[entry["name"]] = digest
 
     cfg = load_config()
-    cfg.game.mode = args.mode
     cfg.vision.scan_timeout_sec = args.budget_sec
-    data_dir = cfg.data.resolved_data_dir(base_dir=Path(__file__).resolve().parent.parent)
+    data_dir = args.data_dir.resolve() if args.data_dir is not None else cfg.data.resolved_data_dir(base_dir=Path(__file__).resolve().parent.parent)
 
-    db = PriceDatabase(data_dir / "tarkov_prices.db", mode=cfg.game.mode)
+    db = PriceDatabase(data_dir / "tarkov_prices.db")
     icon_idx = IconIndex.load(data_dir / "icon_index.npz")
     deep_idx = DeepVisualIndex.load(
         data_dir / "deep_index.npz",
         data_dir / "models" / DINOV2_MODEL_FILENAME,
     )
-    ocr = OcrEngine(enabled=True, rec_model_type=args.rec_model_type)
+    ocr = OcrEngine(enabled=True, rec_model_type=args.rec_model_type,
+                    models_dir=data_dir / "models" if args.data_dir is not None else None)
     ocr.warm_up()
 
     from tkf_price.vision.rtmdet_detector import RTMDET_MODEL_FILENAME, RtmDetGridDetector
@@ -233,6 +270,7 @@ def main() -> int:
         cold_ms = round((time.perf_counter() - t_cold) * 1000.0, 1)
         cold_start_report = {
             "case": warmup_entry["name"],
+            "shape": [first_im.shape[1], first_im.shape[0]],
             "elapsed_ms": cold_ms,
             "stage_ms": dict(out_cold.stage_ms),
             "circuit_breakers": dict(out_cold.circuit_breakers),
@@ -243,7 +281,7 @@ def main() -> int:
     if enable_ctc:
         pipeline_e2e._get_ctc_scorer()
         pipeline_skip._ctc_scorer = pipeline_e2e._ctc_scorer
-        pipeline_skip._ctc_db_snap_id = pipeline_e2e._ctc_db_snap_id
+        pipeline_skip._ctc_db_token = pipeline_e2e._ctc_db_token
         pipeline_skip._ctc_init_attempted = True
     if first_im is not None:
         pipeline_e2e.scan_snapshot_high_precision(first_im, max_budget_sec=args.budget_sec)
@@ -323,6 +361,8 @@ def main() -> int:
             "state_det": [sd_new, sd_act],
             "e2e_inventory_open": e2e_open,
             "e2e_elapsed_ms": e2e_elapsed_ms,
+            "e2e_stage_ms": dict(out_e2e.stage_ms) if out_e2e is not None else {},
+            "e2e_circuit_breakers": dict(out_e2e.circuit_breakers) if out_e2e is not None else {},
             "e2e_tagged_count": e2e_tag_n,
             "elapsed_ms": elapsed_ms,
             "stage_ms": dict(out_skip.stage_ms),
@@ -439,10 +479,17 @@ def main() -> int:
             continue
     manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()[:16]
 
+    runtime = {"system": platform.system(), "release": platform.release(),
+               "arch": platform.machine(), "logical_cpus": os.cpu_count(), "python": platform.python_version()}
+    print("EVALUATION HOST", json.dumps(runtime))
     summary = {
+        "run_kind": "local_trial" if args.local_run else "regression",
+        "dataset_image_sha256": image_sha256,
+        "image_identity_version": IMAGE_IDENTITY_VERSION,
         "provenance": {
+            "runtime": runtime,
             "git_commit": git_commit,
-            "db_mode": args.mode,
+            "db_mode": "pve",
             "requested_rec_model_type": args.rec_model_type,
             "active_rec_model_type": getattr(ocr, "active_rec_model", ""),
             "active_detector": active_detector,
@@ -471,11 +518,12 @@ def main() -> int:
         )
 
     # 3. 自动价格导向真值评分（当 manifest 含 gt_path 或提供 --gt-dir）
-    gt_by_case = load_gt_map(manifest_path=manifest_path, gt_dir=args.gt_dir)
     exit_code = 0
     if gt_by_case:
         score_e2e = score_report(summary, gt_by_case, use_e2e_predictions=True)
         score_skip = score_report(summary, gt_by_case, use_e2e_predictions=False)
+        for score in (score_e2e, score_skip):
+            score["run_kind"] = summary["run_kind"]
         (out_dir / "price_score_e2e.json").write_text(
             json.dumps(score_e2e, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -485,7 +533,7 @@ def main() -> int:
         primary_score = score_skip if args.state_gate_mode == "skip" else score_e2e
         print("\n" + format_scorecard(primary_score))
 
-        if args.baseline is not None and args.baseline.exists():
+        if args.baseline is not None:
             base_score = json.loads(args.baseline.read_text(encoding="utf-8"))
             gate = compare_reports(base_score, primary_score)
             (out_dir / "regression_gate.json").write_text(
@@ -495,6 +543,11 @@ def main() -> int:
             print(json.dumps(gate, ensure_ascii=False, indent=2))
             if not gate["passed"]:
                 exit_code = 2
+    elif args.baseline is not None:
+        print("ERROR: no ground truth available for regression", file=sys.stderr)
+        exit_code = 2
+    if args.local_run:
+        print("LOCAL TRIAL ONLY: this run is not a passing regression gate")
     return exit_code
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -16,13 +17,32 @@ import time
 import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 from urllib.parse import urlparse
 
-import httpx
+from tkf_price import _SOURCE_BOOTSTRAP, _source_import_guard
 
-from tkf_price import __version__ as _LOCAL_APP_VERSION
-from tkf_price.config import _runtime_app_dir, load_config
+with _source_import_guard():
+    import httpx
+
+    from tkf_price import __version__ as _LOCAL_APP_VERSION
+    from tkf_price.config import _runtime_app_dir, load_config
+
+
+def _exclusive_source_operation(function):
+    @wraps(function)
+    def protected(*args, **kwargs):
+        frozen = kwargs.get("is_frozen")
+        if frozen is True or (frozen is None and getattr(sys, "frozen", False)):
+            return function(*args, **kwargs)
+        app_dir = kwargs.get("app_dir") or (args[0] if args else None) or _runtime_app_dir()
+        if _SOURCE_BOOTSTRAP is None:
+            return function(*args, **kwargs)
+        with _SOURCE_BOOTSTRAP.source_guard(Path(app_dir).resolve()):
+            return function(*args, **kwargs)
+    return protected
+
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +59,9 @@ _OFFICIAL_RELEASE_HOSTS: frozenset[str] = frozenset(
     }
 )
 _SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+SOURCE_MANIFEST_NAME = ".source_manifest.json"
+_SOURCE_TRANSACTION_DIR = ".source_update"
+_SOURCE_TRANSACTION_OWNER = b"tkf-price-source-update-v1\n"
 
 _SYNC_ROOT_FILES: tuple[str, ...] = (
     "config.default.yaml",
@@ -237,6 +260,55 @@ def _save_local_commit(data_dir: Path, sha: str) -> None:
         logger.warning("写入版本标记文件失败: %s", exc)
 
 
+def _source_file_hashes(app_dir: Path) -> dict[str, str]:
+    """只记录升级会替换的代码和根文件；用户配置、缓存和模型不参与。"""
+    source = app_dir / "src"
+    if source.is_symlink() or not (source / "tkf_price" / "main.py").is_file():
+        raise RuntimeError("源码目录不完整或包含符号链接，已停止自动更新")
+    paths = list(source.rglob("*")) + [app_dir / name for name in _SYNC_ROOT_FILES]
+    files: dict[str, str] = {}
+    for path in paths:
+        if "__pycache__" in path.parts or path.suffix == ".pyc":
+            continue
+        if path.is_symlink():
+            raise RuntimeError("源码包含符号链接，已停止自动更新")
+        if path.is_file():
+            files[path.relative_to(app_dir).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return dict(sorted(files.items()))
+
+
+def write_source_manifest(app_dir: Path, commit: str, *, published: bool = False) -> Path:
+    """分发打包入口；只有发布流程确认的完整上游源码才可显式标为 published。"""
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise ValueError("源码分发基线必须使用完整的 40 位提交 SHA")
+    path = app_dir / SOURCE_MANIFEST_NAME
+    if path.is_symlink():
+        raise RuntimeError("源码清单不能是符号链接")
+    temp_dir = app_dir / _SOURCE_TRANSACTION_DIR / "staged" if (app_dir / _SOURCE_TRANSACTION_DIR / "journal.json").is_file() else None
+    _write_bytes_atomic(path, _source_manifest_bytes(commit.lower(), bool(published), _source_file_hashes(app_dir)), temp_dir=temp_dir)
+    return path
+
+
+def _validate_source_baseline(app_dir: Path, data_dir: Path) -> None:
+    path = app_dir / SOURCE_MANIFEST_NAME
+    try:
+        if path.is_symlink():
+            raise ValueError("清单为符号链接")
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if (manifest.get("schema_version") != 1 or manifest.get("published") is not True
+                or not re.fullmatch(r"[0-9a-f]{40}", str(manifest.get("commit", "")))):
+            raise ValueError("基线未知或属于未发布源码包")
+        if not manifest.get("files") or manifest["files"] != _source_file_hashes(app_dir):
+            raise ValueError("源码或清单存在本地变动")
+        marker = _marker_path(data_dir)
+        if marker.is_symlink():
+            raise ValueError("版本标记为符号链接")
+        if marker.exists() and marker.read_text(encoding="utf-8").strip() != manifest["commit"]:
+            raise ValueError("版本标记与源码基线不一致")
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise RuntimeError(f"已保护本地源码，停止自动更新：{exc}。请使用新目录安装，或保留修改后手动升级。") from exc
+
+
 def _git_remote_head(app_dir: Path, branch: str, timeout_sec: float = 4.5) -> str:
     """若为 Git 仓库，直接用 git ls-remote 查询远端 HEAD（兼容私有仓库 SSH / Windows 凭据管理器，零限流）。"""
     if not (app_dir / ".git").exists():
@@ -349,6 +421,7 @@ def _parse_iso_timestamp(iso_str: str) -> float | None:
         return None
 
 
+@_exclusive_source_operation
 def check_for_updates(
     app_dir: Path | None = None,
     data_dir: Path | None = None,
@@ -394,6 +467,7 @@ def check_for_updates(
 
     root = (app_dir or _runtime_app_dir()).resolve()
     ddir = (data_dir or (root / "data")).resolve()
+    recover_source_update(root, ddir)
     local_sha = get_local_commit(root, ddir)
 
     try:
@@ -431,19 +505,6 @@ def check_for_updates(
             remote_date=remote_date,
         )
 
-    remote_ts = _parse_iso_timestamp(remote_date)
-    probe_file = root / "src" / "tkf_price" / "main.py"
-    local_ts = probe_file.stat().st_mtime if probe_file.exists() else 0.0
-    if remote_ts is not None and local_ts > 0.0 and remote_ts <= local_ts + 60.0:
-        _save_local_commit(ddir, remote_sha)
-        return UpdateCheckResult(
-            has_update=False,
-            local_sha=remote_sha,
-            remote_sha=remote_sha,
-            remote_message=remote_msg,
-            remote_date=remote_date,
-        )
-
     return UpdateCheckResult(
         has_update=True,
         local_sha="",
@@ -453,11 +514,11 @@ def check_for_updates(
     )
 
 
-def _copy_file_retry(src: Path, dst: Path, retries: int = 4) -> None:
+def _copy_file_retry(src: Path, dst: Path, retries: int = 4, *, temp_dir: Path | None = None) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(retries):
         try:
-            shutil.copy2(src, dst)
+            _write_bytes_atomic(dst, src.read_bytes(), temp_dir=temp_dir)
             return
         except PermissionError:
             if attempt == retries - 1:
@@ -465,7 +526,50 @@ def _copy_file_retry(src: Path, dst: Path, retries: int = 4) -> None:
             time.sleep(0.12 * (attempt + 1))
 
 
-def _sync_source_tree(src_root: Path, dst_root: Path) -> None:
+def _write_bytes_atomic(path: Path, body: bytes, *, temp_dir: Path | None = None) -> None:
+    _SOURCE_BOOTSTRAP._write_bytes_atomic(path, body, temp_dir=temp_dir)
+
+
+def _source_manifest_bytes(commit: str, published: bool, files: dict[str, str]) -> bytes:
+    return (json.dumps({"schema_version": 1, "commit": commit, "published": published,
+                        "files": files}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def _checked_managed_path(root: Path, name: str) -> Path:
+    return _SOURCE_BOOTSTRAP._checked_managed_path(root, name)
+
+
+def _begin_source_transaction(root: Path, data_dir: Path, package_root: Path, new_sha: str) -> Path:
+    transaction = root / _SOURCE_TRANSACTION_DIR
+    transaction.mkdir(exist_ok=False)
+    _write_bytes_atomic(transaction / "owner", _SOURCE_TRANSACTION_OWNER)
+    old_files = _source_file_hashes(root)
+    old_files[SOURCE_MANIFEST_NAME] = hashlib.sha256((root / SOURCE_MANIFEST_NAME).read_bytes()).hexdigest()
+    new_files = _source_file_hashes(package_root)
+    for name in _SYNC_ROOT_FILES:
+        if name not in new_files and name in old_files:
+            new_files[name] = old_files[name]
+    new_manifest = _source_manifest_bytes(new_sha, True, dict(sorted(new_files.items())))
+    new_files[SOURCE_MANIFEST_NAME] = hashlib.sha256(new_manifest).hexdigest()
+    for name in old_files:
+        _write_bytes_atomic(transaction / "backup" / name, _checked_managed_path(root, name).read_bytes())
+    marker = _marker_path(data_dir)
+    journal = {"schema_version": 1, "state": "pending", "commit": new_sha,
+               "old_files": old_files, "new_files": new_files,
+               "dependencies_may_have_changed": False,
+               "old_marker": marker.read_bytes().hex() if marker.exists() else None,
+               "data_dir_sha256": hashlib.sha256(str(data_dir.resolve()).encode("utf-8")).hexdigest()}
+    _write_bytes_atomic(transaction / "journal.json", json.dumps(journal, sort_keys=True).encode("utf-8"))
+    return transaction
+
+
+def recover_source_update(app_dir: Path, data_dir: Path | None = None) -> bool:
+    if _SOURCE_BOOTSTRAP is None:
+        return False
+    return _SOURCE_BOOTSTRAP.recover_source_update(app_dir, data_dir or app_dir / "data")
+
+
+def _sync_source_tree(src_root: Path, dst_root: Path, *, temp_dir: Path | None = None) -> None:
     """安全同步 src/ 目录：覆盖新增/变更代码文件、清理已废弃 .py 文件，绝不触碰用户数据。"""
     expected_rel: set[Path] = set()
     for path in src_root.rglob("*"):
@@ -476,18 +580,17 @@ def _sync_source_tree(src_root: Path, dst_root: Path) -> None:
             (dst_root / rel).mkdir(parents=True, exist_ok=True)
         elif path.is_file():
             expected_rel.add(rel)
-            _copy_file_retry(path, dst_root / rel)
+            _copy_file_retry(path, dst_root / rel, temp_dir=temp_dir)
 
     if dst_root.exists():
-        for existing in list(dst_root.rglob("*.py")):
+        for existing in list(dst_root.rglob("*")):
             if "__pycache__" in existing.parts:
+                continue
+            if not existing.is_file():
                 continue
             rel = existing.relative_to(dst_root)
             if rel not in expected_rel:
-                try:
-                    existing.unlink()
-                except OSError:
-                    pass
+                existing.unlink()
 
 
 def _redact_url_query(text: str) -> str:
@@ -533,7 +636,8 @@ def _download_archive_zip(
             "Accept": "application/vnd.github+json",
         }
         urls.append((f"https://api.github.com/repos/{repo}/zipball/{branch}", auth_headers))
-    urls.append((f"https://github.com/{repo}/archive/refs/heads/{branch}.zip", headers))
+    archive_ref = branch if re.fullmatch(r"[0-9a-fA-F]{40}", branch) else f"refs/heads/{branch}"
+    urls.append((f"https://github.com/{repo}/archive/{archive_ref}.zip", headers))
 
     last_err: Exception | None = None
     with httpx.Client(timeout=timeout_sec, follow_redirects=True) as client:
@@ -556,7 +660,7 @@ def _download_archive_zip(
 
 
 def _try_git_fast_forward(app_dir: Path, branch: str = GITHUB_BRANCH) -> tuple[bool, str]:
-    """若为干净的 Git 仓库，优先执行 git pull --ff-only。"""
+    """Git 检出只接受同分支干净快进；任何失败都不得回落为 ZIP 覆盖。"""
     if not (app_dir / ".git").exists():
         return False, ""
     try:
@@ -569,8 +673,16 @@ def _try_git_fast_forward(app_dir: Path, branch: str = GITHUB_BRANCH) -> tuple[b
             timeout=5,
             check=False,
         )
-        if st.returncode != 0 or st.stdout.strip():
-            return False, ""
+        if st.returncode != 0:
+            raise RuntimeError("无法检查 Git 工作区，已停止更新")
+        if st.stdout.strip():
+            raise RuntimeError("Git 工作区存在本地修改或未跟踪文件，已保护源码并停止更新")
+        current_branch = subprocess.run(
+            ["git", "symbolic-ref", "--short", "HEAD"], cwd=str(app_dir), env=_git_env(),
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if current_branch.returncode != 0 or current_branch.stdout.strip() != branch:
+            raise RuntimeError("当前 Git 分支与更新分支不同，已停止更新")
         pull = subprocess.run(
             ["git", "pull", "--ff-only", "origin", branch],
             cwd=str(app_dir),
@@ -581,7 +693,7 @@ def _try_git_fast_forward(app_dir: Path, branch: str = GITHUB_BRANCH) -> tuple[b
             check=False,
         )
         if pull.returncode != 0:
-            return False, ""
+            raise RuntimeError("Git 无法安全快进更新（分支分叉、认证或网络失败），已停止更新")
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"],
             cwd=str(app_dir),
@@ -591,9 +703,12 @@ def _try_git_fast_forward(app_dir: Path, branch: str = GITHUB_BRANCH) -> tuple[b
             timeout=3,
             check=False,
         )
-        return True, head.stdout.strip().lower()
-    except Exception:
-        return False, ""
+        sha = head.stdout.strip().lower()
+        if head.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise RuntimeError("无法验证 Git 更新后的版本，已停止更新")
+        return True, sha
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"Git 更新不可用，已停止更新并保护本地源码：{exc}") from exc
 
 
 def _download_frozen_release_zip(
@@ -721,21 +836,35 @@ $curInternal = Join-Path $TargetDir '_internal'
 $bakInternal = Join-Path $TargetDir '_internal.old_update'
 $newInternal = Join-Path $PayloadDir '_internal'
 $swappedInternal = $false
+$copiedInternal = $false
+$rootBackup = Join-Path $StageRoot 'previous_root_files'
+$rootEntries = @()
+$removeStage = $true
 
 try {{
+    New-Item -ItemType Directory -Path $rootBackup -Force | Out-Null
+    $existingCfg = Test-Path -LiteralPath (Join-Path $TargetDir 'config.yaml')
+    $skipNames = @('_internal', 'data', '.venv', 'maps')
+    foreach ($entry in Get-ChildItem -LiteralPath $PayloadDir) {{
+        if ($skipNames -contains $entry.Name.ToLower()) {{ continue }}
+        if ($entry.Name.ToLower() -eq 'config.yaml' -and $existingCfg) {{ continue }}
+        $dst = Join-Path $TargetDir $entry.Name
+        $existed = Test-Path -LiteralPath $dst
+        if ($existed) {{ Copy-Item -LiteralPath $dst -Destination (Join-Path $rootBackup $entry.Name) -Recurse -Force }}
+        $rootEntries += @{{ Name = $entry.Name; Existed = $existed }}
+    }}
     if (Test-Path -LiteralPath $newInternal) {{
         if (Test-Path -LiteralPath $bakInternal) {{
-            Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue
+            throw "发现上次升级备份 $bakInternal，请先恢复或保留该备份"
         }}
         if (Test-Path -LiteralPath $curInternal) {{
             Move-Item -LiteralPath $curInternal -Destination $bakInternal -Force
             $swappedInternal = $true
         }}
+        $copiedInternal = $true
         Copy-Item -LiteralPath $newInternal -Destination $curInternal -Recurse -Force
     }}
 
-    $skipNames = @('_internal', 'data', '.venv', 'maps')
-    $existingCfg = Test-Path -LiteralPath (Join-Path $TargetDir 'config.yaml')
     foreach ($entry in Get-ChildItem -LiteralPath $PayloadDir) {{
         if ($skipNames -contains $entry.Name.ToLower()) {{ continue }}
         if ($entry.Name.ToLower() -eq 'config.yaml' -and $existingCfg) {{ continue }}
@@ -751,13 +880,21 @@ try {{
         }}
     }}
 
-    if (Test-Path -LiteralPath $bakInternal) {{
-        Remove-Item -LiteralPath $bakInternal -Recurse -Force -ErrorAction SilentlyContinue
-    }}
-    Write-UpdateLog "文件替换完成，准备拉起新版 $targetExe"
+    $oldQtPlatform = $env:QT_QPA_PLATFORM
+    try {{
+        $env:QT_QPA_PLATFORM = 'offscreen'
+        $probe = Start-Process -FilePath $targetExe -ArgumentList '--self-check' -WorkingDirectory $TargetDir -WindowStyle Hidden -PassThru
+        if (-not $probe.WaitForExit(45000)) {{
+            Stop-Process -Id $probe.Id -Force -ErrorAction SilentlyContinue
+            throw "新版自检超时"
+        }}
+        if ($probe.ExitCode -ne 0) {{ throw "新版自检失败 (rc=$($probe.ExitCode))" }}
+    }} finally {{ $env:QT_QPA_PLATFORM = $oldQtPlatform }}
+    Write-UpdateLog "新版自检通过，准备拉起 $targetExe"
     if ((-not $SkipRelaunch) -and (Test-Path -LiteralPath $targetExe)) {{
         Start-Process -FilePath $targetExe -WorkingDirectory $TargetDir
     }}
+    if (Test-Path -LiteralPath $bakInternal) {{ Remove-Item -LiteralPath $bakInternal -Recurse -Force }}
 }} catch {{
     $errMsg = $_.Exception.Message
     Write-UpdateLog "更新失败，尝试回滚: $errMsg"
@@ -769,17 +906,27 @@ try {{
             Move-Item -LiteralPath $bakInternal -Destination $curInternal -Force
             Write-UpdateLog "已回滚 _internal 目录"
         }} catch {{
+            $removeStage = $false
             Write-UpdateLog "回滚失败: $($_.Exception.Message)"
         }}
+    }} elseif ($copiedInternal) {{
+        try {{ Remove-Item -LiteralPath $curInternal -Recurse -Force }} catch {{ $removeStage = $false }}
     }}
-    try {{
-        Add-Type -AssemblyName System.Windows.Forms
-        [System.Windows.Forms.MessageBox]::Show("独立版自动更新失败：$errMsg`n已尝试恢复旧版本，日志见 $LogPath", "tkf-price 更新失败") | Out-Null
-    }} catch {{}}
+    foreach ($entry in $rootEntries) {{
+        try {{
+            $dst = Join-Path $TargetDir $entry.Name
+            if (Test-Path -LiteralPath $dst) {{ Remove-Item -LiteralPath $dst -Recurse -Force }}
+            if ($entry.Existed) {{ Copy-Item -LiteralPath (Join-Path $rootBackup $entry.Name) -Destination $dst -Recurse -Force }}
+        }} catch {{
+            $removeStage = $false
+            Write-UpdateLog "根文件恢复失败 ($($entry.Name)): $($_.Exception.Message)，备份保留于 $rootBackup"
+        }}
+    }}
+    Write-UpdateLog "自动更新未完成，已尝试恢复旧版本，请检查日志后重新启动"
     exit 1
 }} finally {{
     Start-Sleep -Seconds 1
-    Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    if ($removeStage) {{ Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue }}
 }}
 """
     script_path.write_text(ps_script, encoding="utf-8-sig")
@@ -869,6 +1016,12 @@ def _prepare_frozen_exe_update(
             else:
                 raise RuntimeError("更新包结构异常，缺少 tkf-price.exe")
 
+        for required in ("tkf-sync.exe", "config.default.yaml", "LICENSE", "THIRD_PARTY_NOTICES.md"):
+            if not (payload_dir / required).is_file():
+                raise RuntimeError(f"更新包缺少必要资源: {required}")
+        if not (payload_dir / "_internal").is_dir():
+            raise RuntimeError("更新包缺少 _internal 运行时")
+
         # 若本地已存在用户自定义 config.yaml，从暂存包中移除避免覆盖用户配置
         staged_cfg = payload_dir / "config.yaml"
         if staged_cfg.exists() and (app_dir / "config.yaml").exists():
@@ -898,6 +1051,7 @@ def _prepare_frozen_exe_update(
         raise
 
 
+@_exclusive_source_operation
 def apply_hot_update(
     app_dir: Path | None = None,
     data_dir: Path | None = None,
@@ -923,17 +1077,52 @@ def apply_hot_update(
             repo=repo,
             github_token=github_token,
         )
+    if _SOURCE_BOOTSTRAP is None:
+        raise RuntimeError("当前安装缺少固定源码恢复入口，不能执行源码热更新；请使用完整源码包或独立版更新")
+    recover_source_update(root, ddir)
+    _SOURCE_BOOTSTRAP.require_verified_dependencies(root)
     pyproject_path = root / "pyproject.toml"
     old_pyproject = pyproject_path.read_text(encoding="utf-8") if pyproject_path.exists() else ""
+    if not branch or branch.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._/-]+", branch) or ".." in branch:
+        raise ValueError("更新分支名无效")
 
-    git_ok, git_sha = _try_git_fast_forward(root, branch=branch)
-    if git_ok:
-        new_sha = git_sha or target_sha
-        _save_local_commit(ddir, new_sha)
+    if (root / ".git").exists():
+        old_sha = get_local_commit(root, ddir)
+        if not re.fullmatch(r"[0-9a-f]{40}", old_sha):
+            raise RuntimeError("无法确认当前 Git 版本，已停止更新")
+        _git_ok, new_sha = _try_git_fast_forward(root, branch=branch)
+        if new_sha == old_sha:
+            if target_sha and target_sha != new_sha:
+                raise RuntimeError("本地 Git 未快进到目标版本（本地可能包含未发布提交），已保留本地源码")
+            return UpdateApplyResult(False, new_sha=new_sha, message="Git 当前没有可快进的更新")
         new_pyproject = pyproject_path.read_text(encoding="utf-8") if pyproject_path.exists() else ""
         deps_changed = old_pyproject != new_pyproject
-        if deps_changed:
-            _refresh_editable_deps(root)
+        failure = ""
+        if target_sha and target_sha != new_sha:
+            failure = "Git 更新结果与已检查的目标提交不同"
+        else:
+            if deps_changed:
+                _SOURCE_BOOTSTRAP.mark_dependency_change(root)
+                if not _refresh_editable_deps(root):
+                    failure = "新版依赖安装失败"
+            if not failure and not _run_source_self_check(root):
+                failure = "新版离线自检失败"
+        if failure:
+            rollback = subprocess.run(
+                ["git", "reset", "--keep", old_sha], cwd=str(root), env=_git_env(),
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            if rollback.returncode != 0:
+                return UpdateApplyResult(False, message=f"{failure}；自动恢复失败，请保留目录并手动恢复 Git {old_sha[:7]}。")
+            dependency_note = ""
+            if deps_changed:
+                if _refresh_editable_deps(root) and _run_source_self_check(root):
+                    _SOURCE_BOOTSTRAP.clear_dependency_repair(root)
+                else:
+                    dependency_note = "；依赖恢复未验证，请修复后运行 python tkf_source_bootstrap.py --verify-recovery"
+            return UpdateApplyResult(False, message=f"{failure}，已恢复旧版源码和版本标记{dependency_note}")
+        _SOURCE_BOOTSTRAP.clear_dependency_repair(root)
+        _save_local_commit(ddir, new_sha)
         return UpdateApplyResult(
             updated=True,
             new_sha=new_sha,
@@ -941,43 +1130,60 @@ def apply_hot_update(
             message=f"已通过 Git 热更新至 {new_sha[:7]}",
         )
 
-    zip_bytes = _download_archive_zip(repo=repo, branch=branch, github_token=github_token)
+    _validate_source_baseline(root, ddir)
+    new_sha = target_sha.strip().lower()
+    if not new_sha:
+        new_sha, _, _ = _fetch_remote_head(repo=repo, branch=branch, github_token=github_token, app_dir=root)
+    if not re.fullmatch(r"[0-9a-f]{40}", new_sha):
+        raise RuntimeError("无法确认目标提交，已停止源码更新")
+    zip_bytes = _download_archive_zip(repo=repo, branch=new_sha, github_token=github_token)
     with tempfile.TemporaryDirectory(prefix="tkf_hotupdate_") as td:
         tmp_dir = Path(td)
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
             _safe_extract_zip(zf, tmp_dir)
         extracted_roots = [p for p in tmp_dir.iterdir() if p.is_dir()]
-        if not extracted_roots:
-            raise RuntimeError("解压后的热更新包缺少根目录")
+        if len(extracted_roots) != 1:
+            raise RuntimeError("热更新包必须只有一个源码根目录")
         pkg_root = extracted_roots[0]
         new_src = pkg_root / "src"
-        if not (new_src / "tkf_price" / "main.py").exists():
-            raise RuntimeError("热更新包结构异常，缺少 src/tkf_price/main.py")
-
-        _sync_source_tree(new_src, root / "src")
-        for fname in _SYNC_ROOT_FILES:
-            src_f = pkg_root / fname
-            if src_f.is_file():
-                try:
-                    _copy_file_retry(src_f, root / fname)
-                except PermissionError:
-                    logger.info("跳过正在占用的脚本文件: %s", fname)
-
-    new_sha = target_sha
-    if not new_sha:
+        if not (new_src / "tkf_price" / "main.py").is_file() or not (pkg_root / "pyproject.toml").is_file():
+            raise RuntimeError("热更新包结构异常，缺少程序或依赖声明")
+        _validate_source_baseline(root, ddir)  # 下载期间的本地编辑同样需要保全。
+        transaction = _begin_source_transaction(root, ddir, pkg_root, new_sha)
+        marker = _marker_path(ddir)
+        deps_changed = False
         try:
-            new_sha, _, _ = _fetch_remote_head(
-                repo=repo, branch=branch, github_token=github_token, timeout_sec=4.0, app_dir=root
-            )
-        except Exception:
-            pass
-    if new_sha:
-        _save_local_commit(ddir, new_sha)
-
-    new_pyproject = pyproject_path.read_text(encoding="utf-8") if pyproject_path.exists() else ""
-    deps_changed = old_pyproject != new_pyproject
-    if deps_changed:
-        _refresh_editable_deps(root)
+            _sync_source_tree(new_src, root / "src", temp_dir=transaction / "staged")
+            for fname in _SYNC_ROOT_FILES:
+                src_f = pkg_root / fname
+                if src_f.is_file():
+                    _copy_file_retry(src_f, root / fname, temp_dir=transaction / "staged")
+            deps_changed = old_pyproject != pyproject_path.read_text(encoding="utf-8")
+            if deps_changed:
+                _SOURCE_BOOTSTRAP.mark_dependency_change(root)
+                if not _refresh_editable_deps(root):
+                    raise RuntimeError("新版依赖安装失败")
+            if not _run_source_self_check(root):
+                raise RuntimeError("新版离线自检失败")
+            write_source_manifest(root, new_sha, published=True)
+            _write_bytes_atomic(marker, new_sha.encode("ascii"))
+            journal_path = transaction / "journal.json"
+            journal = json.loads(journal_path.read_text(encoding="utf-8"))
+            journal["state"] = "committed"
+            _write_bytes_atomic(journal_path, json.dumps(journal, sort_keys=True).encode("utf-8"))
+            shutil.rmtree(transaction, ignore_errors=True)
+        except Exception as exc:
+            try:
+                recover_source_update(root, ddir)
+            except RuntimeError as rollback_error:
+                return UpdateApplyResult(False, message=f"更新失败：{exc}；自动恢复未完成：{rollback_error}。磁盘备份：{transaction}")
+            dependency_note = ""
+            if deps_changed:
+                if _refresh_editable_deps(root) and _run_source_self_check(root):
+                    _SOURCE_BOOTSTRAP.clear_dependency_repair(root)
+                else:
+                    dependency_note = "；依赖恢复未验证，请修复后运行 python tkf_source_bootstrap.py --verify-recovery"
+            return UpdateApplyResult(False, message=f"更新失败：{exc}；已恢复旧版源码和版本标记{dependency_note}")
 
     return UpdateApplyResult(
         updated=True,
@@ -987,27 +1193,46 @@ def apply_hot_update(
     )
 
 
-def _refresh_editable_deps(app_dir: Path) -> None:
+def _refresh_editable_deps(app_dir: Path) -> bool:
     """pyproject.toml 变更时静默增量补齐依赖（自动检测 uv 或当前 venv pip）。"""
     try:
         uv_bin = shutil.which("uv")
         if uv_bin:
             extra = ".[windows]" if sys.platform == "win32" else "."
-            subprocess.run(
+            proc = subprocess.run(
                 [uv_bin, "pip", "install", "--python", sys.executable, "-e", extra],
                 cwd=str(app_dir),
                 timeout=120,
                 check=False,
             )
-            return
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--no-deps", "-e", "."],
+            return proc.returncode == 0
+        extra = ".[windows]" if sys.platform == "win32" else "."
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-e", extra],
             cwd=str(app_dir),
             timeout=60,
             check=False,
         )
+        return proc.returncode == 0
     except Exception as exc:
-        logger.warning("增量刷新依赖时出现非致命提示: %s", exc)
+        logger.warning("刷新依赖失败: %s", exc)
+        return False
+
+
+def _run_source_self_check(app_dir: Path) -> bool:
+    """用新进程加载磁盘上的新版源码，避免旧进程模块缓存掩盖导入错误。"""
+    env = {**os.environ, "PYTHONPATH": str(app_dir / "src"), "QT_QPA_PLATFORM": "offscreen", "TKF_UPDATE_SELF_CHECK": "1"}
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "tkf_price.main", "--self-check"], cwd=str(app_dir), env=env,
+            capture_output=True, text=True, timeout=45, check=False,
+        )
+        if proc.returncode != 0:
+            logger.warning("新版自检失败 (rc=%s): %s", proc.returncode, proc.stderr[-1500:] if proc.stderr else "")
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("新版自检无法完成: %s", exc)
+        return False
 
 
 def relaunch_current_process(extra_args: list[str] | None = None) -> None:
@@ -1035,15 +1260,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="tkf-price 热更新工具")
     parser.add_argument("--check", action="store_true", help="仅检查是否有新版本")
     parser.add_argument("--auto", action="store_true", help="有新版本则静默热更新，断网自动跳过不阻塞")
-    parser.add_argument("--force", action="store_true", help="强制从 GitHub 最新 main 覆写代码")
+    parser.add_argument("--force", action="store_true", help="立即尝试更新（仍保护本地修改与未知源码基线）")
+    parser.add_argument("--config", type=Path, help="显式指定配置，按该配置完成自定义数据目录的恢复")
     args = parser.parse_args(argv)
 
-    cfg = load_config()
+    cfg = load_config(args.config)
     if args.auto and not cfg.update.enabled:
         return 0
 
     app_dir = _runtime_app_dir()
     data_dir = cfg.data.resolved_data_dir()
+    recover_source_update(app_dir, data_dir)
     if args.force:
         res = apply_hot_update(
             app_dir=app_dir,
@@ -1089,8 +1316,10 @@ def main(argv: list[str] | None = None) -> int:
             github_token=cfg.update.github_token,
         )
         print(f"[热更新] {res.message}")
-        return 0
+        return 0 if res.updated or args.auto else 1
     except Exception as exc:
+        if _SOURCE_BOOTSTRAP is not None and isinstance(exc, _SOURCE_BOOTSTRAP.SourceUpdateBusy):
+            raise
         print(f"[热更新] 更新失败（已跳过，继续使用当前版本）: {exc}")
         return 0 if args.auto else 1
 

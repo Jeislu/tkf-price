@@ -4,7 +4,7 @@ This file provides repository-level context for AI coding agents and contributor
 
 ## 1. Project Identity & Hard Invariants
 
-`tkf-price` is a **100% pure-screenshot** *Escape from Tarkov* (`zh` client, PvE default, PvP supported, standard `1080p` & `2K`) item price overlay for Windows.
+`tkf-price` is a **100% pure-screenshot** *Escape from Tarkov* (`zh` client, PvE only, standard `1080p` & `2K`) item price overlay for Windows.
 
 **Non-negotiable invariants (NEVER violate):**
 1. **100% Pure Screenshot Boundary**: Zero memory reading, zero DLL injection, zero packet sniffing, zero reading of the game's `%TEMP%` icon cache directory. Rendering uses a transparent click-through overlay with `WDA_EXCLUDEFROMCAPTURE`.
@@ -23,7 +23,12 @@ This file provides repository-level context for AI coding agents and contributor
    - **MANDATORY BEFORE UPLOADING ANY `.onnx` RELEASE ASSET**: Scrub `ModelProto.metadata_props` (`description`, `date`, `args`, etc.) and `doc_string` so NO local filesystem paths, usernames, hostnames, or training timestamps are embedded in the binary. Verify with a raw byte/strings scan (`0` matches for `C:\Users`, `/Users/`, `/home/`, personal names/emails) and update exact SHA-256 in `src/tkf_price/data/model_registry.py`.
    - Never commit local screenshots, `.onnx` binaries, `.db`/`.npz` caches, `.env*`, or personal/corporate metadata.
 
-## 2. Current Verified State (Post-Phase-4A Baseline)
+7. **PvE valuation**: Use the arithmetic mean over the 5%–10% slice of ascending individual PvE listings. Count listings, not units. Never substitute an overall average, minimum or median. With sparse listings or missing depth show only the trader amount if available, and flag potential scarcity separately so it is not graded as low value.
+8. **Map location**: Keep the default 5-second interval limited to the foreground game during a confirmed raid. Always offer an immediately switchable read-only mode with no simulated input and preserve the user's screenshots.
+
+## 2. Historical Post-Phase-4A Baseline
+
+Refer to `README.md` and the opening section of `docs/ROADMAP.md` for current behavior. Older performance measurements only apply to their recorded version.
 
 Core pipeline modules:
 - `src/tkf_price/vision/pipeline.py`: `HybridVisionPipeline` (hotkey `F2` high-precision snapshot scan `< 3s` + legacy auto streaming mode)
@@ -73,7 +78,7 @@ Read **`docs/ROADMAP.md`** in full before starting new work. Every step MUST pas
 - **Deferred Pending Empirical Benchmark (NOT permanent bans)**:
   - **`PP-OCRv6 Small Det`**: Currently deferred because it dropped 43% of boxes (`13/24` vs `23/24`) on our 24-cell dark-UI stitch test; re-test on the full Auto-GT suite before ever replacing `PP-OCRv4 Mobile Det`.
   - **ORT INT8 quantization**: Dynamic INT8 is ineffective on Conv-heavy OCR/detectors (`51%–70%` Conv), and uncalibrated static INT8 risks tiny-CJK degradation; however, **calibrated static QDQ INT8 SHOULD be empirically benchmarked on the new Step 4B-5 Apache-2.0 detector** (comparing AP & Windows CPU latency).
-- **Data Source**: Use static CDN `json.tarkov.dev/{pve,regular}/items` (not `api.tarkov.dev/graphql`, which frequently returns HTTP 422).
+- **Data sources**. Prefer the static `json.tarkov.dev/pve/items` catalog. Keep any fallback explicitly scoped to PvE. Use the optional public PvE offer distribution for market pricing. Never derive an offer percentile from aggregate catalog prices.
 
 ## 5. Development & Test Commands
 
@@ -83,10 +88,10 @@ uv sync --extra windows --extra dev
 
 # Run unit tests and linter (must pass 100% before every commit)
 uv run pytest -q
-uv run ruff check src/ tests/ scripts/
+uv run ruff check src/ tests/ scripts/ tkf_source_bootstrap.py
 
 # Sync PvE market prices, icons, visual indexes, and verified ONNX models
-uv run tkf-sync --mode pve
+uv run tkf-sync
 
 # Offline screenshot preview / debugging
 uv run tkf-preview --image path/to/screenshot.png

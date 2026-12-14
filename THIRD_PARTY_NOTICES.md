@@ -5,7 +5,8 @@ At runtime, `tkf-price` uses or optionally downloads the following third-party d
 
 | Component | Source / Upstream | License | Usage in `tkf-price` |
 | :--- | :--- | :--- | :--- |
-| **tarkov.dev Static CDN & Icons** | [tarkov.dev](https://tarkov.dev/) (`json.tarkov.dev`, `assets.tarkov.dev`) | Community open data | Runtime market prices, item metadata, weapon mod compatibility graph, and icon assets. |
+| **tarkov.dev Static CDN & Icons** | [tarkov.dev](https://tarkov.dev/) (`json.tarkov.dev`, `assets.tarkov.dev`) | Community open data | PvE item catalog, trader offers, icons, requirements, map imagery and points of interest. |
+| **Tarkovstammtisch Core API** | [API documentation](https://api.tarkov-stammtisch.de/) | External service, subject to the provider’s terms | Optional runtime lookup of PvE listing counts, price levels and supply history. No service data is bundled. |
 | **Tarkov Chinese Maps Collection (`maps/`)** | [takefu.cn](https://takefu.cn/) & original community mapmakers (`RE3MR`, `jindouz`, `Lorathor`, `FatalBulletHit`, `MR茼蒿`, `逃离塔科夫百科`, etc.) | Third-party community maps (non-commercial reference only; excluded from repo MIT license) | Optional offline Chinese map & task reference sheets bundled under `maps/`. |
 | **DINOv2-Small (INT8 ONNX)** | Meta AI / `onnx-community/dinov2-small-ONNX` | **Apache-2.0** | Downloaded by `tkf-sync` (SHA-256 verified) for visual instance retrieval. |
 | **RapidOCR & PP-OCRv4 / PP-OCRv6** | RapidAI / PaddlePaddle (`RapidOCR v3.10.0` via ModelScope + `models-v2` SHA-256 verified mirrors: `ch_PP-OCRv4_det_mobile.onnx` SHA-256 `d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9`; `PP-OCRv6_rec_small.onnx` SHA-256 `6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884`) | **Apache-2.0** | Local ONNX text detection (`PP-OCRv4 Mobile Det`) and recognition (`PP-OCRv6 Small Rec`), managed & SHA-256 verified in `data/models/` by `ModelRegistry`. |

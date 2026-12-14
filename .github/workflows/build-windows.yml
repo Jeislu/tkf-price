@@ -2,6 +2,23 @@ name: Build Windows Release
 
 on:
   workflow_dispatch:
+    inputs:
+      local_trial:
+        description: "仅构建本地试跑包（不具备发布验收证据）"
+        type: boolean
+        default: false
+      eval_manifest:
+        description: "仓库内自动真值样本清单路径"
+        type: string
+        default: "release-eval/manifest.json"
+      eval_baseline:
+        description: "仓库内同一数据集的正式基线评分路径"
+        type: string
+        default: "release-eval/baseline.json"
+      eval_data_dir:
+        description: "本地评测数据库、索引、图标与校验模型目录"
+        type: string
+        default: "release-eval/data"
   push:
     tags:
       - "v*"
@@ -30,50 +47,33 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           uv venv --clear --python 3.12
-          uv pip install -e ".[windows]" pyinstaller
+          uv pip install -e ".[windows,dev]" pyinstaller
 
-      - name: Build Windows executables with PyInstaller
+      - name: Run Windows regression tests and lint
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          .venv\Scripts\pyinstaller.exe --noconfirm --clean --onedir --windowed `
-            --name tkf-price `
-            --add-data "config.default.yaml;." `
-            --collect-all rapidocr `
-            --collect-all onnxruntime `
-            --collect-all comtypes `
-            --collect-all dxcam `
-            --collect-all mss `
-            src/tkf_price/main.py
-          .venv\Scripts\pyinstaller.exe --noconfirm --clean --onefile --console `
-            --name tkf-sync `
-            --add-data "config.default.yaml;." `
-            --collect-all onnxruntime `
-            src/tkf_price/cli/sync.py
-          Copy-Item dist\tkf-sync.exe dist\tkf-price\tkf-sync.exe
-          Copy-Item config.default.yaml dist\tkf-price\config.yaml
-          Copy-Item "一键启动.bat" dist\tkf-price\
-          Copy-Item "一键更新物价与图标.bat" dist\tkf-price\
+          .venv\Scripts\python.exe -m pytest -q
+          .venv\Scripts\ruff.exe check src/ tests/ scripts/
 
-      - name: Package UTF-8 zip artifact and verify Chinese batch scripts
+      - name: Build, self-check and package Windows release
+        env:
+          TKF_LOCAL_TRIAL: ${{ github.event_name == 'workflow_dispatch' && inputs.local_trial }}
+          TKF_EVAL_MANIFEST: ${{ inputs.eval_manifest || 'release-eval/manifest.json' }}
+          TKF_EVAL_BASELINE: ${{ inputs.eval_baseline || 'release-eval/baseline.json' }}
+          TKF_EVAL_DATA_DIR: ${{ inputs.eval_data_dir || 'release-eval/data' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $srcDir = (Resolve-Path 'dist\tkf-price').Path
-          $zipPath = Join-Path (Get-Location).Path 'tkf-price-windows-x64.zip'
-          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-          [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            $srcDir,
-            $zipPath,
-            [System.IO.Compression.CompressionLevel]::Optimal,
-            $false,
-            [System.Text.Encoding]::UTF8
-          )
-          .venv\Scripts\python.exe -c "import zipfile; z = zipfile.ZipFile('tkf-price-windows-x64.zip'); infos = {i.filename: i for i in z.infolist()}; assert '一键启动.bat' in infos and '一键更新物价与图标.bat' in infos; assert all((infos[k].flag_bits & 0x800) != 0 for k in ('一键启动.bat', '一键更新物价与图标.bat')); assert all(b'\r\n' in z.read(k) and b'\n' not in z.read(k).replace(b'\r\n', b'') for k in ('一键启动.bat', '一键更新物价与图标.bat')); print('ZIP UTF-8 & CRLF verified OK')"
+          if ($env:TKF_LOCAL_TRIAL -eq 'true') {
+            .venv\Scripts\python.exe scripts/build_windows_release.py --smoke-test --local-trial --output tkf-price-windows-x64-trial.zip
+          } else {
+            .venv\Scripts\python.exe scripts/build_windows_release.py --smoke-test --output tkf-price-windows-x64.zip `
+              --eval-manifest $env:TKF_EVAL_MANIFEST --eval-baseline $env:TKF_EVAL_BASELINE --eval-data-dir $env:TKF_EVAL_DATA_DIR
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tkf-price-windows-x64
-          path: tkf-price-windows-x64.zip
+          name: ${{ github.event_name == 'workflow_dispatch' && inputs.local_trial && 'tkf-price-windows-x64-trial' || 'tkf-price-windows-x64' }}
+          path: tkf-price-windows-x64*.zip

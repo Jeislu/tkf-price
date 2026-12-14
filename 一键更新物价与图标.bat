@@ -9,80 +9,74 @@ echo   逃离塔科夫物品价值显示插件 - 一键更新物价与图标
 echo ========================================================
 echo.
 
-set "SYNC_EXE="
-if exist "%~dp0tkf-sync.exe" set "SYNC_EXE=%~dp0tkf-sync.exe"
-if not defined SYNC_EXE if exist "%~dp0.venv\Scripts\tkf-sync.exe" set "SYNC_EXE=%~dp0.venv\Scripts\tkf-sync.exe"
-if not defined SYNC_EXE goto :not_installed
+set "SYNC_EXE=%~dp0tkf-sync.exe"
+set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+if exist "%SYNC_EXE%" goto :choose
+if not exist "%PY_EXE%" goto :not_installed
+if not exist "%~dp0tkf_source_bootstrap.py" goto :not_installed
 
-echo 请选择要执行的同步方式（直接按回车默认选 1）：
-echo   [1] 同步 PvE 最新物价与缺失图标（默认推荐）
-echo   [2] 同步 PvP 最新物价与缺失图标
-echo   [3] 同时同步 PvE + PvP 全部物价与图标
-echo   [4] 仅快速刷新 PvE 价格（跳过图标检查，几秒完成）
-echo.
+:choose
+echo   [1] 同步 PvE 物品资料，检查图标和识别模型
+echo   [2] 仅更新 PvE 物品资料，跳过图标和模型
+echo   两种方式都会按设置预取少量挂单分布，其他物品在查阅时更新。
 set "CHOICE="
-set /p "CHOICE=请输入序号 [1/2/3/4，默认 1]: "
-if not defined CHOICE set "CHOICE=1"
-set "CHOICE=%CHOICE:"=%"
-set "CHOICE=%CHOICE: =%"
-
-if "%CHOICE%"=="1" goto :sync_pve
-if "%CHOICE%"=="2" goto :sync_pvp
-if "%CHOICE%"=="3" goto :sync_both
-if "%CHOICE%"=="4" goto :sync_pve_fast
-
-echo.
-echo [提示] 输入无效，按默认选项 [1] 执行 PvE 同步...
+set /p "CHOICE=请选择 [1/2，回车默认 1]: "
+if not defined CHOICE goto :sync_pve
+set CHOICE 2>nul | findstr /x /c:"CHOICE=2" >nul
+if not errorlevel 1 goto :sync_pve_fast
+set CHOICE 2>nul | findstr /x /c:"CHOICE=1" >nul
+if not errorlevel 1 goto :sync_pve
+echo [提示] 无效选项，未执行同步。
+goto :cancelled
 
 :sync_pve
-echo.
-echo [执行中] 正在强制同步 PvE 中文物价并补齐物品图标...
-"%SYNC_EXE%" --mode pve --force
-set "SYNC_RC=%ERRORLEVEL%"
-goto :done
-
-:sync_pvp
-echo.
-echo [执行中] 正在强制同步 PvP 中文物价并补齐物品图标...
-"%SYNC_EXE%" --mode pvp --force
-set "SYNC_RC=%ERRORLEVEL%"
-goto :done
-
-:sync_both
-echo.
-echo [执行中] 正在强制同步 PvE + PvP 全部中文物价并补齐物品图标...
-"%SYNC_EXE%" --mode both --force
-set "SYNC_RC=%ERRORLEVEL%"
-goto :done
+set "SYNC_ARGS=--force"
+goto :run_sync
 
 :sync_pve_fast
-echo.
-echo [执行中] 正在快速刷新 PvE 最新物价（不检查图标）...
-"%SYNC_EXE%" --mode pve --prices-only --force
+set "SYNC_ARGS=--prices-only --force"
+
+:run_sync
+if exist "%SYNC_EXE%" goto :run_release
+"%PY_EXE%" "%~dp0tkf_source_bootstrap.py" --module tkf_price.cli.sync -- %SYNC_ARGS%
 set "SYNC_RC=%ERRORLEVEL%"
 goto :done
 
-:not_installed
-echo [提示] 尚未完成首次安装，请先双击运行「一键启动.bat」。
-echo.
-pause
-exit /b 1
+:run_release
+"%SYNC_EXE%" %SYNC_ARGS%
+set "SYNC_RC=%ERRORLEVEL%"
 
 :done
-echo.
+if "%SYNC_RC%"=="4" goto :partial
+if "%SYNC_RC%"=="2" goto :text_only
+if "%SYNC_RC%"=="75" goto :recovery
 if not "%SYNC_RC%"=="0" goto :sync_error
-echo ========================================================
-echo   [同步完成] 最新物价与图标索引已保存至 data 目录！
-echo   如果悬浮窗正在运行，可直接右键托盘刷新或重启生效。
-echo ========================================================
-echo.
-pause
-exit /b 0
+echo [同步完成] 所选资料已更新。正在运行时可在托盘刷新物品资料或重启。
+goto :finish
+
+:partial
+echo [部分可用] 物品资料已保存。图标或识别模型有缺失，请到「设置 → 检查与维护」补齐。
+goto :finish
+
+:text_only
+echo [文字查价] 未生成可用图标索引。请先按 F5 查价，再到「检查与维护」补全图标。
+goto :finish
+
+:recovery
+echo [需要恢复] 未执行同步。请保留原始目录，按上面的恢复提示处理。
+goto :finish
 
 :sync_error
-echo ========================================================
-echo   [同步失败] 请检查网络连接或代理设置后重试。
-echo ========================================================
-echo.
+echo [同步失败] 请检查上方错误信息、网络连接和数据目录。
+goto :finish
+
+:not_installed
+echo [提示] 请确认使用完整源码或独立包，先运行「一键启动.bat」。
+set "SYNC_RC=1"
+
+:finish
 pause
+exit /b %SYNC_RC%
+
+:cancelled
 exit /b 1

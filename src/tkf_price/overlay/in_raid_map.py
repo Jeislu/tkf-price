@@ -123,14 +123,21 @@ class MapCalibration:
             return 1.0
 
     def _solve(self) -> tuple[float, float, float] | None:
+        values = (self.x1, self.z1, self.x2, self.z2, self.u1, self.v1, self.u2, self.v2)
+        if not all(math.isfinite(v) for v in values):
+            return None
+        if not all(0 <= v <= 1 for v in (self.u1, self.v1, self.u2, self.v2)):
+            return None
         dx = self.x2 - self.x1
         dy = self.z1 - self.z2  # (-z2) - (-z1)
         denom = dx * dx + dy * dy
-        if denom < 1e-4:
+        if denom < 1.0:
             return None
         asp = self._safe_aspect()
         du_iso = (self.u2 - self.u1) * asp
         dv_iso = self.v2 - self.v1
+        if math.hypot(du_iso, dv_iso) < 0.005:
+            return None
         a = (dx * du_iso + dy * dv_iso) / denom
         b = (dx * dv_iso - dy * du_iso) / denom
         return a, b, asp
@@ -204,8 +211,24 @@ class MapHomographyCalibration:
 
         src = np.array([[p[0], -p[1]] for p in self.world_pts], dtype=np.float32)
         dst = np.array([[p[0], p[1]] for p in self.uv_pts], dtype=np.float32)
+        if src.shape != (4, 2) or dst.shape != (4, 2):
+            return None
+        if not np.all(np.isfinite(src)) or not np.all(np.isfinite(dst)) or np.any((dst < 0) | (dst > 1)):
+            return None
+        # Every triple must span area; duplicate/near-collinear anchors are unstable.
+        from itertools import combinations
+
+        for points, min_distance in ((src, 1.0), (dst, 0.005)):
+            span = max(float(np.ptp(points[:, 0])), float(np.ptp(points[:, 1])), min_distance)
+            for a, b in combinations(points, 2):
+                if float(np.linalg.norm(a - b)) < min_distance:
+                    return None
+            for a, b, c in combinations(points, 3):
+                ab, ac = b - a, c - a
+                if abs(float(ab[0] * ac[1] - ab[1] * ac[0])) / (span * span) < 1e-4:
+                    return None
         mat = cv2.getPerspectiveTransform(src, dst)
-        if not np.all(np.isfinite(mat)):
+        if not np.all(np.isfinite(mat)) or abs(float(np.linalg.det(mat))) < 1e-12:
             return None
         return mat
 

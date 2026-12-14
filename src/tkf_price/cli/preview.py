@@ -92,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--image", required=True, help="输入截图路径（PNG / JPG）")
     p.add_argument("--out", default=None, help="保存标注结果 PNG 路径")
     p.add_argument("--config", default=None, help="自定义 config.yaml 路径")
-    p.add_argument("--mode", choices=["pvp", "pve"], default=None, help="覆盖游戏模式")
+    p.add_argument("--mode", choices=["pve"], default="pve", help=argparse.SUPPRESS)
     p.add_argument("--scan-mode", choices=["hotkey", "auto"], default="hotkey", help="扫描模式（默认 hotkey 高精度模式）")
     p.add_argument("--no-ocr", action="store_true", help="禁用 OCR，仅测试图标匹配")
     p.add_argument("--debug", action="store_true", help="显示调试边界框与识别来源/置信度")
@@ -103,11 +103,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg = load_config(args.config)
-    if args.mode:
-        cfg.game.mode = args.mode
-
     data_dir = cfg.data.resolved_data_dir()
-    db = PriceDatabase(data_dir / "tarkov_prices.db", mode=cfg.game.mode)
+    db = PriceDatabase(data_dir / "tarkov_prices.db")
     icon_index = IconIndex.load(data_dir / "icon_index.npz")
     deep_index = DeepVisualIndex.load(
         data_dir / "deep_index.npz",

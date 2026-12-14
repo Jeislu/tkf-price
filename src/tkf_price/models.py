@@ -13,10 +13,27 @@ class PriceSource(StrEnum):
 
 
 class ValueTier(StrEnum):
+    WATCH = "watch"
     WHITE = "white"
     BLUE = "blue"
     PURPLE = "purple"
     RED = "red"
+
+
+@dataclass(frozen=True, slots=True)
+class SupplyHistory:
+    """以来源快照为截止点的供给观测。只保留统计，不存上游的历史金额。"""
+
+    samples_7d: int = 0
+    full_7d: int = 0
+    samples_30d: int = 0
+    full_30d: int = 0
+    pattern: str = ""
+    volatile: bool = False
+    thin_48h: bool = False
+
+
+NO_SUPPLY = SupplyHistory()
 
 
 @dataclass(slots=True)
@@ -47,10 +64,17 @@ class ItemRecord:
     updated_at: str = ""
     background_color: str = ""
     last_offer_count: int = -1
+    catalog_offer_count: int = -1  # 基础资料的原始笔数，不被后到的分布请求覆盖
+    market_state: str = ""
+    market_as_of: str = ""
+    market_checked_at: str = ""
+    market_warning: str = ""
+    fee_deducted: bool = False
     quest_fir_count: int = 0
     quest_total_count: int = 0
     hideout_fir_count: int = 0
     hideout_total_count: int = 0
+    supply: SupplyHistory = NO_SUPPLY
 
 
 @dataclass(slots=True)
@@ -141,7 +165,12 @@ class OverlayTag:
     need_quest: bool = False  # 是否显示任务所需「任」角标
     need_hideout: bool = False  # 是否显示藏身处所需「藏」角标
     is_wishlist: bool = False  # 是否命中玩家自定义愿望单（金框 + 「★」角标）
+    attention: str = ""
+    goal_remaining: int = 0
+    goal_fir: bool = False
+    fee_deducted: bool = False
     uid: str = ""  # 对应物品 UID（用于扫描历史与愿望单精准追踪）
+    pickup: str = ""
 
 
 @dataclass(slots=True)
@@ -176,6 +205,16 @@ class ScanHistoryItem:
     need_quest: bool = False
     need_hideout: bool = False
     is_weapon_base_estimate: bool = False
+    attention: str = ""
+    goal_remaining: int = 0
+    fee_deducted: bool = False
+    pickup: str = ""
+
+    @property
+    def source_label(self) -> str:
+        if self.source == PriceSource.FLEA:
+            return "净" if self.fee_deducted else "市"
+        return "商" if self.source == PriceSource.TRADER else "-"
 
 
 @dataclass(slots=True)
@@ -183,7 +222,6 @@ class ScanHistoryEntry:
     """单次 F2 高精度扫描的结构化历史快照（供 F5 战局助手回顾与一键复制）。"""
 
     timestamp: str
-    mode: str
     total_price: int
     item_count: int
     total_slots: int
@@ -192,3 +230,6 @@ class ScanHistoryEntry:
     red_hits: int
     region_labels: list[str] = field(default_factory=list)
     items: list[ScanHistoryItem] = field(default_factory=list)
+    scope: str = "未分组"
+    detail_only: bool = False
+    frame_id: int = 0

@@ -1,6 +1,18 @@
-# `tkf-price` 技术演进路线图（修正版 Phase 4B-Full）
+# tkf-price 技术路线图
 
-本文档记录 `tkf-price` 在完成 **Phase 4A** 并经多路独立架构/源码/许可复核后的**修正版演进路线（Phase 4B-0 → Phase 4B-6）**，供 Windows 独显开发机与实机环境无缝衔接迭代。
+## 当前开发版本
+
+- 只使用 PvE 数据。基础资料来自 tarkov.dev，公开挂单分布来自 Tarkovstammtisch。按价格升序，计算挂单笔数第 5% 到 10% 区间的均价。按跨界笔数比例计入，少于 20 单或数据无效时只显示商人回收价，另提示少单或缺价。技术细节见 [市场数据处理](../src/tkf_price/data/market_depth.py)。
+- F5 分开显示当前报价、7 天与 30 天公开供给和本机历史区间价。公开历史按时间去重，汇总金额仅作异常提示。近 7 天至少 6 次足量且有汇总价的观测、跨度至少 24 小时、去掉两端各一个值后仍有两倍及以上差距，才提示历史挂牌明显波动。完整参考价条件与建议开关见 [使用指南](../README.md#少单时怎么看历史)。
+- 扫描期间固定读取同一份价格索引，后台可同时刷新。显示前重估已识别物品，下一次识别才重判候选。普通金额变化不会重建 CTC 词表。出现或失去有效价格时，增量更新双语简称计数和旋转尺寸索引对应的计数，重建 CTC 候选。流式缓存遇到真实改价保守重算，只有时间或提示变化时复用。模型字符顺序、来源变化和故障恢复由离线回归覆盖。
+- 扫描画面变化、切窗、暂停和清屏时废弃旧结果，历史保存当次快照。个人目标数量在本地手动维护，扫描不会自动累加。战局、局外仓库、未分组各自查看。
+- 地图默认在已确认新战局、游戏前台和小地图显示时每 5 秒请求游戏截图。只读模式停用发键，测试定位也只等手动截图。所有模式保留截图。楼层为推定，撤离指引依赖玩家确认。完整说明见 [使用指南](../README.md)。
+- Windows 构建使用统一脚本。正式构建需同版本自动真值集、基线报告、可用模型和本地数据。缺少材料时停止正式构建。本地试跑包必须带 trial 标识，无法替代发布评测。
+- 后续验证优先级为 Windows 实机快捷键、前台变化、混合 DPI 显示和截图目录轮转，其次是带真实图像的自动识别回归、按分辨率区分冷启动与稳态时延。同步和回滚还要覆盖 Windows 原生进程与文件占用。已有单元测试和离屏交互测试不代表这些实测结果。
+
+## 历史技术记录
+
+下文保留早期版本的技术背景、规划与当时的测量结果。涉及价格、地图输入和发布条件时，以当前规则为准。历史性能数据不能当作当前版本验收结果。
 
 > **核心工程原则（硬约束）**：
 > 1. **全程自动化，零人工标注/人工复核**：真值构造、回归评测与发布门禁必须 100% 自动化。
@@ -23,7 +35,7 @@
    - **P0（`main.py:270-308`）**：按 `F2` 锁屏展示后，玩家在背包内滚动或挪动物品时价签**不会自动失效**，会错贴到移动后的其他物品上；且 L305 存在裸 `except Exception: pass` 静默吞异常。
    - **P1（`pipeline.py:2981-2989`）**：禁售（`noFlea`）高穿弹药包仅在存在同名可上跳蚤兄弟项时才替换，无兄弟项时退回 `450₽` 商人价，未利用 `json.tarkov.dev` 的 `containsItems` 按“包内数量 × 单发价”计算。
    - **P1（`weapon_inspector.py:745-769`）**：识别出 `>= 2` 个配件就去掉 `>` 视为精确总价（对 14 槽步枪仅读出 3 个配件时明显偏低），且 `is_low_confidence=False` 写死未走低置信抑制。
-   - **P1（`pricing.py:43-85`）**：跳蚤与商人比价尚未支持扣除跳蚤上架手续费的净价比较（已支持 `avg24h`/`last_low` 策略切换，待补可选净价扣费）。
+   - **计价一致性**：F2、F5、颜色、区域统计与复制使用同一份 PvE 数据。早期的可选价格策略已停用，当前规则见文首。
 3. **CPU 耗时热点分布（Mac ARM64 `cProfile` 实测，Windows 需在 4B-1 补实测日志）**：
    - **#1 OCR 链路（`51%–64%`）**：其中 Wave 2/3 拼图 DBNet 单帧占 **`287–816ms`**；
    - **#2 `_fuse_visual_and_shortname()`（`206–373ms`）**：`price_db.match_short_name()` 单帧被调 600+ 次且动态 `pool_uids` 绕过缓存、`pipeline._get_icon_fg_stats()` 热路径磁盘读 PNG（`33–53ms`）；
@@ -58,7 +70,7 @@
    - **P0 锁屏失效机制（`main.py:270-308`）**：锁屏展示期间每 `0.45s` 对网格区域计算下采样灰度哈希/帧差，变化超阈值立即清空旧价签（避免滚动/挪动后错贴）；将 L305 `except Exception: pass` 改为分级告警日志。
    - **P1 禁售弹药包估价（`tarkov_api.py` / `price_db.py` / `pipeline.py`）**：解析 `json.tarkov.dev` 的 `containsItems`，对 `noFlea` 弹药包按 `包内发数 × 单发价` 计算真实价值。
    - **P1 武器检视 `>` 与低置信门控（`weapon_inspector.py:745-775`）**：仅当 `已识别配件数 == 已占用非空槽位数`（或覆盖全部有效占槽）时才移除 `>` 视为精确总价，否则保留 `>` 保底提示；检视标题与低置信配件接入正常低置信抑制。
-   - **P1 可选跳蚤净价扣费（`pricing.py`）**：保留现有 `flea_price_strategy`（`avg24h` / `last_low`）配置，新增可选净价开关（基于 `basePrice` 估算跳蚤手续费及可配情报中心等级，避免把扣费后低于商人的物品标成 `市`）。
+   - **可选净额（`pricing.py`）**：从挂单分布得到区间均价，默认展示原金额，可选扣除预估手续费。无完整分布或挂单稀少时保留商人回收价与独立提示。
    - **Windows 实机可观测性**：日志输出逐阶段耗时、预算熔断次数与未识别格数，并在 Windows 真机建立首个真实延迟基线。
 2. **零风险 CPU 热点消除（预计再省 `200–350ms`）**：
    - **`match_short_name()` 整桶分数缓存 + 子集过滤**（行为 100% 等价于现状，消除动态 `pool_uids` 绕过缓存导致的重复扫描）；若后续需要进一步压低高密帧首次查询开销，再在自动真值集上 A/B 验证 n-gram 倒排预筛；
@@ -131,7 +143,7 @@
 ### 🚫 明确禁止（许可冲突 / 架构不符）
 - **许可红线**：严禁引入 **`DEIMv2`**（非商用 DEIMv2 License）、**`D-FINE` Objects365 权重**（学术限制）、**`DINOv3`**（自定义门控许可）、**`YOLO26` / `YOLOv10`**（AGPL-3.0）。
 - **运行时红线**：严禁把本地 VLM / VLM-OCR（`Qwen3-VL` / `PaddleOCR-VL` / `LightOnOCR` / `DeepSeek-OCR` / `Florence-2`）引入线上 `< 3s` CPU 链路（仅限离线自动标注）；严禁默认绑定 `DirectML`（已入维护期）或 `TensorRT-RTX`；严禁 CPU 逐格跑 `ConvNeXt-Tiny`；严禁使用 `PP-OCRv5 Server Rec`（81MB，慢 4.3× 且钥匙卡吐空）或把 CPU `rec_batch_num` 盲调至 16/32（慢 23%）。
-- **数据源**：主通道坚守 `json.tarkov.dev/{pve,regular}/items`（`api.tarkov.dev/graphql` 高频返回 HTTP 422）。
+- **数据源**：主通道坚守 `json.tarkov.dev/pve/items`（`api.tarkov.dev/graphql` 高频返回 HTTP 422）。
 
 ### ⏸ 暂缓、待实测（非永久禁令）
 - **`PP-OCRv6 Small Det`**：此前在单张 24 格暗底拼图上漏检 43% 框（`13/24` vs `v4 Mobile Det` `23/24`），暂保留 `PP-OCRv4 Mobile Det`；待 4B-0 自动真值集就绪后再做多帧统计复测（且 4B-5 的 `shortname_text` 类有望从结构上淘汰 DBNet）。
@@ -147,7 +159,7 @@ cd tkf-price
 uv sync --extra windows --extra dev
 uv run pytest -q
 uv run ruff check src/ tests/ scripts/
-uv run tkf-sync --mode pve
+uv run tkf-sync
 uv run tkf-price
 ```
 
@@ -180,13 +192,13 @@ uv run tkf-price
    - `DisplayConfig` 新增 `price_display_mode`（`"total"` / `"per_slot"`）、`tier_by_per_slot` 与 `show_region_totals`；
    - 基于现有 `grid_out.regions` 零视觉开销聚合计算 `RegionValueSummary`（按面积升序归属防顶层弹窗与底层仓库重复计数，过滤单格装备槽与检视窗卡片），在 Qt 悬浮窗与无头离线渲染器同步绘制紧凑区域总价条并在 `F2` 扫描横幅展示整屏总值。
 2. **任务 / 藏身处需求角标（`任` / `藏`）**：
-   - `TarkovApiClient` 复用 `https://json.tarkov.dev/{pve,regular}/{tasks,hideout}` 静态 CDN（零 GraphQL 依赖），按单任务去重合并 `giveItem` / `findItem` 并跳过宽泛通配目标（`>8` 替代品）与货币；
+   - `TarkovApiClient` 复用 `https://json.tarkov.dev/pve/{tasks,hideout}` 静态 CDN（零 GraphQL 依赖），按单任务去重合并 `giveItem` / `findItem` 并跳过宽泛通配目标（`>8` 替代品）与货币；
    - `PriceDatabase` 新增向下兼容的 `item_requirements` 独立表与 `has_item_requirements()` 自愈检查，旧库启动后后台静默补全，在物品格左上角绘制超紧凑 `任`（默认 `quest_fir_only=True`）与 `藏` 微角标。
 3. **快捷键悬浮中文地图查阅器（默认 `F4`）**：
    - 新增 `overlay/map_viewer.py`（`MapViewerWindow`），扫描 `maps/` 44 张高清中文地图并按标准塔科夫地图顺序分组，支持鼠标滚轮定点缩放、左键拖拽平移、双击放大还原、透明度调节、上次地图与窗口几何持久化（`data/ui_state.json`），以及 Win32 `WDA_EXCLUDEFROMCAPTURE` 防截屏保护；
    - 扩展 `WindowsCaptureBackend.poll_map_hotkey()` 与 `VisionWorker.map_toggle_requested`：仅游戏前台或地图已打开时响应 `F4`，绝不劫持桌面其他软件。
 4. **图形化设置窗口**：
-   - 新增 `overlay/settings_dialog.py`（`SettingsDialog`）与 `config.save_config()` 原子落盘，覆盖模式/快捷键/分辨率、跳蚤策略/手续费/情报中心/单格价/四档阈值取色器、任务与藏身处角标及地图目录；内置冲突校验并直连 `TarkovPriceApp._apply_config()` 即时热生效。
+   - 新增 `overlay/settings_dialog.py`（`SettingsDialog`）与 `config.save_config()` 原子落盘，覆盖模式/快捷键/分辨率、挂单来源/手续费/情报中心/单格价/四档阈值取色器、任务与藏身处角标及地图目录；内置冲突校验并直连 `TarkovPriceApp._apply_config()` 即时热生效。
 5. **回归门禁**：`pytest -q` **115 passed**、`ruff check src/ tests/ scripts/` 零告警。
 
 ---
@@ -196,7 +208,7 @@ uv run tkf-price
 1. **核心推理延迟压降（实机满仓 `2.1–2.7s → 0.7–1.2s`，提速 `2.1×–3.3×`）**：
    - **消除 RapidOCR DBNet `min-736` 宽条放大黑洞**：`RapidOCR 3.x` 默认 `Det.limit_type="min", Det.limit_side_len=736` 会把 Wave 2/3 宽长条拼图（`1000×92` ~ `1240×160`）强行放大 `4.6×–7.7×` 至最高 `7680×736`；改为 `Det.limit_type="max", Det.limit_side_len=1280` 并在 `read_short_names_batch_precise` 采用紧凑方阵排版（宽上限 `1240px`，保持 `44–48px` 原生 1:1 字高零缩放），DBNet 耗时骤降 `6×–15×`。
    - **PP-OCRv6 Small Rec 动态宽度**：放开 `_run_rec_only_with_probs` 与 `read_short_names_from_boxes_batch_with_probs` 强制 `320px` 固定右侧留白填充，按批内最大纵横比 `max(2.5, max(whs) + 0.40)` 动态构造张量（字形缩放比例与原逻辑严格一致，短词批推理提速 `2.84×`）。
-   - **数据库检索 `O(1)` 与 100% 无损预筛**：`_DbSnapshot` 预构建 `dim_short_counts`（消除冷启动首次扫描 `301,229` 次 `normalize_text()` = `524ms` 热点并修复切换 PvE/PvP 模式时的旧缓存隐患）与每尺寸桶字符倒排索引 `dim_char_uids`，叠加数学无损长度比上下界及 RapidFuzz C++ `score_cutoff` 早停；实测与穷举打分结果 100% 等价。
+   - **数据库检索 `O(1)` 与 100% 无损预筛**：`_DbSnapshot` 预构建 `dim_short_counts`（消除冷启动首次扫描 `301,229` 次 `normalize_text()` = `524ms` 热点并修复刷新 PvE 物价时的旧缓存隐患）与每尺寸桶字符倒排索引 `dim_char_uids`，叠加数学无损长度比上下界及 RapidFuzz C++ `score_cutoff` 早停；实测与穷举打分结果 100% 等价。
    - **DINOv2 CPU 线程对齐与死代码清理**：默认线程对齐 `min(6, max(2, cpu_count // 2))`（`238–259ms → 140–216ms`），移除已进入维护态且始终被回退的 `DmlExecutionProvider` 探活块。
    - **像素字体 OCR 纠偏**：新增 `"空日" → "空白"`（已核验全库 5,498 件物品零真实冲突）。
 2. **21:9 带鱼屏与 4K 全链路原生适配**：
@@ -231,16 +243,16 @@ uv run tkf-price
 1. **自定义愿望单金框 `★` 高亮**：
    - `DisplayConfig` 新增 `wishlist_enabled` / `wishlist_items`、`ColorConfig` 新增 `wishlist` / `badge_wishlist_*`、`BadgeConfig` 新增 `wishlist="★"`；`pricing.matches_wishlist()` 支持 UID 精确匹配与中/英文名及简称不区分大小写子串匹配。
    - `overlay/renderer.py` 与 `overlay/annotator.py` 同步绘制金色高亮外框（内缩 1px 防邻格重叠）、金边价格胶囊与左上角 `★` 微角标，并在 `F2` 扫描完成横幅实时提示 `★愿望单N`。
-2. **`F5` 离线极速查价 & 跳蚤税费净赚计算器**：
-   - 新增 [`overlay/assistant_window.py`](../src/tkf_price/overlay/assistant_window.py)（`BattleAssistantWindow`）与 `pricing.compute_price_breakdown()`：复用本地 5,500+ 物品库与图标缓存（零网络请求、`<15ms` 双语 + 英文玩家缩写别名 + RapidFuzz 容错检索），支持全部/愿望单/任务/藏身处/大红 5 档快捷筛选，实时计算跳蚤挂单手续费（联动情报中心 3 级 `-30%` 减免）、扣税实得与商人直售净赚差额，并支持一键 `★ 加入/移出愿望单` 原子落盘 `config.yaml` 即刻热生效。
+2. **`F5` 本地查价与手续费估算（历史版本）**
+   - `BattleAssistantWindow` 与 `pricing.compute_price_breakdown()` 使用本地物品库和图标缓存，支持双语、常用缩写和模糊检索。当前版本另外按需查询公开 PvE 挂单，可在设置中关闭。
 3. **常见枪械 `T0 / T1 / T2 / T3` 梯队库与改枪方案推荐**：
-   - 新增 [`data/weapon_meta.py`](../src/tkf_price/data/weapon_meta.py)：内置 43 把主流武器（突击步枪 / 精确射手步枪 / 冲锋枪 / 栓动狙击 / 霰弹枪 / 轻机枪）的 `T0–T3` 梯队评级、推荐穿甲弹药与 1–2 套经典改枪方案（满改毕业 / 高性价比 / 近战泼水 / 静音潜行）；联动本地 `PriceDatabase` 实时算出当前 PvE/PvP 底枪与配件总价（43/43 武器、175/175 配件 100% 实库命中）。
+   - 新增 [`data/weapon_meta.py`](../src/tkf_price/data/weapon_meta.py)：内置 43 把主流武器（突击步枪 / 精确射手步枪 / 冲锋枪 / 栓动狙击 / 霰弹枪 / 轻机枪）的 `T0–T3` 梯队评级、推荐穿甲弹药与 1–2 套经典改枪方案（满改毕业 / 高性价比 / 近战泼水 / 静音潜行）；联动本地 `PriceDatabase` 实时算出当前 PvE 底枪与配件总价（43/43 武器、175/175 配件 100% 实库命中）。
    - 集成至 `F5` 战局助手窗第二标签页（支持梯队/枪种/关键词筛选、一键将整套改枪配件加入 `★ 愿望单` 与一键复制改枪清单），并在 `F5` 查价详情与 `F2` 武器检视卡片自动展示 `[T0–T3推荐]` 评级。
 4. **100% 合规局内战术地图升级（`F4`）**：
    - 新增 [`overlay/in_raid_map.py`](../src/tkf_price/overlay/in_raid_map.py) 并升级 [`overlay/map_viewer.py`](../src/tkf_price/overlay/map_viewer.py)：
      - **局内小地图 HUD 穿透锁窗**（`M` 键或「小地图」按钮缩至右上角半透明常驻 + Win32 `WS_EX_TRANSPARENT` 鼠标穿透，边跑图开枪边盯地图绝不抢焦点；按 `F4` 一键恢复交互）；
      - **右键交互战术标点**（`当前位置 / 撤离点 / 任务目标 / 危险` 归一化坐标图钉，缩放与切小地图精准贴合）+ **10 大主图中文撤离点速查侧栏**；
-     - **官方 `PrtScr` 截屏坐标定位与两点校准**（100% 合规：仅监听 `Documents/Escape from Tarkov/Screenshots` 官方截屏文件名中的 3D 坐标与四元数朝向，两点相似变换闭式校准适配任意社区中文地图并持久保存至 `ui_state.json`，自动绘制绿色方向箭头与本局足迹轨迹）。
+     - **截图坐标与手动校准**。地图读取游戏截图文件名。当前版本的定时输入、只读选项与历史版本不同，行为以文首和 README 为准。
 5. **本局 `F2` 扫描记录 & 大红榜**：
    - 新增 `ScanHistoryEntry` / `ScanHistoryItem`、`build_scan_history_entry()`（自动去重 `inspect_mod` 防重复计价）与 `format_scan_history_clipboard()`；每次 `F2` 扫描自动归档至 `F5` 助手窗第三标签页，展示本局最高单屏价值、大红/愿望单计数、分区汇总与排序明细，支持一键复制中文估价清单。
    - `WindowsCaptureBackend`、`TrayController`、`SettingsDialog`（4 键冲突校验 + 愿望单编辑框 + `PrtScr` 目录配置）与 `TarkovPriceApp`（含 `--self-check`）全链路打通，Win10 2004+ 默认启用 `WDA_EXCLUDEFROMCAPTURE` 防截屏干扰。

@@ -1,8 +1,4 @@
-"""快捷键悬浮战局助手窗（默认 F5 呼出/隐藏）：离线极速双语查价、跳蚤税费净赚对比、愿望单一键维护与本局 F2 扫描历史。
-
-100% 离线复用本地 SQLite 物价库与图标缓存（零新增网络依赖），并在 Win10 2004+ 启用
-`WDA_EXCLUDEFROMCAPTURE` 防截屏保护，开窗查价期间按 F2 扫描绝不干扰识别。
-"""
+"""PvE 战局助手。查询本地快照，供主程序按需补充公开挂单分布。"""
 
 from __future__ import annotations
 
@@ -14,38 +10,53 @@ import re
 import sys
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import replace
+from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer
-from PySide6.QtGui import QColor, QGuiApplication, QKeyEvent, QMouseEvent, QPixmap
+from PIL import Image
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QKeyEvent, QMouseEvent, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizeGrip,
     QSlider,
+    QSpinBox,
     QSplitter,
+    QStyle,
+    QStyledItemDelegate,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 from rapidfuzz import fuzz
 
-from tkf_price.config import AppConfig, TierConfig
+from tkf_price.config import AppConfig, CollectionGoal, TierConfig
+from tkf_price.data.market_depth import MIN_OFFERS, age_seconds, format_local_time
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.pricing import (
     build_scan_history_entry,
-    classify_tier,
     compute_price_breakdown,
     format_price_zh,
     format_scan_history_clipboard,
+    item_tier,
+    market_attention,
     matches_wishlist,
+    pickup_advice,
 )
 from tkf_price.data.weapon_meta import (
     WEAPON_TIER_COLORS,
@@ -139,6 +150,8 @@ def search_items_offline(
     filter_mode: str = "all",
     wishlist_items: list[str] | tuple[str, ...] = (),
     tier_cfg: TierConfig | None = None,
+    tier_by_per_slot: bool = False,
+    goals: dict[str, CollectionGoal] | None = None,
     limit: int = 80,
 ) -> list[ItemRecord]:
     """超快本地离线双语检索（<15ms 扫完 5,500+ 物品，支持中英文、简称、多词子串与轻量模糊兜底）。"""
@@ -154,7 +167,13 @@ def search_items_offline(
             continue
         elif mode == "hideout" and it.hideout_total_count <= 0:
             continue
-        elif mode == "red" and it.best_price < tiers.red_min:
+        elif mode == "red":
+            value = round(it.best_price / max(1, it.slots)) if tier_by_per_slot else it.best_price
+            if value < tiers.red_min:
+                continue
+        elif mode == "watch" and market_attention(it) in ("", "待查"):
+            continue
+        elif mode == "goals" and (not goals or it.uid not in goals):
             continue
         filtered.append(it)
 
@@ -162,8 +181,9 @@ def search_items_offline(
     if not q_raw:
         filtered.sort(
             key=lambda x: (
+                bool(goals and x.uid in goals and goals[x.uid].remaining),
                 1 if (wl_list and matches_wishlist(x, wl_list)) else 0,
-                x.best_price,
+                round(x.best_price / max(1, x.slots)) if tier_by_per_slot else x.best_price,
                 x.quest_fir_count,
                 x.hideout_total_count,
             ),
@@ -226,6 +246,8 @@ def search_items_offline(
 
 def _tier_hex(tier: ValueTier, cfg: AppConfig) -> str:
     c = cfg.display.colors
+    if tier == ValueTier.WATCH:
+        return "#FFD477"
     if tier == ValueTier.RED:
         return c.red
     if tier == ValueTier.PURPLE:
@@ -237,13 +259,13 @@ def _tier_hex(tier: ValueTier, cfg: AppConfig) -> str:
 
 _ASSISTANT_STYLE = """
 QWidget#AssistantRoot {
-    background-color: #0B1120;
+    background-color: #0C141C;
     border: 1px solid #334155;
     border-radius: 10px;
 }
 QWidget#TitleBar {
-    background-color: #0F172A;
-    border-bottom: 1px solid #1E293B;
+    background-color: #121F29;
+    border-bottom: 1px solid #21313E;
     border-top-left-radius: 10px;
     border-top-right-radius: 10px;
 }
@@ -253,12 +275,12 @@ QLabel {
 }
 QTabWidget::pane {
     border: none;
-    background-color: #0B1120;
+    background-color: #0C141C;
 }
 QTabBar::tab {
     background-color: #111827;
     color: #94A3B8;
-    border: 1px solid #1E293B;
+    border: 1px solid #21313E;
     border-bottom: none;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
@@ -267,58 +289,66 @@ QTabBar::tab {
     font-weight: bold;
 }
 QTabBar::tab:selected {
-    background-color: #1E293B;
-    color: #FDE68A;
+    background-color: #21313E;
+    color: #79E7D2;
     border-color: #475569;
 }
-QLineEdit {
-    background-color: #0F172A;
+QCheckBox { color: #DFEBF4; }
+QScrollArea, QScrollArea > QWidget > QWidget { background: #0C141C; border: none; }
+QScrollBar:vertical { width: 10px; background: #12202A; }
+QScrollBar::handle:vertical { background: #385263; border-radius: 4px; min-height: 24px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+QComboBox, QSpinBox, QLineEdit {
+    background-color: #121F29;
     color: #F8FAFC;
     border: 1px solid #334155;
     border-radius: 6px;
     padding: 6px 10px;
     font-size: 13px;
 }
-QLineEdit:focus {
-    border-color: #F59E0B;
+QPushButton:focus, QListWidget:focus, QComboBox:focus, QSpinBox:focus, QLineEdit:focus {
+    border-color: #67DCC8;
 }
 QListWidget {
-    background-color: #0F172A;
+    background-color: #121F29;
     color: #E2E8F0;
-    border: 1px solid #1E293B;
+    border: 1px solid #21313E;
     border-radius: 6px;
     outline: none;
-    font-size: 12px;
+    font-size: 13px;
 }
 QListWidget::item {
     padding: 5px 8px;
     border-bottom: 1px solid #162033;
 }
 QListWidget::item:selected {
-    background-color: #1E3A5F;
+    background-color: #143C3E;
     color: #FFFFFF;
 }
 QListWidget::item:hover:!selected {
     background-color: #162236;
 }
 QPushButton {
-    background-color: #1E293B;
+    background-color: #21313E;
     color: #E2E8F0;
     border: 1px solid #334155;
     border-radius: 5px;
     padding: 4px 10px;
-    font-size: 12px;
+    font-size: 13px;
 }
 QPushButton:hover {
     background-color: #334155;
-    border-color: #64748B;
+    border-color: #A8BACE;
 }
 QPushButton:checked {
-    background-color: #92400E;
+    background-color: #16544C;
     color: #FEF08A;
-    border-color: #F59E0B;
+    border-color: #67DCC8;
     font-weight: bold;
 }
+QPushButton:disabled { color: #9AABBA; background: #17232F; }
+QPushButton#Primary { background: #65DCC6; color: #072321; font-weight: bold; padding: 6px 12px; }
+QPushButton#Primary:hover { background: #90F1DF; }
 QPushButton#WishlistBtn {
     background-color: #854D0E;
     color: #FEF08A;
@@ -341,8 +371,8 @@ QPushButton#CloseBtn:hover {
     color: #FEE2E2;
 }
 QFrame#DetailCard {
-    background-color: #0F172A;
-    border: 1px solid #1E293B;
+    background-color: #121F29;
+    border: 1px solid #21313E;
     border-radius: 8px;
 }
 QSlider::groove:horizontal {
@@ -351,13 +381,54 @@ QSlider::groove:horizontal {
     border-radius: 2px;
 }
 QSlider::handle:horizontal {
-    background: #F59E0B;
+    background: #67DCC8;
     width: 12px;
     height: 12px;
     margin: -4px 0;
     border-radius: 6px;
 }
 """
+
+
+class _ResultRow(QStyledItemDelegate):
+    """同列对齐价钱与渠道，长名称优先省略，完整名称仍可搜索和复制。"""
+
+    def sizeHint(self, option, index) -> QSize:
+        return QSize(190, 56)
+
+    def paint(self, painter, option, index) -> None:
+        data = index.data(Qt.ItemDataRole.UserRole)
+        if not data:
+            super().paint(painter, option, index)
+            return
+        name, subtitle, price, channel, color = data
+        chosen = bool(option.state & QStyle.StateFlag.State_Selected)
+        hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        rect = option.rect
+        painter.save()
+        painter.setClipRect(rect)
+        painter.fillRect(rect, QColor("#14343A" if chosen else "#1B2F3B" if hover else "#111D27"))
+        if chosen:
+            painter.fillRect(rect.x(), rect.y(), 3, rect.height(), QColor("#70E0CA"))
+        painter.fillRect(rect.x() + 10, rect.bottom(), rect.width() - 20, 1, QColor("#273947"))
+        font = painter.font()
+        for idx, (text, value) in enumerate(((name, price), (subtitle, channel))):
+            font.setPixelSize(14 if idx == 0 else 13)
+            font.setBold(idx == 0)
+            painter.setFont(font)
+            metrics = painter.fontMetrics()
+            y = rect.y() + 7 + idx * 22
+            right_width = min(rect.width() // 2, metrics.horizontalAdvance(value) + 4)
+            left_width = max(0, rect.width() - right_width - 32)
+            painter.setPen(QColor("#F1F5F9" if idx == 0 else "#B5C6D4"))
+            painter.drawText(QRect(rect.x() + 12, y, left_width, 20),
+                             Qt.AlignmentFlag.AlignVCenter,
+                             metrics.elidedText(text, Qt.TextElideMode.ElideRight, left_width))
+            painter.setPen(QColor(color if idx == 0 else "#B7D4CF"))
+            painter.drawText(QRect(rect.right() - 11 - right_width, y, right_width, 20),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                             metrics.elidedText(value, Qt.TextElideMode.ElideRight, right_width))
+        painter.restore()
 
 
 class BattleAssistantWindow(QWidget):
@@ -371,6 +442,9 @@ class BattleAssistantWindow(QWidget):
         icons_dir: Path | None = None,
         state_file: Path | None = None,
         on_wishlist_changed: Callable[[list[str]], None] | None = None,
+        on_goals_changed: Callable[[], None] | None = None,
+        on_quote: Callable[[str], None] | None = None,
+        on_map_targets: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(None)
         self._cfg = cfg
@@ -378,6 +452,16 @@ class BattleAssistantWindow(QWidget):
         self._icons_dir = icons_dir
         self._state_file = state_file
         self._on_wishlist_changed = on_wishlist_changed
+        self._on_goals_changed = on_goals_changed
+        self._on_quote, self._on_map_targets = on_quote, on_map_targets
+        self._last_goal_change: tuple[str, CollectionGoal | None] | None = None
+        self._page_limit = 80
+        self._last_query = None
+        self._source_status = ""
+        self._quote_status: dict[str, str] = {}
+        self._ended_session = None
+        self._last_live_serial = None
+        self._visible_history: list[ScanHistoryEntry] = []
         self._drag_pos: QPoint | None = None
         self._filter_mode: str = "all"
         self._search_results: list[ItemRecord] = []
@@ -398,8 +482,8 @@ class BattleAssistantWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-        self.setMinimumSize(680, 440)
-        self.resize(840, 540)
+        self.setMinimumSize(720, 480)
+        self.resize(970, 650)
         self.setStyleSheet(_ASSISTANT_STYLE)
 
         self._search_debounce = QTimer(self)
@@ -427,6 +511,10 @@ class BattleAssistantWindow(QWidget):
             lambda: self._copy_hist_btn.setText("📋 复制估价清单")
         )
 
+        self._quote_timer = QTimer(self)
+        self._quote_timer.setSingleShot(True)
+        self._quote_timer.setInterval(260)
+        self._quote_timer.timeout.connect(self._request_selected)
         self._build_ui()
         self._apply_opacity(cfg.assistant.opacity)
         self._restore_ui_state()
@@ -446,23 +534,24 @@ class BattleAssistantWindow(QWidget):
         tb_lay.setSpacing(8)
 
         self._title_label = QLabel(self._build_title_text())
-        self._title_label.setStyleSheet("font-weight: bold; font-size: 13px; color: #FDE68A;")
+        self._title_label.setStyleSheet("font-weight: bold; font-size: 14px; color: #77E1CC;")
         tb_lay.addWidget(self._title_label)
 
-        self._mode_badge = QLabel(self._cfg.game.mode.upper())
-        self._mode_badge.setStyleSheet(
+        pve_badge = QLabel("PvE")
+        pve_badge.setStyleSheet(
             "background-color: #1E3A5F; color: #7DD3FC; border: 1px solid #38BDF8; "
-            "border-radius: 4px; padding: 1px 7px; font-size: 11px; font-weight: bold;"
+            "border-radius: 4px; padding: 1px 7px; font-size: 13px; font-weight: bold;"
         )
-        tb_lay.addWidget(self._mode_badge)
+        pve_badge.setFixedHeight(23)
+        tb_lay.addWidget(pve_badge)
         tb_lay.addStretch(1)
 
         op_lbl = QLabel("透明")
-        op_lbl.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        op_lbl.setStyleSheet("color: #94A3B8; font-size: 13px;")
         tb_lay.addWidget(op_lbl)
 
         self._opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self._opacity_slider.setRange(40, 100)
+        self._opacity_slider.setRange(30, 100)
         self._opacity_slider.setFixedWidth(72)
         self._opacity_slider.setValue(int(round(self._cfg.assistant.opacity * 100)))
         self._opacity_slider.valueChanged.connect(lambda v: self._apply_opacity(v / 100.0))
@@ -483,18 +572,19 @@ class BattleAssistantWindow(QWidget):
         body_lay.setSpacing(6)
 
         self._tabs = QTabWidget(body)
-        self._tabs.addTab(self._build_lookup_tab(), "🔍 离线查价与愿望单")
+        self._tabs.addTab(self._build_lookup_tab(), "查价与目标")
         self._tabs.addTab(self._build_weapon_meta_tab(), "🔫 枪械梯队与改枪 (T0-T3)")
-        self._tabs.addTab(self._build_history_tab(), "📊 本局扫描记录")
+        self._tabs.addTab(self._build_history_tab(), "最近扫描")
         body_lay.addWidget(self._tabs, 1)
 
         # 底部状态条 + 缩放手柄
         footer = QHBoxLayout()
         footer.setContentsMargins(4, 0, 0, 2)
-        self._footer_hint = QLabel("提示：Esc 快速隐藏 · 查价窗已启用防截屏保护，开窗按 F2 扫描互不干扰")
-        self._footer_hint.setStyleSheet("color: #64748B; font-size: 11px;")
-        footer.addWidget(self._footer_hint)
-        footer.addStretch(1)
+        self._footer_hint = QLabel("Esc 隐藏 · 截图排除状态待检查")
+        self._footer_hint.setStyleSheet("color: #A8BACE; font-size: 13px;")
+        self._footer_hint.setWordWrap(True)
+        footer.addWidget(self._footer_hint, 1)
+
         grip = QSizeGrip(self)
         grip.setFixedSize(16, 16)
         footer.addWidget(grip)
@@ -516,13 +606,14 @@ class BattleAssistantWindow(QWidget):
         top_row = QHBoxLayout()
         top_row.setSpacing(6)
         self._search_input = QLineEdit()
-        self._search_input.setPlaceholderText("输入中文/英文名或简称，如：显卡、LEDX、gpu、东316、M995、软管...")
+        self._search_input.setPlaceholderText("查名称或简称，例如 显卡、LEDX、东316…")
+        self._search_input.returnPressed.connect(self._focus_results)
         self._search_input.setClearButtonEnabled(True)
         self._search_input.textChanged.connect(lambda _t: self._search_debounce.start())
         top_row.addWidget(self._search_input, 1)
 
         self._result_count_lbl = QLabel("0 条")
-        self._result_count_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; min-width: 56px;")
+        self._result_count_lbl.setStyleSheet("color: #94A3B8; font-size: 13px; min-width: 56px;")
         self._result_count_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         top_row.addWidget(self._result_count_lbl)
         lay.addLayout(top_row)
@@ -532,10 +623,12 @@ class BattleAssistantWindow(QWidget):
         self._filter_btns: dict[str, QPushButton] = {}
         for mode_key, text in (
             ("all", "全部物品"),
-            ("wishlist", "★ 愿望单"),
-            ("quest", "任 任务物品"),
-            ("hideout", "藏 藏身处"),
-            ("red", "大红高价"),
+            ("goals", "我的目标"),
+            ("wishlist", "★ 愿望"),
+            ("quest", "任务"),
+            ("hideout", "藏身处"),
+            ("watch", "少单与待核"),
+            ("red", "高价"),
         ):
             btn = QPushButton(text)
             btn.setCheckable(True)
@@ -550,23 +643,38 @@ class BattleAssistantWindow(QWidget):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(4)
 
+        browser = QWidget()
+        rows = QVBoxLayout(browser)
+        rows.setContentsMargins(0, 0, 0, 0)
         self._item_list = QListWidget()
+        self._item_list.setItemDelegate(_ResultRow(self._item_list))
+        self._item_list.setUniformItemSizes(True)
+        self._item_list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerItem)
+        self._item_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._item_list.currentRowChanged.connect(self._on_item_selected)
-        splitter.addWidget(self._item_list)
+        rows.addWidget(self._item_list, 1)
+        self._more_btn = QPushButton("再显示 80 项")
+        self._more_btn.clicked.connect(self._load_more)
+        rows.addWidget(self._more_btn)
+        self._clear_filter_btn = QPushButton("清除搜索与筛选")
+        self._clear_filter_btn.clicked.connect(self._clear_search)
+        self._clear_filter_btn.hide()
+        rows.addWidget(self._clear_filter_btn)
+        splitter.addWidget(browser)
 
         detail_card = QFrame()
         detail_card.setObjectName("DetailCard")
         d_lay = QVBoxLayout(detail_card)
-        d_lay.setContentsMargins(12, 12, 12, 12)
-        d_lay.setSpacing(10)
+        d_lay.setContentsMargins(10, 8, 10, 8)
+        d_lay.setSpacing(5)
 
         head_row = QHBoxLayout()
         head_row.setSpacing(10)
         self._icon_label = QLabel()
-        self._icon_label.setFixedSize(72, 72)
+        self._icon_label.setFixedSize(62, 62)
         self._icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._icon_label.setStyleSheet(
-            "background-color: #111827; border: 1px solid #334155; border-radius: 6px; color: #475569;"
+            "background-color: #111827; border: 1px solid #334155; border-radius: 6px; color: #A8BACE;"
         )
         head_row.addWidget(self._icon_label)
 
@@ -579,37 +687,74 @@ class BattleAssistantWindow(QWidget):
 
         self._detail_sub = QLabel("")
         self._detail_sub.setWordWrap(True)
-        self._detail_sub.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        self._detail_sub.setStyleSheet("font-size: 13px; color: #94A3B8;")
         name_col.addWidget(self._detail_sub)
 
         self._detail_meta = QLabel("")
-        self._detail_meta.setStyleSheet("font-size: 11px; color: #CBD5E1;")
+        self._detail_meta.setWordWrap(True)
+        self._detail_meta.setStyleSheet("font-size: 13px; color: #CBD5E1;")
         name_col.addWidget(self._detail_meta)
         head_row.addLayout(name_col, 1)
         d_lay.addLayout(head_row)
 
         self._detail_recommend = QLabel("")
         self._detail_recommend.setWordWrap(True)
+        for label in (self._detail_meta, self._detail_name, self._detail_sub, self._detail_recommend):
+            label.setTextFormat(Qt.TextFormat.PlainText)
         self._detail_recommend.setStyleSheet(
-            "background-color: #162236; border: 1px solid #334155; border-radius: 6px; "
-            "padding: 8px 10px; font-size: 12px; font-weight: bold; color: #FDE68A;"
+            "background:#123632; border:1px solid #246256; border-radius:7px;"
+            "color:#BFFAF0; padding:6px 10px; font-size:16px; font-weight:bold;"
         )
         d_lay.addWidget(self._detail_recommend)
+        self._pickup_hint = QLabel()
+        self._pickup_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self._pickup_hint.setWordWrap(True)
+        self._pickup_hint.setStyleSheet("color:#A7F3D0;font-size:13px;font-weight:600;")
+        d_lay.addWidget(self._pickup_hint)
+        self._decision_hint = QLabel()
+        self._decision_hint.setWordWrap(True)
+        self._decision_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self._decision_hint.setStyleSheet("color:#FFD477;font-size:13px;")
+        d_lay.addWidget(self._decision_hint)
+        self._history_timer = QTimer(self)
+        self._history_timer.setInterval(30_000)
+        self._history_timer.timeout.connect(lambda: self._render_supply(self._current_item))
+        self._supply_card = self._build_supply_card()
+        d_lay.addWidget(self._supply_card)
 
         self._detail_prices = QLabel("")
         self._detail_prices.setWordWrap(True)
         self._detail_prices.setTextFormat(Qt.TextFormat.RichText)
-        self._detail_prices.setStyleSheet("font-size: 12px; line-height: 1.5; color: #E2E8F0;")
+        self._detail_prices.setStyleSheet("font-size: 13px; line-height: 1.5; color: #E2E8F0;")
         d_lay.addWidget(self._detail_prices)
 
         self._detail_reqs = QLabel("")
         self._detail_reqs.setWordWrap(True)
         self._detail_reqs.setStyleSheet(
             "background-color: #111827; border: 1px solid #1E293B; border-radius: 6px; "
-            "padding: 7px 10px; font-size: 12px; color: #A7F3D0;"
+            "padding: 4px 9px; font-size: 13px; color: #A7F3D0;"
         )
         d_lay.addWidget(self._detail_reqs)
 
+        self._goal_status = QLabel()
+        self._goal_status.setWordWrap(True)
+        self._goal_status.setTextFormat(Qt.TextFormat.PlainText)
+        self._goal_status.setStyleSheet("color:#FFD477;font-weight:bold;")
+        d_lay.addWidget(self._goal_status)
+        self._goal_btn = QPushButton("设为目标")
+        self._goal_btn.clicked.connect(self._edit_goal)
+        self._confirm_btn = QPushButton("确认取得 1")
+        self._confirm_btn.clicked.connect(self._confirm_goal)
+        self._undo_goal_btn = QPushButton("撤销")
+        self._undo_goal_btn.clicked.connect(self._undo_goal)
+        self._map_goal_btn = QPushButton("地图找点")
+        self._map_goal_btn.setToolTip("在当前地图筛选可能出现该目标的已知点位")
+        self._map_goal_btn.clicked.connect(self._locate_goal)
+        goal_actions = QHBoxLayout()
+        goal_actions.setSpacing(4)
+        for btn in (self._goal_btn, self._confirm_btn, self._map_goal_btn, self._undo_goal_btn):
+            goal_actions.addWidget(btn)
+        d_lay.addLayout(goal_actions)
         d_lay.addStretch(1)
 
         action_row = QHBoxLayout()
@@ -626,10 +771,104 @@ class BattleAssistantWindow(QWidget):
         action_row.addWidget(self._jump_build_btn)
         d_lay.addLayout(action_row)
 
-        splitter.addWidget(detail_card)
-        splitter.setSizes([410, 390])
+        details = QScrollArea()
+        details.setWidgetResizable(True)
+        details.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        details.setWidget(detail_card)
+        details.setMinimumWidth(370)
+        self._detail_scroll = details
+        splitter.addWidget(details)
+        splitter.setChildrenCollapsible(False)
+        splitter.setSizes([400, 520])
         lay.addWidget(splitter, 1)
         return tab
+
+    def _build_supply_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("SupplyCard")
+        card.setStyleSheet(
+            "QFrame#SupplyCard {background:#101D2B; border:1px solid #2D4657; border-radius:6px;}"
+            "QLabel {color:#CEE1EE; font-size:12px; background:transparent;}"
+            "QProgressBar {background:#304455;border:none;border-radius:2px;}"
+            "QProgressBar::chunk {background:#5AD2BA;border-radius:2px;}"
+        )
+        box = QVBoxLayout(card)
+        box.setContentsMargins(9, 6, 9, 6)
+        box.setSpacing(4)
+        self._supply_title = QLabel()
+        self._supply_title.setWordWrap(True)
+        self._supply_title.setStyleSheet("color:#A7F3D0;font-weight:bold;")
+        box.addWidget(self._supply_title)
+        pair = QHBoxLayout()
+        pair.setSpacing(18)
+        self._supply_bars: list[tuple[QLabel, QProgressBar]] = []
+        for days in (7, 30):
+            column = QVBoxLayout()
+            column.setSpacing(3)
+            text = QLabel()
+            bar = QProgressBar()
+            bar.setFixedHeight(4)
+            bar.setTextVisible(False)
+            bar.setAccessibleName(f"来源快照前 {days} 天挂单达到 {MIN_OFFERS} 笔的采样占比")
+            column.addWidget(text)
+            column.addWidget(bar)
+            pair.addLayout(column, 1)
+            self._supply_bars.append((text, bar))
+        box.addLayout(pair)
+        self._historical_price = QLabel()
+        self._historical_price.setTextFormat(Qt.TextFormat.PlainText)
+        self._historical_price.setWordWrap(True)
+        box.addWidget(self._historical_price)
+        card.setToolTip(
+            "以挂单源时间为准，排除当前快照。同一时刻只计一次，缺失样本不补零。"
+            "条形越长，历史采样中至少有 20 单的比例越高。挂单不代表成交。\n"
+            "历史金额只取本机近 7 天内的可靠税前区间价，至少两次、相隔至少一小时，"
+            "且最高不超过最低的 1.5 倍。行情明显波动时隐藏金额。"
+        )
+        card.hide()
+        return card
+
+    def _render_supply(self, item: ItemRecord | None) -> None:
+        self._history_timer.stop()
+        self._supply_title.clear()
+        self._historical_price.clear()
+        self._historical_price.hide()
+        if not item or item.market_state not in ("thin", "empty", "band"):
+            self._supply_card.hide()
+            return
+        supply = item.supply
+        sparse = item.market_state in ("thin", "empty")
+        history = self._db.band_history(item) if sparse and item.market_as_of else None
+        if not supply.samples_30d and not (history and history.samples_30d):
+            self._supply_card.hide()
+            return
+        self._supply_card.show()
+        label = (supply.pattern or "少单待核") if sparse else "历史供给"
+        self._supply_title.setText(f"{label}   ·   挂单达到 {MIN_OFFERS} 笔的采样占比" if supply.samples_30d else "本机历史")
+        spans = ((7, supply.full_7d, supply.samples_7d), (30, supply.full_30d, supply.samples_30d))
+        for (text, bar), (days, full, total) in zip(self._supply_bars, spans, strict=True):
+            text.setVisible(bool(supply.samples_30d))
+            bar.setVisible(bool(total))
+            ratio = f"{full}/{total}   {full / total:.1%}" if total else "无记录"
+            text.setText(f"{days} 天   {ratio}")
+            bar.setRange(0, max(1, total))
+            bar.setValue(full)
+            bar.setAccessibleDescription(text.text())
+        if not history or not history.samples_30d:
+            return
+        if self.isVisible():
+            self._history_timer.start()
+        if history.reference:
+            text = (
+                f"历史 5%–10% 税前 {history.reference:,} ₽   ·   {format_local_time(history.observed)}\n"
+                f"本机近 7 天有 {history.samples_7d} 次可靠记录，取最近一次，不计入估值。"
+            )
+        elif history.volatile:
+            text = "历史挂牌波动较大，暂不提供参考价。"
+        else:
+            text = f"本机 30 天有 {history.samples_30d} 次记录，近 7 天的可比样本不足。"
+        self._historical_price.setText(text)
+        self._historical_price.show()
 
     def _build_weapon_meta_tab(self) -> QWidget:
         tab = QWidget()
@@ -658,7 +897,7 @@ class BattleAssistantWindow(QWidget):
         self._wcat_combo = QComboBox()
         self._wcat_combo.setStyleSheet(
             "background-color: #0F172A; color: #F8FAFC; border: 1px solid #334155; "
-            "border-radius: 5px; padding: 3px 8px; font-size: 12px;"
+            "border-radius: 5px; padding: 3px 8px; font-size: 13px;"
         )
         for cat in ("全部", "突击步枪", "精确射手步枪", "冲锋枪", "栓动狙击", "霰弹枪", "轻机枪"):
             self._wcat_combo.addItem(cat, cat)
@@ -691,7 +930,7 @@ class BattleAssistantWindow(QWidget):
         self._w_icon_lbl.setFixedSize(96, 54)
         self._w_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._w_icon_lbl.setStyleSheet(
-            "background-color: #111827; border: 1px solid #334155; border-radius: 6px; color: #64748B;"
+            "background-color: #111827; border: 1px solid #334155; border-radius: 6px; color: #A8BACE;"
         )
         head.addWidget(self._w_icon_lbl)
 
@@ -702,7 +941,7 @@ class BattleAssistantWindow(QWidget):
         self._w_tier_badge = QLabel("T0")
         self._w_tier_badge.setStyleSheet(
             "background-color: #7F1D1D; color: #FCA5A5; border-radius: 4px; "
-            "padding: 1px 7px; font-weight: bold; font-size: 12px;"
+            "padding: 1px 7px; font-weight: bold; font-size: 13px;"
         )
         title_line.addWidget(self._w_tier_badge)
         self._w_name_lbl = QLabel("选择左侧武器查看梯队与改枪推荐")
@@ -712,14 +951,14 @@ class BattleAssistantWindow(QWidget):
 
         self._w_ammo_lbl = QLabel("")
         self._w_ammo_lbl.setWordWrap(True)
-        self._w_ammo_lbl.setStyleSheet("font-size: 11px; color: #FDE68A;")
+        self._w_ammo_lbl.setStyleSheet("font-size: 14px; color: #77E1CC;")
         info_col.addWidget(self._w_ammo_lbl)
         head.addLayout(info_col, 1)
         wc_lay.addLayout(head)
 
         self._w_summary_lbl = QLabel("")
         self._w_summary_lbl.setWordWrap(True)
-        self._w_summary_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1;")
+        self._w_summary_lbl.setStyleSheet("font-size: 13px; color: #CBD5E1;")
         wc_lay.addWidget(self._w_summary_lbl)
 
         # 改枪方案切换条 + 实时成本条
@@ -728,13 +967,13 @@ class BattleAssistantWindow(QWidget):
         self._w_plan_combo = QComboBox()
         self._w_plan_combo.setStyleSheet(
             "background-color: #1E293B; color: #FDE68A; border: 1px solid #475569; "
-            "border-radius: 5px; padding: 3px 8px; font-size: 12px; font-weight: bold;"
+            "border-radius: 5px; padding: 3px 8px; font-size: 13px; font-weight: bold;"
         )
         self._w_plan_combo.currentIndexChanged.connect(self._on_build_plan_changed)
         plan_row.addWidget(self._w_plan_combo)
 
         self._w_cost_lbl = QLabel("")
-        self._w_cost_lbl.setStyleSheet("font-size: 12px; font-weight: bold; color: #7DD3FC;")
+        self._w_cost_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #7DD3FC;")
         plan_row.addWidget(self._w_cost_lbl, 1)
         wc_lay.addLayout(plan_row)
 
@@ -745,7 +984,7 @@ class BattleAssistantWindow(QWidget):
         self._w_tips_lbl.setWordWrap(True)
         self._w_tips_lbl.setStyleSheet(
             "background-color: #111827; border: 1px solid #1E293B; border-radius: 5px; "
-            "padding: 6px 8px; font-size: 11px; color: #94A3B8;"
+            "padding: 6px 8px; font-size: 13px; color: #94A3B8;"
         )
         wc_lay.addWidget(self._w_tips_lbl)
 
@@ -776,10 +1015,24 @@ class BattleAssistantWindow(QWidget):
         lay.setSpacing(8)
 
         kpi_row = QHBoxLayout()
-        self._kpi_label = QLabel("本局暂无 F2 扫描记录（在游戏中打开背包按 F2 后自动归档）")
+        self._scope_combo = QComboBox()
+        self._scope_combo.setMinimumWidth(142)
+        self._scope_combo.addItem("最近扫描")
+        self._scope_combo.currentIndexChanged.connect(lambda _idx: self._refresh_history_ui())
+        self._end_session_btn = QPushButton("结束本局记录")
+        self._end_session_btn.setEnabled(False)
+        self._end_session_btn.clicked.connect(self._end_session)
+        scopes = QHBoxLayout()
+        scopes.addWidget(self._scope_combo)
+        scope_help = QLabel("保留扫描时估价，取得数量由你确认。")
+        scopes.addWidget(scope_help, 1)
+        scopes.addWidget(self._end_session_btn)
+        lay.addLayout(scopes)
+        self._kpi_label = QLabel("还没有扫描记录")
+        self._kpi_label.setWordWrap(True)
         self._kpi_label.setStyleSheet(
             "background-color: #0F172A; border: 1px solid #1E293B; border-radius: 6px; "
-            "padding: 6px 10px; font-size: 12px; color: #FDE68A; font-weight: bold;"
+            "padding: 6px 10px; font-size: 14px; color: #77E1CC; font-weight: bold;"
         )
         kpi_row.addWidget(self._kpi_label, 1)
 
@@ -788,7 +1041,7 @@ class BattleAssistantWindow(QWidget):
         self._copy_hist_btn.clicked.connect(self._copy_selected_history)
         kpi_row.addWidget(self._copy_hist_btn)
 
-        self._clear_hist_btn = QPushButton("清空记录")
+        self._clear_hist_btn = QPushButton("清空全部")
         self._clear_hist_btn.setEnabled(False)
         self._clear_hist_btn.clicked.connect(self.clear_history)
         kpi_row.addWidget(self._clear_hist_btn)
@@ -809,7 +1062,7 @@ class BattleAssistantWindow(QWidget):
 
         self._hist_regions_lbl = QLabel("选择左侧任意一次 F2 扫描查看高价值战利品明细")
         self._hist_regions_lbl.setWordWrap(True)
-        self._hist_regions_lbl.setStyleSheet("color: #93C5FD; font-size: 12px; font-weight: bold;")
+        self._hist_regions_lbl.setStyleSheet("color: #93C5FD; font-size: 13px; font-weight: bold;")
         r_lay.addWidget(self._hist_regions_lbl)
 
         self._hist_items_list = QListWidget()
@@ -826,53 +1079,139 @@ class BattleAssistantWindow(QWidget):
             btn.setChecked(k == mode_key)
         self._run_search()
 
-    def _run_search(self) -> None:
+    def _clear_search(self) -> None:
+        self._search_input.clear()
+        self._set_filter_mode("all")
+        self._search_input.setFocus()
+
+    def _load_more(self) -> None:
+        old_count = len(self._search_results)
+        self._page_limit += 80
+        self._run_search()
+        if len(self._search_results) > old_count:
+            self._item_list.setCurrentRow(old_count)
+            self._item_list.setFocus()
+
+    def _focus_results(self) -> None:
+        self._run_search()
+        if self._search_results:
+            self._item_list.setFocus()
+
+    def _run_search(self, *, quotes_only: bool = False) -> None:
+        self._search_debounce.stop()
+        query = self._search_input.text()
+        key = (query, self._filter_mode)
+        current = self._current_item.uid if self._current_item and self._last_query == key else ""
+        top_uid = ""
+        if current and (
+            self._item_list.verticalScrollBar().value() > 0
+            or not self._item_list.visualRect(self._item_list.currentIndex()).intersects(
+                self._item_list.viewport().rect()
+            )
+        ):
+            # 分布返回可能改变排序。保留浏览首行，包括用户选中下方物品后又滚回顶部的情形。
+            row = self._item_list.indexAt(QPoint(2, 2)).row()
+            if 0 <= row < len(self._search_results):
+                top_uid = self._search_results[row].uid
+        if key != self._last_query:
+            self._page_limit = 80
+            self._last_query = key
+        cfg = self._cfg.display
         all_items = self._db.all_items()
         results = search_items_offline(
-            all_items,
-            self._search_input.text(),
-            filter_mode=self._filter_mode,
-            wishlist_items=self._cfg.display.wishlist_items,
-            tier_cfg=self._cfg.display.tiers,
-            limit=80,
+            all_items, query, filter_mode=self._filter_mode,
+            wishlist_items=cfg.wishlist_items, tier_cfg=cfg.tiers,
+            tier_by_per_slot=cfg.tier_by_per_slot, goals=cfg.goals, limit=len(all_items),
         )
-        self._search_results = results
-        self._result_count_lbl.setText(f"{len(results)} 条")
+        count = len(results)
+        selected = next((i for i, it in enumerate(results) if it.uid == current), 0) if current else 0
+        top = next((i for i, it in enumerate(results) if it.uid == top_uid), None) if top_uid else None
+        needed = selected + 1
+        if top is not None:
+            # 接近页尾时，新报价挤入会把可见行推向下一页，先补齐这一屏。
+            visible_rows = max(1, self._item_list.count() - self._item_list.verticalScrollBar().maximum())
+            needed = max(needed, top + visible_rows)
+        self._page_limit = max(self._page_limit, ((needed + 79) // 80) * 80)
+        previous = self._search_results
+        self._search_results = results[:self._page_limit]
+        self._result_count_lbl.setText(f"显示 {len(self._search_results):,} / {count:,}")
+        self._filter_btns["red"].setText("高价 · 单格" if cfg.tier_by_per_slot else "高价 · 总价")
+        self._more_btn.setVisible(self._page_limit < count)
+        self._more_btn.setText(f"再显示 {min(80, max(0, count - self._page_limit))} 项")
+        self._clear_filter_btn.setVisible(not results and bool(query or self._filter_mode != "all"))
         self._item_list.blockSignals(True)
-        self._item_list.clear()
-        wl_items = self._cfg.display.wishlist_items
-        for it in results:
-            is_wl = matches_wishlist(it, wl_items)
-            flags = "".join(
-                f
-                for cond, f in (
-                    (is_wl, "★"),
-                    (it.quest_fir_count > 0 or it.quest_total_count > 0, "任"),
-                    (it.hideout_total_count > 0, "藏"),
-                )
-                if cond
+        # 报价按物品陆续返回。无需为一次局部更新销毁已加载的整张列表。
+        reuse = quotes_only and len(previous) == len(self._search_results) == self._item_list.count()
+        if not reuse:
+            self._item_list.clear()
+        for index, it in enumerate(self._search_results):
+            if reuse and previous[index] is it:
+                continue
+            wish = matches_wishlist(it, cfg.wishlist_items)
+            attention = market_attention(it)
+            goal = cfg.goals.get(it.uid)
+            flags = []
+            if goal:
+                flags.append(f"缺 {goal.remaining}" if goal.remaining else "已达标")
+            if attention:
+                flags.append(attention)
+            elif "旧快照" in it.market_warning:
+                flags.append("旧快照")
+            if it.quest_total_count:
+                flags.append("任务")
+            if it.hideout_total_count:
+                flags.append("藏身处")
+            flags.append(f"{max(1, it.slots)} 格")
+            subtitle = "  ·  ".join(flags)
+            amount = it.best_price
+            if cfg.price_display_mode == "per_slot" and it.slots > 1:
+                amount = round(amount / it.slots)
+            price = format_price_zh(amount) or "暂无报价"
+            if amount and cfg.price_display_mode == "per_slot" and it.slots > 1:
+                price += "/格"
+            channel = ("市 · 净" if it.fee_deducted else "市 · 5–10%") if it.best_source == PriceSource.FLEA else (
+                "商人" if it.best_source == PriceSource.TRADER else "待核"
             )
-            flag_txt = f"[{flags}] " if flags else ""
-            p_txt = format_price_zh(it.best_price) if it.best_price > 0 else "无价"
-            src_txt = "市" if it.best_source == PriceSource.FLEA else ("商" if it.best_source == PriceSource.TRADER else "-")
-            slot_txt = (
-                f" ({format_price_zh(int(round(it.best_price / max(1, it.slots))))}/格)"
-                if it.slots > 1 and it.best_price > 0
-                else ""
-            )
-            tier_prof = lookup_weapon_tier(it)
-            tier_tag = f"[{tier_prof.tier}] " if tier_prof is not None else ""
-            row = QListWidgetItem(f"{tier_tag}{flag_txt}{it.name}  —  {p_txt} [{src_txt}]{slot_txt}")
-            tier = classify_tier(it.best_price, self._cfg.display.tiers)
-            row.setForeground(QColor(self._cfg.display.colors.wishlist if is_wl else _tier_hex(tier, self._cfg)))
-            self._item_list.addItem(row)
+            name = ("★ " if wish else "") + it.name
+            row = self._item_list.item(index) if reuse else QListWidgetItem()
+            row.setText(f"{name}  {price}  {channel}  {subtitle}")
+            color = _tier_hex(item_tier(it, cfg), self._cfg)
+            row.setData(Qt.ItemDataRole.UserRole, (name, subtitle, price, channel, color))
+            row.setToolTip(row.text())
+            row.setForeground(QColor(color))
+            if not reuse:
+                self._item_list.addItem(row)
         self._item_list.blockSignals(False)
         if results:
-            self._item_list.setCurrentRow(0)
-            self._on_item_selected(0)
+            if self._item_list.currentRow() == selected:
+                if self._current_item is not self._search_results[selected]:
+                    self._on_item_selected(selected)
+            else:
+                self._item_list.setCurrentRow(selected)
+            if top is not None:
+                self._item_list.scrollToItem(
+                    self._item_list.item(top), QListWidget.ScrollHint.PositionAtTop,
+                )
         else:
             self._current_item = None
             self._render_item_detail(None)
+
+    def _request_selected(self) -> None:
+        if self._current_item and self._on_quote and self._cfg.data.market_depth_enabled and self.isVisible():
+            self._on_quote(self._current_item.uid)
+
+    def quote_result(self, uid: str, note: str) -> None:
+        was_pending = uid in self._quote_status
+        if note:
+            self._quote_status[uid] = note
+        else:
+            self._quote_status.pop(uid, None)
+        # 先前不在第一页的物品也可能凭新报价进入结果。失败只需更新当前详情。
+        if self.isVisible() and uid:
+            if not note:
+                self._run_search(quotes_only=True)
+            if (note or was_pending) and self._current_item and self._current_item.uid == uid:
+                self._render_item_detail(self._current_item)
 
     def _load_item_icon(self, uid: str) -> QPixmap | None:
         if not uid or self._icons_dir is None:
@@ -881,13 +1220,25 @@ class BattleAssistantWindow(QWidget):
         if cached is not None:
             self._icon_cache.move_to_end(uid)
             return cached
-        icon_path = self._icons_dir / f"{uid}.png"
-        if not icon_path.exists():
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", uid):
             return None
-        pix = QPixmap(str(icon_path))
-        if pix.isNull():
+        # 同步器保存 WebP，部分 Qt 分发包没有 WebP 插件。保留本地旧 PNG。
+        for ext in ("webp", "png"):
+            icon_path = self._icons_dir / f"{uid}.{ext}"
+            if not icon_path.is_file():
+                continue
+            try:
+                with Image.open(icon_path) as icon:
+                    rgba = icon.convert("RGBA")
+                    buf = rgba.tobytes()
+                    pix = QPixmap.fromImage(QImage(buf, rgba.width, rgba.height, QImage.Format.Format_RGBA8888))
+                if not pix.isNull():
+                    break
+            except (OSError, ValueError, SyntaxError):
+                continue
+        else:
             return None
-        scaled = pix.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        scaled = pix.scaled(58, 58, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
         self._icon_cache[uid] = scaled
         while len(self._icon_cache) > 128:
             self._icon_cache.popitem(last=False)
@@ -896,13 +1247,17 @@ class BattleAssistantWindow(QWidget):
     def _on_item_selected(self, row: int) -> None:
         if 0 <= row < len(self._search_results):
             item = self._search_results[row]
+            if self._current_item is None or item.uid != self._current_item.uid:
+                self._detail_scroll.verticalScrollBar().setValue(0)
             self._current_item = item
             self._render_item_detail(item)
+            self._quote_timer.start()
         else:
             self._current_item = None
             self._render_item_detail(None)
 
     def _render_item_detail(self, item: ItemRecord | None) -> None:
+        self._render_supply(item)
         if item is None:
             self._icon_label.setPixmap(QPixmap())
             self._icon_label.setText("无")
@@ -910,9 +1265,20 @@ class BattleAssistantWindow(QWidget):
             self._detail_sub.setText("尝试输入简称、英文名或清空搜索词浏览高价物")
             self._detail_meta.setText("")
             self._detail_recommend.setText("")
+            self._pickup_hint.clear()
+            self._pickup_hint.hide()
             self._detail_prices.setText("")
+            self._decision_hint.setText("基础物品库待同步，可在设置的检查与维护页刷新。" if not self._db.item_count else "")
+            self._decision_hint.setVisible(not self._db.item_count)
+            self._goal_status.clear()
+            self._goal_status.hide()
+            self._goal_btn.setEnabled(False)
+            self._confirm_btn.hide()
+            self._undo_goal_btn.setVisible(self._last_goal_change is not None)
+            self._map_goal_btn.hide()
             self._detail_reqs.setText("")
             self._wishlist_btn.setEnabled(False)
+            self._wishlist_btn.setText("★ 加入愿望单高亮")
             self._wishlist_btn.setToolTip("")
             self._jump_build_btn.setVisible(False)
             return
@@ -920,12 +1286,12 @@ class BattleAssistantWindow(QWidget):
         pix = self._load_item_icon(item.uid)
         if pix is not None:
             self._icon_label.setPixmap(pix)
-            self._icon_label.setText("")
         else:
             self._icon_label.setPixmap(QPixmap())
-            self._icon_label.setText(item.short_name[:4] or "物品")
+            name = item.short_name or "物品"
+            self._icon_label.setText(self._icon_label.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 56))
 
-        tier = classify_tier(item.best_price, self._cfg.display.tiers)
+        tier = item_tier(item, self._cfg.display)
         self._detail_name.setText(item.name)
         self._detail_name.setStyleSheet(f"font-size: 14px; font-weight: bold; color: {_tier_hex(tier, self._cfg)};")
         en_line = f"{item.en_name}" if item.en_name else ""
@@ -934,48 +1300,88 @@ class BattleAssistantWindow(QWidget):
 
         dims = f"{item.width}×{item.height}" if (item.width > 0 and item.height > 0) else f"{item.slots}格"
         stack_tip = f" · 单组上限 {item.stack_max_size}" if item.stack_max_size > 1 else ""
-        self._detail_meta.setText(f"占格：{dims} ({max(1, item.slots)}格){stack_tip} · 模式：{self._cfg.game.mode.upper()}")
+        self._detail_meta.setText(f"占格：{dims} ({max(1, item.slots)}格){stack_tip}")
 
-        bd = compute_price_breakdown(
-            item,
-            strategy=self._cfg.data.flea_price_strategy,
-            intel_center_level=self._cfg.data.intel_center_level,
+        bd = compute_price_breakdown(item, intel_center_level=self._cfg.data.intel_center_level)
+        goal = self._cfg.display.goals.get(item.uid)
+        self._goal_btn.setEnabled(True)
+        self._goal_btn.setText("编辑目标" if goal else "设为目标")
+        self._confirm_btn.setVisible(bool(goal and goal.remaining))
+        self._confirm_btn.setText("确认带出 1" if goal and goal.fir else "确认取得 1")
+        self._undo_goal_btn.setVisible(self._last_goal_change is not None)
+        self._map_goal_btn.setVisible(
+            bool(goal and goal.remaining and self._cfg.maps.enabled and self._on_map_targets)
         )
-        if bd.recommended_source == PriceSource.FLEA and bd.flea_net > 0:
-            if bd.trader_price > 0 and bd.net_delta_flea_minus_trader > 0:
-                rec_msg = f"推荐挂跳蚤：扣税实得 {format_price_zh(bd.flea_net)}（比卖 {bd.trader_name} 多赚 +{format_price_zh(bd.net_delta_flea_minus_trader)}）"
+        self._goal_status.setText(
+            f"★ {goal.origin}    已确认 {goal.owned} / {goal.target}"
+            + ("   需战局带出" if goal.fir else "") if goal else ""
+        )
+        channel = "商人收购" if item.best_source == PriceSource.TRADER else (
+            "市场净额" if item.fee_deducted else "市场 5%–10%"
+        )
+        goal_note = (f"还缺 {goal.remaining} 件   ·   " if goal.remaining else "已达标   ·   ") if goal else ""
+        summary = f"{channel}    {item.best_price:,} ₽" if item.best_price else "暂无可靠报价"
+        self._detail_recommend.setText(goal_note + summary)
+        advice = pickup_advice(item, self._cfg.display)
+        active_goal = bool(goal and goal.remaining and advice.action)
+        self._goal_status.setVisible(bool(goal and not active_goal))
+        reason = self._goal_status.text() if active_goal else advice.reason
+        self._pickup_hint.setText(f"{advice.action}    ·    {reason}" if advice.action else "")
+        self._pickup_hint.setVisible(bool(advice.action))
+        explanations = {
+            "thin": f"挂单不足 {MIN_OFFERS} 笔，可能稀缺。请先核对用途。",
+            "empty": "暂时没有挂单，保留价值待核。",
+            "pending": "暂缺完整挂单分布，先参考商人回收价。",
+            "unavailable": "该物品不能在跳蚤市场交易。",
+            "expired": "行情已过期，等待新挂单分布。",
+            "cost": "预估费用不低于报价，市场价值待核。",
+            "incomplete": "挂单分布不完整，市场价值待核。",
+        }
+        notes = []
+        if item.market_state in explanations and not (
+            item.market_state in ("thin", "empty") and item.supply.pattern
+        ):
+            notes.append(explanations[item.market_state])
+        if item.supply.volatile and advice.reason != "近期挂牌波动大":
+            notes.append("近期挂牌波动大")
+        if item.market_warning:
+            notes.append(item.market_warning)
+        if not self._cfg.data.market_depth_enabled:
+            notes.append("联网挂单已关闭")
+        elif item.uid in self._quote_status:
+            notes.append(self._quote_status[item.uid])
+        if self._source_status == "离线缓存":
+            notes.append("基础资料离线缓存")
+        self._decision_hint.setVisible(bool(notes))
+        self._decision_hint.setText("  ·  ".join(notes))
+        lines = []
+        if bd.flea_gross:
+            lines.append(f"挂单 5%–10% 均价   <b>{bd.flea_gross:,} ₽</b>　·　{item.last_offer_count} 单")
+            if item.base_price > 0:
+                lines.append(f"预计手续费 {bd.flea_fee:,} ₽　·　净额 {bd.flea_net:,} ₽")
             else:
-                rec_msg = f"推荐挂跳蚤：扣税实得 {format_price_zh(bd.flea_net)}（单格 {format_price_zh(bd.per_slot_best)}/格）"
-        elif bd.recommended_source == PriceSource.TRADER and bd.trader_price > 0:
-            if bd.flea_gross > 0 and bd.flea_net < bd.trader_price:
-                diff = bd.trader_price - bd.flea_net
-                rec_msg = f"推荐卖 {bd.trader_name}：直售 {format_price_zh(bd.trader_price)}（跳蚤扣税后反而少赚 {format_price_zh(diff)}）"
-            elif bd.low_liquidity and bd.flea_gross > 0:
-                rec_msg = f"推荐卖 {bd.trader_name}：{format_price_zh(bd.trader_price)}（跳蚤挂单极少，已触发防虚标保护）"
-            else:
-                rec_msg = f"推荐卖 {bd.trader_name}：{format_price_zh(bd.trader_price)}（单格 {format_price_zh(bd.per_slot_best)}/格）"
+                lines.append("缺少计费基准，未扣手续费")
+        trader = f"{escape(bd.trader_name)}　{bd.trader_price:,} ₽" if bd.trader_price else "暂无收购价"
+        if not bd.flea_gross and item.last_offer_count >= 0 and item.market_state != "unavailable":
+            lines.append(f"快照共 {item.last_offer_count} 单 · 市场价待核　｜　{trader}")
         else:
-            rec_msg = "暂无有效交易价格（可能为不可售任务/特殊物品）"
-        self._detail_recommend.setText(rec_msg)
-
-        intel_lv = int(self._cfg.data.intel_center_level)
-        fee_note = f"情报中心 {intel_lv} 级 (-30%)" if intel_lv >= 3 else "标准税率"
-        offer_txt = (
-            f"<span style='color:#F87171;'>仅 {item.last_offer_count} 单（低流动性）</span>"
-            if bd.low_liquidity
-            else (f"{item.last_offer_count} 单" if item.last_offer_count >= 0 else "未知")
-        )
-        price_html = (
-            f"<b>跳蚤市场</b>：24h均价 <b>{format_price_zh(item.flea_avg24h) or '-'}</b>"
-            f" · 实时最低 <b>{format_price_zh(item.flea_last_low) or '-'}</b><br>"
-            f"<b>跳蚤手续费</b>：{format_price_zh(bd.flea_fee) or '0'}（{fee_note}）"
-            f" · <b>扣税实得 {format_price_zh(bd.flea_net) or '-'}</b><br>"
-            f"<b>在售挂单</b>：{offer_txt}<br>"
-            f"<b>商人最高收购</b>：{bd.trader_name} <b>{format_price_zh(bd.trader_price) or '-'}</b>"
-            f" · <b>单格均价 {format_price_zh(bd.per_slot_best) or '-'}/格</b>"
-        )
-        self._detail_prices.setText(price_html)
-
+            lines.append(f"商人收购　{trader}")
+        if item.best_price and item.slots > 1:
+            lines.append(f"每格 <b>{bd.per_slot_best:,} ₽</b>　·　分档按{'单格' if self._cfg.display.tier_by_per_slot else '总价'}")
+        if item.market_as_of:
+            lines.append(f"挂单源 {format_local_time(item.market_as_of)}　·　检查 {format_local_time(item.market_checked_at)}")
+        elif item.last_offer_count >= 0 and item.updated_at and item.market_state != "unavailable":
+            lines.append(f"物品快照 {format_local_time(item.updated_at)}　·　仅提供挂单笔数")
+        checked = self._db.last_synced_at()
+        if not checked:
+            cache = "资料未初始化"
+        elif not 0 <= age_seconds(checked) < 3600:
+            cache = "旧缓存"
+        else:
+            cache = "本地缓存"
+        lines.append(f"物品资料 {cache}　·　检查 {format_local_time(checked)}")
+        self._detail_prices.setText("<br>".join(lines))
+        self._detail_prices.setToolTip("物品与商人来自 tarkov.dev，挂单来自 Tarkovstammtisch PvE。时间为本机时区，挂单不代表成交。")
         req_parts: list[str] = []
         if item.quest_total_count > 0:
             fir_part = f"（其中带出 FIR {item.quest_fir_count}）" if item.quest_fir_count > 0 else "（不限带出）"
@@ -983,12 +1389,14 @@ class BattleAssistantWindow(QWidget):
         if item.hideout_total_count > 0:
             hfir_part = f"（带出 FIR {item.hideout_fir_count}）" if item.hideout_fir_count > 0 else ""
             req_parts.append(f"藏身处共需 {item.hideout_total_count} 件{hfir_part}")
-        self._detail_reqs.setText(" · ".join(req_parts) if req_parts else "无任务 / 藏身处升级需求")
+        if not self._db.has_item_requirements():
+            req_parts.append("需求待同步，现有资料仅供参考")
+        self._detail_reqs.setText(" · ".join(req_parts) if req_parts else "未发现任务或藏身处需求")
 
         exact_wl, broad_wl = _matching_wishlist_rules(item, self._cfg.display.wishlist_items)
         if exact_wl:
             self._wishlist_btn.setEnabled(True)
-            self._wishlist_btn.setText("★ 已在愿望单中（点击移出）")
+            self._wishlist_btn.setText("★ 移出愿望单")
             self._wishlist_btn.setToolTip("")
         elif broad_wl:
             rule_preview = "、".join(broad_wl[:2])
@@ -999,7 +1407,7 @@ class BattleAssistantWindow(QWidget):
             )
         else:
             self._wishlist_btn.setEnabled(True)
-            self._wishlist_btn.setText("★ 加入愿望单金框高亮")
+            self._wishlist_btn.setText("★ 加入愿望单")
             self._wishlist_btn.setToolTip("")
 
         w_prof = lookup_weapon_tier(item)
@@ -1075,7 +1483,7 @@ class BattleAssistantWindow(QWidget):
         self._w_tier_badge.setText(f"{prof.tier} · {prof.category}")
         self._w_tier_badge.setStyleSheet(
             f"background-color: {bg}; color: {fg}; border-radius: 4px; "
-            "padding: 1px 7px; font-weight: bold; font-size: 12px;"
+            "padding: 1px 7px; font-weight: bold; font-size: 13px;"
         )
         self._w_name_lbl.setText(prof.name)
         self._w_ammo_lbl.setText(f"口径 {prof.caliber} · 推荐弹药：{prof.recommended_ammo}")
@@ -1110,7 +1518,7 @@ class BattleAssistantWindow(QWidget):
         tot_s = format_price_zh(resolved.total_estimated_price) or "-"
         base_s = format_price_zh(resolved.base_price) or "-"
         mods_s = format_price_zh(resolved.mods_total_price) or "0"
-        self._w_cost_lbl.setText(f"实时估价({self._cfg.game.mode.upper()})：约 {tot_s}（底枪 {base_s} + 配件 {mods_s}）")
+        self._w_cost_lbl.setText(f"PvE 估价：约 {tot_s}（底枪 {base_s} + 配件 {mods_s}）")
 
         self._w_mods_list.clear()
         if resolved.mods:
@@ -1158,7 +1566,6 @@ class BattleAssistantWindow(QWidget):
             prof,
             prof.builds[self._current_build_idx],
             resolved,
-            mode=self._cfg.game.mode,
         )
         cb = QApplication.clipboard()
         if cb is not None:
@@ -1179,7 +1586,7 @@ class BattleAssistantWindow(QWidget):
         elif broad_wl:
             return
         else:
-            key = (item.name or item.short_name or item.uid).strip()
+            key = item.uid.strip()
             if key:
                 cur.append(key)
             new_list = cur
@@ -1188,32 +1595,133 @@ class BattleAssistantWindow(QWidget):
             self._on_wishlist_changed(new_list)
         self._run_search()
 
+    def _edit_goal(self) -> None:
+        item = self._current_item
+        if not item:
+            return
+        previous = self._cfg.display.goals.get(item.uid)
+        goal = previous or CollectionGoal()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("个人目标")
+        dialog.setMinimumWidth(355)
+        dialog.setStyleSheet("QDialog { background: #111D27; }")
+        form = QFormLayout(dialog)
+        title = QLabel(item.name)
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        title.setWordWrap(True)
+        form.addRow(title)
+        origin = QComboBox()
+        origin.addItems(["自选", "任务", "藏身处", "愿望单"])
+        origin.setCurrentText(goal.origin)
+        target, owned = QSpinBox(), QSpinBox()
+        target.setRange(1, 9999)
+        owned.setRange(0, 9999)
+        target.setValue(goal.target)
+        owned.setValue(goal.owned)
+        fir = QCheckBox("需战局带出")
+        fir.setChecked(goal.fir)
+        form.addRow("用途", origin)
+        form.addRow("目标数量", target)
+        form.addRow("已确认数量", owned)
+        form.addRow(fir)
+        form.addRow(QLabel("只按手动确认更新。反复扫描不改变进度。"))
+        buttons = QDialogButtonBox()
+        buttons.addButton("保存目标", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        if previous:
+            remove = buttons.addButton("移除目标", QDialogButtonBox.ButtonRole.DestructiveRole)
+            remove.clicked.connect(lambda: dialog.done(2))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        result = dialog.exec()
+        if result == 2:
+            self._save_goal(item.uid, None)
+        elif result == QDialog.DialogCode.Accepted:
+            self._save_goal(item.uid, CollectionGoal(target.value(), owned.value(), origin.currentText(), fir.isChecked()))
+        dialog.deleteLater()
+
+    def _save_goal(self, uid: str, new: CollectionGoal | None, *, undo: bool = False) -> None:
+        goals = self._cfg.display.goals
+        before = goals.get(uid)
+        if new == before:
+            return
+        self._last_goal_change = None if undo else (uid, before)
+        item = self._db.get(uid)
+        self._undo_goal_btn.setToolTip(f"撤销上次目标变更 · {item.name if item else uid}")
+        if new is None:
+            goals.pop(uid, None)
+        else:
+            goals[uid] = new
+        if self._on_goals_changed:
+            self._on_goals_changed()
+        self._run_search()
+
+    def _confirm_goal(self) -> None:
+        item = self._current_item
+        goal = self._cfg.display.goals.get(item.uid) if item else None
+        if goal and goal.remaining:
+            self._save_goal(item.uid, replace(goal, owned=goal.owned + 1))
+
+    def _undo_goal(self) -> None:
+        if self._last_goal_change:
+            self._save_goal(*self._last_goal_change, undo=True)
+
+    def _locate_goal(self) -> None:
+        if self._current_item and self._on_map_targets and self._cfg.maps.enabled:
+            self._on_map_targets(self._current_item.uid)
+
     def record_scan(
         self,
         tags: list[OverlayTag],
         region_summaries: list[RegionValueSummary],
         *,
-        mode: str,
         elapsed_ms: float,
+        session: dict | None = None,
+        frame_id: int = 0,
     ) -> ScanHistoryEntry | None:
         """记录一次 F2 高精度扫描快照至本局历史，并刷新统计标签。"""
         entry = build_scan_history_entry(
             tags,
             region_summaries,
-            mode=mode,
             elapsed_ms=elapsed_ms,
         )
         if entry is None:
             return None
+        entry.frame_id = frame_id
+        serial = (session or {}).get("serial")
+        self._last_live_serial = None
+        if session and serial and session.get("live") and session.get("in_raid"):
+            if self._ended_session != serial:
+                self._last_live_serial = serial
+                entry.scope = f"战局 {serial} · {session.get('map_key') or '地图待确认'}"
+        elif session and not session.get("in_raid") and serial:
+            entry.scope = "局外仓库"
+        self._end_session_btn.setEnabled(self._last_live_serial is not None)
         self._history.insert(0, entry)
         max_keep = max(5, int(self._cfg.assistant.max_history or 30))
         if len(self._history) > max_keep:
             self._history = self._history[:max_keep]
+        self._sync_scopes()
         self._refresh_history_ui()
         return entry
 
+    def _end_session(self) -> None:
+        self._ended_session = self._last_live_serial
+        self._end_session_btn.setEnabled(False)
+        self._end_session_btn.setToolTip("后续扫描归入未分组，直到日志确认下一局")
+
+    def _sync_scopes(self) -> None:
+        previous = self._scope_combo.currentText()
+        self._scope_combo.blockSignals(True)
+        self._scope_combo.clear()
+        self._scope_combo.addItems(["最近扫描", *dict.fromkeys(e.scope for e in self._history)])
+        self._scope_combo.setCurrentText(previous)
+        self._scope_combo.blockSignals(False)
+
     def clear_history(self) -> None:
         self._history.clear()
+        self._sync_scopes()
         self._refresh_history_ui()
 
     @property
@@ -1221,13 +1729,19 @@ class BattleAssistantWindow(QWidget):
         return list(self._history)
 
     def _refresh_history_ui(self) -> None:
+        scope = self._scope_combo.currentText()
+        self._visible_history = [
+            entry for entry in self._history if scope == "最近扫描" or entry.scope == scope
+        ]
         self._history_list.blockSignals(True)
         self._history_list.clear()
-        for entry in self._history:
+        for entry in self._visible_history:
             wl_s = f" · ★{entry.wishlist_hits}" if entry.wishlist_hits > 0 else ""
             red_s = f" · 红{entry.red_hits}" if entry.red_hits > 0 else ""
+            kind = "单品估值" if entry.detail_only else f"已估 {entry.item_count} 件"
             row = QListWidgetItem(
-                f"[{entry.timestamp}] 总值 {format_price_zh(entry.total_price)} · {entry.item_count}件{wl_s}{red_s}"
+                f"{entry.timestamp}   {entry.scope}\n"
+                f"{kind}   {format_price_zh(entry.total_price) or '待核'}{wl_s}{red_s}"
             )
             if entry.red_hits > 0:
                 row.setForeground(QColor(self._cfg.display.colors.red))
@@ -1236,20 +1750,20 @@ class BattleAssistantWindow(QWidget):
             self._history_list.addItem(row)
         self._history_list.blockSignals(False)
 
-        if self._history:
-            best_total = max(e.total_price for e in self._history)
-            total_reds = sum(e.red_hits for e in self._history)
-            total_wl = sum(e.wishlist_hits for e in self._history)
+        if self._visible_history:
+            best_total = max(e.total_price for e in self._visible_history)
+            total_reds = sum(e.red_hits for e in self._visible_history)
+            total_wl = sum(e.wishlist_hits for e in self._visible_history)
             self._kpi_label.setText(
-                f"本局已扫描 {len(self._history)} 次 · 单屏最高 {format_price_zh(best_total)}"
-                f" · 大红 {total_reds} 件 · ★愿望单 {total_wl} 次"
+                f"{scope} {len(self._visible_history)} 次 · 单屏最高 {format_price_zh(best_total) or '待核'}"
+                f" · 高价命中 {total_reds} 次 · 愿望命中 {total_wl} 次"
             )
             self._copy_hist_btn.setEnabled(True)
             self._clear_hist_btn.setEnabled(True)
             self._history_list.setCurrentRow(0)
             self._on_history_selected(0)
         else:
-            self._kpi_label.setText("本局暂无 F2 扫描记录（在游戏中打开背包按 F2 后自动归档）")
+            self._kpi_label.setText("还没有扫描记录。背包中按扫描键即可归档。")
             self._copy_hist_btn.setEnabled(False)
             self._clear_hist_btn.setEnabled(False)
             self._hist_regions_lbl.setText("选择左侧任意一次 F2 扫描查看高价值战利品明细")
@@ -1257,20 +1771,23 @@ class BattleAssistantWindow(QWidget):
 
     def _on_history_selected(self, row: int) -> None:
         self._hist_items_list.clear()
-        if not (0 <= row < len(self._history)):
+        if not (0 <= row < len(self._visible_history)):
             return
-        entry = self._history[row]
+        entry = self._visible_history[row]
         avg_slot = int(round(entry.total_price / float(max(1, entry.total_slots))))
-        reg_txt = " | ".join(entry.region_labels) if entry.region_labels else "全屏合计"
+        reg_txt = " | ".join(entry.region_labels) or ("单品估值" if entry.detail_only else "全屏合计")
         self._hist_regions_lbl.setText(
-            f"{entry.timestamp} ({entry.mode} · {entry.elapsed_ms / 1000.0:.2f}s) · "
-            f"总值 {format_price_zh(entry.total_price)} · 均 {format_price_zh(avg_slot)}/格\n{reg_txt}"
+            f"{entry.timestamp} ({entry.elapsed_ms / 1000.0:.2f}s) · "
+            f"估计 {format_price_zh(entry.total_price) or '待核'} · 均 {format_price_zh(avg_slot) or '—'}/格\n{reg_txt}"
         )
         for it in entry.items:
             flags = "".join(
                 f
                 for cond, f in (
                     (it.is_wishlist, "★"),
+                    (it.attention, it.attention),
+                    (it.pickup, it.pickup),
+                    (it.goal_remaining, f"缺{it.goal_remaining}"),
                     (it.need_quest, "任"),
                     (it.need_hideout, "藏"),
                 )
@@ -1278,11 +1795,11 @@ class BattleAssistantWindow(QWidget):
             )
             flag_s = f"[{flags}] " if flags else ""
             prefix = ">" if it.is_weapon_base_estimate else ""
-            src_s = "市" if it.source == PriceSource.FLEA else ("商" if it.source == PriceSource.TRADER else "-")
+            src_s = it.source_label
             qty_s = f" ×{it.stack_count}" if it.stack_count > 1 else ""
             slot_s = f" ({format_price_zh(it.per_slot_price)}/格)" if it.slots > 1 and it.per_slot_price > 0 else ""
             item_row = QListWidgetItem(
-                f"{flag_s}{it.name}{qty_s}  —  {prefix}{format_price_zh(it.price)} [{src_s}]{slot_s}"
+                f"{flag_s}{it.name}{qty_s}  —  {prefix}{format_price_zh(it.price) or '待核'} [{src_s}]{slot_s}"
             )
             item_row.setForeground(
                 QColor(self._cfg.display.colors.wishlist if it.is_wishlist else _tier_hex(it.tier, self._cfg))
@@ -1291,9 +1808,9 @@ class BattleAssistantWindow(QWidget):
 
     def _copy_selected_history(self) -> None:
         row = self._history_list.currentRow()
-        if not (0 <= row < len(self._history)):
+        if not (0 <= row < len(self._visible_history)):
             return
-        text = format_scan_history_clipboard(self._history[row])
+        text = format_scan_history_clipboard(self._visible_history[row])
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(text)
@@ -1301,9 +1818,10 @@ class BattleAssistantWindow(QWidget):
             self._reset_copy_hist_timer.start()
 
     def apply_config(self, cfg: AppConfig) -> None:
+        if self._cfg.display.goals != cfg.display.goals:
+            self._last_goal_change = None
         self._cfg = cfg
         self._title_label.setText(self._build_title_text())
-        self._mode_badge.setText(cfg.game.mode.upper())
         self._apply_opacity(cfg.assistant.opacity)
         self._opacity_slider.blockSignals(True)
         self._opacity_slider.setValue(int(round(cfg.assistant.opacity * 100)))
@@ -1313,9 +1831,9 @@ class BattleAssistantWindow(QWidget):
             self._run_search()
             self._on_build_plan_changed(self._current_build_idx)
 
-    def refresh_data(self) -> None:
-        """物价库重载或切换 PvE/PvP 后刷新查价列表、改枪实时估价与模式角标。"""
-        self._mode_badge.setText(self._cfg.game.mode.upper())
+    def refresh_data(self, note: str = "") -> None:
+        """基础库变化时原位刷新，保留选中物品和搜索条件。"""
+        self._source_status = note
         if self.isVisible():
             self._run_search()
             self._on_build_plan_changed(self._current_build_idx)
@@ -1326,7 +1844,6 @@ class BattleAssistantWindow(QWidget):
             return
         if tab_index is not None:
             self._tabs.setCurrentIndex(tab_index)
-        self._mode_badge.setText(self._cfg.game.mode.upper())
         self._run_search()
         if self._current_weapon_profile is not None:
             self._on_build_plan_changed(self._current_build_idx)
@@ -1340,25 +1857,33 @@ class BattleAssistantWindow(QWidget):
             self._search_input.selectAll()
 
     def _apply_opacity(self, opacity: float) -> None:
-        clamped = max(0.35, min(1.0, float(opacity)))
+        clamped = max(0.30, min(1.0, float(opacity)))
         self.setWindowOpacity(clamped)
 
-    def _apply_capture_exclusion(self) -> None:
-        if sys.platform != "win32":
-            return
-        try:
-            from ctypes import wintypes
+    @staticmethod
+    def _set_affinity(hwnd: int, enabled: bool) -> bool:
+        from ctypes import wintypes
 
-            hwnd = int(self.winId())
-            if hwnd == 0:
-                return
-            user32 = ctypes.windll.user32
-            user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
-            user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
-            affinity = 0x00000011 if self._cfg.assistant.exclude_from_capture else 0x00000000
-            user32.SetWindowDisplayAffinity(hwnd, affinity)
-        except Exception:
-            pass
+        apply = ctypes.windll.user32.SetWindowDisplayAffinity
+        apply.argtypes = [wintypes.HWND, wintypes.DWORD]
+        apply.restype = wintypes.BOOL
+        return bool(apply(hwnd, 0x00000011 if enabled else 0))
+
+    def _apply_capture_exclusion(self) -> None:
+        enabled = self._cfg.assistant.exclude_from_capture
+        state = "当前系统不支持" if enabled else "已关闭"
+        if sys.platform == "win32":
+            try:
+                hwnd = int(self.winId())
+                if not hwnd:
+                    state = "窗口未就绪"
+                elif not self._set_affinity(hwnd, enabled):
+                    state = "请求失败，请检查系统支持"
+                elif enabled:
+                    state = "已向系统请求"
+            except Exception:
+                state = "调用失败"
+        self._footer_hint.setText(f"Esc 隐藏   ·   市价按挂单笔数计算，不能证明成交   ·   截图排除 {state}")
 
     def _ensure_on_screen(self) -> None:
         screens = QGuiApplication.screens()
@@ -1445,11 +1970,22 @@ class BattleAssistantWindow(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._render_supply(self._current_item)
+
     def hideEvent(self, event) -> None:
+        self._history_timer.stop()
         self._save_ui_state()
         super().hideEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_F and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self._tabs.setCurrentIndex(0)
+            self._search_input.setFocus()
+            self._search_input.selectAll()
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Escape:
             self.hide()
             event.accept()

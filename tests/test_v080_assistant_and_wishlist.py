@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from tkf_price.config import AppConfig, DisplayConfig, load_config, save_config
 from tkf_price.data.price_db import PriceDatabase
@@ -172,8 +173,8 @@ def test_wishlist_matching_and_overlay_tag_gold_rendering() -> None:
 def test_price_breakdown_flea_vs_trader_and_intel_center_discount() -> None:
     gpu, _ledx, _hose, cover, _qzero = _sample_items()
 
-    bd0 = compute_price_breakdown(gpu, strategy="avg24h", intel_center_level=0)
-    bd3 = compute_price_breakdown(gpu, strategy="avg24h", intel_center_level=3)
+    bd0 = compute_price_breakdown(gpu, intel_center_level=0)
+    bd3 = compute_price_breakdown(gpu, intel_center_level=3)
     assert bd0.flea_gross == 720_000
     assert bd0.flea_fee > 0
     assert bd3.flea_fee < bd0.flea_fee
@@ -183,7 +184,7 @@ def test_price_breakdown_flea_vs_trader_and_intel_center_discount() -> None:
     assert bd0.slots == 2 and bd0.per_slot_best == round(bd0.best_net_price / 2.0)
 
     # 低流动性亏税天价单自动推荐卖商人
-    bd_cov = compute_price_breakdown(cover, strategy="avg24h", intel_center_level=0)
+    bd_cov = compute_price_breakdown(cover, intel_center_level=0)
     assert bd_cov.low_liquidity is True
     assert bd_cov.recommended_source == PriceSource.TRADER
     assert bd_cov.best_net_price == 1_500
@@ -231,7 +232,6 @@ def test_scan_history_dedup_and_clipboard_format() -> None:
     entry = build_scan_history_entry(
         [tag_gpu, tag_hose, tag_mod],
         [RegionValueSummary(x=0, y=0, w=300, h=100, total_price=744_000, item_count=2, label="总计 74.4万 · 2件")],
-        mode="pve",
         elapsed_ms=820.0,
         timestamp="14:05:12",
     )
@@ -245,7 +245,7 @@ def test_scan_history_dedup_and_clipboard_format() -> None:
     assert entry.items[1].uid == "gpu_uid"
 
     clip = format_scan_history_clipboard(entry)
-    assert "[tkf-price PVE] 14:05:12" in clip
+    assert "[tkf-price PvE] 14:05:12" in clip
     assert "74.4万" in clip
     assert "[★藏] 波纹软管" in clip
     assert "显卡" in clip
@@ -268,7 +268,7 @@ def test_qt_assistant_window_and_settings_wishlist_roundtrip(tmp_path: Path) -> 
     assert loaded.display.wishlist_items == ["软管"]
     assert loaded.assistant.hotkey == "F5"
 
-    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    db = PriceDatabase(tmp_path / "prices.db")
     db.save_sync_payload(
         SyncPayload(
             items=_sample_items(),
@@ -277,9 +277,8 @@ def test_qt_assistant_window_and_settings_wishlist_roundtrip(tmp_path: Path) -> 
             eur_to_rub=165.0,
             synced_at="2026-12-11T00:00:00Z",
         ),
-        mode="pve",
     )
-    db.reload("pve")
+    db.reload()
 
     wl_updates: list[list[str]] = []
     win = BattleAssistantWindow(
@@ -293,7 +292,7 @@ def test_qt_assistant_window_and_settings_wishlist_roundtrip(tmp_path: Path) -> 
     assert len(win._search_results) >= 1 and win._search_results[0].uid == "gpu_uid"
     # 一键将显卡加入愿望单
     win._toggle_current_wishlist()
-    assert wl_updates and "显卡" in wl_updates[-1]
+    assert wl_updates and "gpu_uid" in wl_updates[-1]
 
     # 记录一次 F2 扫描并验证历史写入
     disp = loaded.display
@@ -308,7 +307,7 @@ def test_qt_assistant_window_and_settings_wishlist_roundtrip(tmp_path: Path) -> 
         disp,
     )
     assert tag_gpu is not None
-    rec = win.record_scan([tag_gpu], [], mode="pve", elapsed_ms=760.0)
+    rec = win.record_scan([tag_gpu], [], elapsed_ms=760.0)
     assert rec is not None and len(win.history_entries) == 1
     win.close()
 
@@ -340,10 +339,10 @@ def test_weapon_tier_meta_lookup_and_live_build_pricing(tmp_path: Path) -> None:
     assert tiers_present == {"T0", "T1", "T2", "T3"}
 
     # 精确区分 MDR 7.62 (T0) vs MDR 5.56 (T2) 与非枪械配件拒绝误判
-    mdr762 = ItemRecord(uid="g1", name="沙漠科技 MDR 7.62x51 突击步枪", short_name="MDR", tags=["gun"], best_price=120_000)
-    mdr556 = ItemRecord(uid="g2", name="沙漠科技 MDR 5.56x45 突击步枪", short_name="MDR", tags=["gun"], best_price=68_000)
-    m4_mod = ItemRecord(uid="m1", name="M4A1 护木", short_name="M4A1护木", tags=["mods"], best_price=22_000)
-    spear = ItemRecord(uid="g3", name="SIG MCX SPEAR 6.8x51突击步枪", short_name="SPEAR 6.8", tags=["gun"], best_price=260_000)
+    mdr762 = ItemRecord(uid="g1", name="沙漠科技 MDR 7.62x51 突击步枪", short_name="MDR", tags=["gun"], trader_price_rub=120_000, best_price=120_000)
+    mdr556 = ItemRecord(uid="g2", name="沙漠科技 MDR 5.56x45 突击步枪", short_name="MDR", tags=["gun"], trader_price_rub=68_000, best_price=68_000)
+    m4_mod = ItemRecord(uid="m1", name="M4A1 护木", short_name="M4A1护木", tags=["mods"], trader_price_rub=22_000, best_price=22_000)
+    spear = ItemRecord(uid="g3", name="SIG MCX SPEAR 6.8x51突击步枪", short_name="SPEAR 6.8", tags=["gun"], trader_price_rub=260_000, best_price=260_000)
 
     assert lookup_weapon_tier(mdr762) is not None and lookup_weapon_tier(mdr762).tier == "T0"
     assert lookup_weapon_tier(mdr556) is not None and lookup_weapon_tier(mdr556).tier == "T2"
@@ -355,29 +354,28 @@ def test_weapon_tier_meta_lookup_and_live_build_pricing(tmp_path: Path) -> None:
     assert any(p.key == "mp7" for p in t0_smgs)
 
     # 与本地数据库实时联动计算改枪成本 + 格式化复制清单
-    db = PriceDatabase(tmp_path / "wmeta.db", mode="pve")
+    db = PriceDatabase(tmp_path / "wmeta.db")
     db.save_sync_payload(
         SyncPayload(
             items=[
                 spear,
-                ItemRecord(uid="slx", name="MCX SPEAR SLX68-MG-QD 6.8x51消音器", short_name="SLX68", tags=["mods"], best_price=25_000),
-                ItemRecord(uid="se5", name="SE-5 Express握把", short_name="SE-5", tags=["mods"], best_price=30_000),
+                ItemRecord(uid="slx", name="MCX SPEAR SLX68-MG-QD 6.8x51消音器", short_name="SLX68", tags=["mods"], trader_price_rub=25_000, best_price=25_000),
+                ItemRecord(uid="se5", name="SE-5 Express握把", short_name="SE-5", tags=["mods"], trader_price_rub=30_000, best_price=30_000),
             ],
             source_endpoint="test",
             usd_to_rub=150.0,
             eur_to_rub=165.0,
             synced_at="2026-12-11T00:00:00Z",
         ),
-        mode="pve",
     )
-    db.reload("pve")
+    db.reload()
     prof = lookup_weapon_tier(spear)
     assert prof is not None
     resolved = resolve_weapon_build_pricing(prof, prof.builds[0], db)
     assert resolved.base_price == 260_000
     assert resolved.mods_total_price >= 55_000
     assert resolved.total_estimated_price == resolved.base_price + resolved.mods_total_price
-    clip = format_weapon_build_clipboard(prof, prof.builds[0], resolved, mode="pve")
+    clip = format_weapon_build_clipboard(prof, prof.builds[0], resolved)
     assert "[T0 · 突击步枪]" in clip and "SLX68" in clip
 
 
@@ -444,7 +442,7 @@ def test_qt_in_raid_map_hud_lock_markers_and_ui_state_merge(tmp_path: Path) -> N
     state_file = tmp_path / "ui_state.json"
     state_file.write_text(json.dumps({"assistant_viewer": {"geometry": [10, 20, 800, 500]}}), encoding="utf-8")
 
-    mcfg = MapConfig(maps_dir=str(maps_root), hotkey="F4")
+    mcfg = MapConfig(prefer_tactical_2d=False, auto_switch_from_logs=False, maps_dir=str(maps_root), hotkey="F4")
     win = MapViewerWindow(mcfg, state_file=state_file)
     assert win._current_category == "海关"
 
@@ -467,6 +465,8 @@ def test_qt_in_raid_map_hud_lock_markers_and_ui_state_merge(tmp_path: Path) -> N
     win._on_calibration_canvas_click(0.25, 0.50)
     win.apply_screenshot_coord(c2)
     win._on_calibration_canvas_click(0.75, 0.50)
+    assert img_path.name not in win._calibrations
+    win._confirm_calibration()
     assert img_path.name in win._calibrations
     assert len(win._player_trail_uv) >= 1
 
@@ -496,7 +496,7 @@ def test_qt_assistant_weapon_meta_tab_adds_mods_to_wishlist(tmp_path: Path) -> N
 
     app = QApplication.instance() or QApplication([])
     cfg = AppConfig()
-    db = PriceDatabase(tmp_path / "w_ui.db", mode="pve")
+    db = PriceDatabase(tmp_path / "w_ui.db")
     db.save_sync_payload(
         SyncPayload(
             items=[
@@ -508,9 +508,8 @@ def test_qt_assistant_weapon_meta_tab_adds_mods_to_wishlist(tmp_path: Path) -> N
             eur_to_rub=165.0,
             synced_at="2026-12-11T00:00:00Z",
         ),
-        mode="pve",
     )
-    db.reload("pve")
+    db.reload()
 
     captured_wl: list[list[str]] = []
     win = BattleAssistantWindow(
@@ -578,7 +577,7 @@ def test_v081_non_square_map_calibration_and_no_screenshot_ping_pong(tmp_path: P
     os.utime(f_a, (same_ts, same_ts))
     os.utime(f_b, (same_ts, same_ts))
 
-    mcfg = MapConfig(maps_dir=str(maps_root), screenshots_dir=str(ss_dir), hotkey="F4")
+    mcfg = MapConfig(prefer_tactical_2d=False, auto_switch_from_logs=False, maps_dir=str(maps_root), screenshots_dir=str(ss_dir), hotkey="F4")
     win = MapViewerWindow(mcfg, state_file=tmp_path / "ui_state.json")
     win.resize(1000, 600)
     win._on_toggle_tracking(True)
@@ -602,6 +601,8 @@ def test_v081_non_square_map_calibration_and_no_screenshot_ping_pong(tmp_path: P
     win._on_calibration_canvas_click(0.30, 0.50)
     win.apply_screenshot_coord(c2)
     win._on_calibration_canvas_click(0.60, 0.50)
+    assert img_path.name not in win._calibrations
+    win._confirm_calibration()
     assert "校准完成" in win._canvas._banner_text
     assert abs(win._calibrations[img_path.name].aspect - 2.0) < 1e-3
 
@@ -644,7 +645,7 @@ def test_v081_weapon_tier_no_hijacks_and_real_assets_integrity() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     real_db_path = repo_root / "data" / "tarkov_prices.db"
     if real_db_path.exists():
-        db = PriceDatabase(real_db_path, mode="pve")
+        db = PriceDatabase(real_db_path)
         items = db.all_items()
         if items:
             hit_keys = {
@@ -706,12 +707,11 @@ def test_v081_assistant_btc_alias_broad_wishlist_and_empty_detail(tmp_path: Path
 
     cfg = AppConfig()
     cfg.display.wishlist_items = ["钥匙"]
-    db = PriceDatabase(tmp_path / "asst_v081.db", mode="pve")
+    db = PriceDatabase(tmp_path / "asst_v081.db")
     db.save_sync_payload(
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-11T00:00:00Z"),
-        mode="pve",
     )
-    db.reload("pve")
+    db.reload()
 
     win = BattleAssistantWindow(cfg, db, state_file=tmp_path / "ui_state.json")
     # 宽泛规则 "钥匙" 命中东316时，不得一键静默删除 "钥匙"
@@ -738,7 +738,7 @@ def test_v081_win_capture_preserves_foreground_for_own_helper_window() -> None:
     from unittest.mock import MagicMock
 
     if sys.platform != "win32":
-        return
+        pytest.skip("仅限 Windows 截屏后端")
     from ctypes import wintypes
 
     from tkf_price.capture.win_capture import WindowsCaptureBackend

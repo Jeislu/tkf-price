@@ -1,4 +1,4 @@
-"""系统托盘菜单：支持 PvP/PvE 切换、暂停、立即同步物价、开关调试框与退出。"""
+"""系统托盘菜单：支持暂停、立即同步物价、开关调试框与退出。"""
 
 from __future__ import annotations
 
@@ -32,9 +32,7 @@ class TrayController:
 
     def __init__(
         self,
-        initial_mode: str,
         on_toggle_pause: Callable[[bool], None],
-        on_switch_mode: Callable[[str], None],
         on_refresh_prices: Callable[[], None],
         on_toggle_debug: Callable[[bool], None],
         on_quit: Callable[[], None],
@@ -47,6 +45,8 @@ class TrayController:
         on_toggle_map: Callable[[], None] | None = None,
         on_toggle_assistant: Callable[[], None] | None = None,
         on_open_settings: Callable[[], None] | None = None,
+        map_enabled: bool = True,
+        assistant_enabled: bool = True,
     ) -> None:
         self.tray = QSystemTrayIcon(_create_tray_icon())
         self.tray.setToolTip("塔科夫物价悬浮窗")
@@ -77,6 +77,10 @@ class TrayController:
             self._assistant_action.triggered.connect(lambda _checked=False: on_toggle_assistant())
         else:
             self._assistant_action.setEnabled(False)
+        self._has_map = on_toggle_map is not None
+        self._has_assistant = on_toggle_assistant is not None
+        self._map_action.setEnabled(map_enabled and self._has_map)
+        self._assistant_action.setEnabled(assistant_enabled and self._has_assistant)
         menu.addAction(self._assistant_action)
 
         self._settings_action = QAction("设置...", menu)
@@ -91,22 +95,6 @@ class TrayController:
         self._pause_action.setCheckable(True)
         self._pause_action.toggled.connect(on_toggle_pause)
         menu.addAction(self._pause_action)
-
-        # PvP / PvE 模式单选组
-        mode_menu = menu.addMenu("游戏模式")
-        mode_group = QActionGroup(mode_menu)
-        self._pvp_action = QAction("PvP 正式服", mode_menu, checkable=True)
-        self._pve_action = QAction("PvE 模式", mode_menu, checkable=True)
-        mode_group.addAction(self._pvp_action)
-        mode_group.addAction(self._pve_action)
-        if initial_mode.lower() == "pve":
-            self._pve_action.setChecked(True)
-        else:
-            self._pvp_action.setChecked(True)
-        self._pvp_action.triggered.connect(lambda: on_switch_mode("pvp"))
-        self._pve_action.triggered.connect(lambda: on_switch_mode("pve"))
-        mode_menu.addAction(self._pvp_action)
-        mode_menu.addAction(self._pve_action)
 
         # 触发模式切换（默认快捷键高精度单次锁屏扫描 / 可选后台持续识别）
         trigger_menu = menu.addMenu("识别模式")
@@ -151,8 +139,6 @@ class TrayController:
 
         # 强引用挂载到 self，防止 Python GC 提前销毁 QMenu 导致 Windows 右键托盘菜单空白或崩溃
         self._menu = menu
-        self._mode_menu = mode_menu
-        self._mode_group = mode_group
         self._trigger_menu = trigger_menu
         self._trigger_group = trigger_group
         self.tray.setContextMenu(self._menu)
@@ -165,17 +151,18 @@ class TrayController:
     def sync_preferences(
         self,
         *,
-        mode: str,
         trigger_mode: str,
         scan_hotkey: str,
         map_hotkey: str,
         assistant_hotkey: str | None = None,
+        map_enabled: bool | None = None,
+        assistant_enabled: bool | None = None,
     ) -> None:
         """配置热重载或设置窗口保存后同步托盘勾选状态与快捷键文案。"""
-        if mode.lower() == "pve":
-            self._pve_action.setChecked(True)
-        else:
-            self._pvp_action.setChecked(True)
+        if map_enabled is not None:
+            self._map_action.setEnabled(map_enabled and self._has_map)
+        if assistant_enabled is not None:
+            self._assistant_action.setEnabled(assistant_enabled and self._has_assistant)
         if trigger_mode.lower() == "auto":
             self._auto_mode_action.setChecked(True)
         else:

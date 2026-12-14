@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QWidget
 
 from tkf_price.capture.base import WindowRect
 from tkf_price.config import DisplayConfig
+from tkf_price.data.pricing import tag_reminder
 from tkf_price.models import OverlayTag, PriceSource, RegionValueSummary, ValueTier
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,8 @@ def _parse_color(value: str) -> QColor:
 
 
 def tier_qcolor(tier: ValueTier, cfg: DisplayConfig) -> QColor:
+    if tier == ValueTier.WATCH:
+        return _parse_color("#FFD477")
     if tier == ValueTier.RED:
         return _parse_color(cfg.colors.red)
     if tier == ValueTier.PURPLE:
@@ -242,9 +245,15 @@ def paint_overlay_tags(
             painter.drawText(QPointF(tag.x + 2, tag.y + 11 * scale), info)
 
         # 左上角超紧凑愿望单「★」/ 任务「任」/ 藏身处「藏」微角标（绝不侵占右上角简称与右下角耐久/数量）
-        if (tag.is_wishlist or tag.need_quest or tag.need_hideout) and not debug_boxes:
+        reminder = tag_reminder(tag)
+        if (reminder or tag.is_wishlist or tag.need_quest or tag.need_hideout) and not debug_boxes:
             req_items: list[tuple[str, QColor, QColor]] = []
-            if tag.is_wishlist and display_cfg.badges.wishlist:
+            if reminder:
+                if tag.pickup and not tag.attention and not tag.goal_remaining:
+                    req_items.append((reminder, hideout_bg, hideout_fg))
+                else:
+                    req_items.append((reminder, wishlist_bg, wishlist_fg))
+            if not tag.goal_remaining and tag.is_wishlist and display_cfg.badges.wishlist:
                 req_items.append((display_cfg.badges.wishlist, wishlist_bg, wishlist_fg))
             if tag.need_quest and display_cfg.badges.quest:
                 req_items.append((display_cfg.badges.quest, quest_bg, quest_fg))
@@ -257,6 +266,8 @@ def paint_overlay_tags(
                 req_gap = 2.0 * scale
                 for r_txt, r_bg, r_fg in req_items:
                     r_w = fm_req.horizontalAdvance(r_txt) + 4.5 * scale
+                    if req_x + r_w > tag.x + tag.w:
+                        break
                     r_rect = QRectF(req_x, req_y, r_w, req_h)
                     r_path = QPainterPath()
                     r_path.addRoundedRect(r_rect, 2.5 * scale, 2.5 * scale)

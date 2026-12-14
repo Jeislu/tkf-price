@@ -1,7 +1,7 @@
 """tarkov.dev 远程数据源客户端。
 
-主通道采用 tarkov.dev 官方静态 CDN JSON (`https://json.tarkov.dev/{gameMode}/items` + `items_zh`)：
-- 原生区分真实 PvE 与 PvP 经济数据，含精确占格 width/height、noFlea 标记与各商人 priceRUB
+主通道采用 tarkov.dev 官方静态 CDN JSON (`https://json.tarkov.dev/pve/items` + `items_zh`)：
+- 仅同步真实 PvE 经济数据，含精确占格 width/height、noFlea 标记与各商人 priceRUB
 - 支持 ETag (`If-None-Match`) 条件请求，数据未变时返回 304 Not Modified（零流量、零风控风险）
 - 对 429 / 5xx 实施礼貌退避（Retry-After / 指数退避），并在主通道异常时降级至 GraphQL
 """
@@ -59,8 +59,6 @@ query ItemsQuery($lang: LanguageCode!, $gameMode: GameMode!) {
     height
     stackMaxSize
     basePrice
-    avg24hPrice
-    lastLowPrice
     iconLink
     gridImageLink
     baseImageLink
@@ -103,7 +101,7 @@ class SyncPayload:
 
 
 class TarkovApiClient:
-    """低频礼貌型 tarkov.dev 物价同步客户端（支持 ETag 304 与真 PvE/PvP 经济分流）。"""
+    """低频礼貌型 tarkov.dev PvE 物价同步客户端（支持 ETag 304）。"""
 
     def __init__(self, data_cfg: DataConfig) -> None:
         self.cfg = data_cfg
@@ -114,11 +112,11 @@ class TarkovApiClient:
 
     def fetch_items(
         self,
-        mode: str = "pve",
+        *,
         lang: str = "zh",
         if_none_match: str | None = None,
     ) -> SyncPayload:
-        """优先从静态 CDN `json.tarkov.dev` 拉取真实 PvE/PvP 数据，支持 304 跳过。"""
+        """优先从静态 CDN `json.tarkov.dev` 拉取真实 PvE 数据，支持 304 跳过。"""
         synced_at = datetime.now(UTC).isoformat()
         with httpx.Client(
             headers=self._headers,
@@ -128,25 +126,25 @@ class TarkovApiClient:
             try:
                 payload = self._fetch_via_json_cdn(
                     client,
-                    mode=mode,
                     lang=lang,
                     if_none_match=if_none_match,
                     synced_at=synced_at,
                 )
                 if payload.not_modified:
-                    logger.info("远端 %s 物价未变更 (HTTP 304)，继续使用本地缓存", mode.upper())
+                    logger.info("远端 PvE 物价未变更 (HTTP 304)，继续使用本地缓存")
                 else:
                     logger.info(
-                        "通过 json.tarkov.dev 成功拉取 %d 条真实 %s 中文物价",
+                        "通过 json.tarkov.dev 成功拉取 %d 条真实 PvE 中文物价",
                         len(payload.items),
-                        mode.upper(),
                     )
                 return payload
             except Exception as exc:
                 logger.warning("json.tarkov.dev 暂不可用，尝试降级至 GraphQL: %s", exc)
 
-            items = self._fetch_via_graphql(client, mode=mode, lang=lang)
-            logger.info("通过 GraphQL 降级拉取 %d 条物品 (%s)", len(items), mode.upper())
+            items = self._fetch_via_graphql(client, lang=lang)
+            if not items:
+                raise ValueError("物品列表为空，保留本地记录")
+            logger.info("通过 GraphQL 降级拉取 %d 条 PvE 物品", len(items))
             return SyncPayload(
                 items=items,
                 source_endpoint="graphql",
@@ -196,21 +194,19 @@ class TarkovApiClient:
     def _fetch_via_json_cdn(
         self,
         client: httpx.Client,
-        mode: str,
         lang: str,
         if_none_match: str | None,
         synced_at: str,
     ) -> SyncPayload:
-        game_mode = "pve" if mode.lower() == "pve" else "regular"
-        items_url = f"{JSON_CDN_BASE}/{game_mode}/items"
-        lang_url = f"{JSON_CDN_BASE}/{game_mode}/items_{lang}"
+        items_url = f"{JSON_CDN_BASE}/pve/items"
+        lang_url = f"{JSON_CDN_BASE}/pve/items_{lang}"
 
         cond_headers = {"If-None-Match": if_none_match} if if_none_match else None
         resp = self._get_with_polite_backoff(client, items_url, extra_headers=cond_headers)
         if resp.status_code == 304:
             return SyncPayload(
                 items=[],
-                source_endpoint=f"json_cdn:{game_mode}",
+                source_endpoint="json_cdn:pve",
                 usd_to_rub=self.cfg.fallback_usd_to_rub,
                 eur_to_rub=self.cfg.fallback_eur_to_rub,
                 synced_at=synced_at,
@@ -231,7 +227,7 @@ class TarkovApiClient:
         if lang.lower() != "en":
             en_ok = False
             try:
-                en_url = f"{JSON_CDN_BASE}/{game_mode}/items_en"
+                en_url = f"{JSON_CDN_BASE}/pve/items_en"
                 en_resp = self._get_with_polite_backoff(client, en_url)
                 if en_resp.status_code == 200:
                     en_map = en_resp.json().get("data", {})
@@ -240,9 +236,13 @@ class TarkovApiClient:
                 logger.warning("拉取英文简称补充字典失败，继续仅使用中文词库: %s", exc)
 
         raw_items_dict: dict[str, dict[str, Any]] = raw_root.get("data", {}).get("items", {})
+        if not raw_items_dict or not isinstance(raw_items_dict, dict) or not zh_map:
+            raise ValueError("物品或翻译表为空，保留本地记录")
         records = self._parse_json_cdn_items(raw_items_dict, zh_map, en_map, lang=lang)
+        if len(records) != len(raw_items_dict) or any(not r.name for r in records):
+            raise ValueError("物品清单不完整，保留本地记录")
         weapon_legal_mods = self._extract_weapon_mod_graph(raw_items_dict)
-        item_reqs, reqs_ok = self._fetch_item_requirements(client, game_mode=game_mode)
+        item_reqs, reqs_ok = self._fetch_item_requirements(client)
         # 若英文双语词库拉取失败则不落盘 ETag，避免后续同步永久 304 无法自愈英文简称
         effective_etag = etag if en_ok else ""
         usd_rate = self.cfg.fallback_usd_to_rub
@@ -254,7 +254,7 @@ class TarkovApiClient:
                 eur_rate = float(rec.best_price)
         return SyncPayload(
             items=records,
-            source_endpoint=f"json_cdn:{game_mode}",
+            source_endpoint="json_cdn:pve",
             usd_to_rub=usd_rate,
             eur_to_rub=eur_rate,
             synced_at=synced_at,
@@ -266,54 +266,57 @@ class TarkovApiClient:
             requirements_synced=reqs_ok,
         )
 
-    def fetch_item_requirements(self, mode: str = "pve") -> tuple[dict[str, tuple[int, int, int, int]], bool]:
+    def fetch_item_requirements(self) -> tuple[dict[str, tuple[int, int, int, int]], bool]:
         """独立从 json.tarkov.dev 静态 CDN 拉取任务与藏身处物品需求表（零 GraphQL 依赖）。"""
-        game_mode = "pve" if mode.lower() == "pve" else "regular"
         with httpx.Client(
             headers=self._headers,
             timeout=self.cfg.request_timeout_sec,
             follow_redirects=True,
         ) as client:
-            return self._fetch_item_requirements(client, game_mode=game_mode)
+            return self._fetch_item_requirements(client)
 
     def _fetch_item_requirements(
         self,
         client: httpx.Client,
-        game_mode: str,
     ) -> tuple[dict[str, tuple[int, int, int, int]], bool]:
-        """从静态 CDN `/{game_mode}/tasks` 与 `/{game_mode}/hideout` 汇总物品任务/藏身处需求（失败时静默降级）。"""
+        """从静态 CDN `/pve/tasks` 与 `/pve/hideout` 汇总物品任务/藏身处需求（失败时静默降级）。"""
         tasks_data: dict[str, Any] = {}
         hideout_data: dict[str, Any] = {}
         tasks_ok = False
         hideout_ok = False
 
         try:
-            t_resp = self._get_with_polite_backoff(client, f"{JSON_CDN_BASE}/{game_mode}/tasks")
+            t_resp = self._get_with_polite_backoff(client, f"{JSON_CDN_BASE}/pve/tasks")
             if t_resp.status_code == 200:
                 raw_t = t_resp.json().get("data", {})
                 if isinstance(raw_t, dict) and isinstance(raw_t.get("tasks"), dict):
                     tasks_data = raw_t["tasks"]
-                    tasks_ok = True
+                    tasks_ok = bool(tasks_data)
         except Exception as exc:
-            logger.warning("拉取任务需求表 (%s/tasks) 失败，跳过任务角标更新: %s", game_mode, exc)
+            logger.warning("拉取任务需求表 (pve/tasks) 失败，跳过任务角标更新: %s", exc)
 
         try:
-            h_resp = self._get_with_polite_backoff(client, f"{JSON_CDN_BASE}/{game_mode}/hideout")
+            h_resp = self._get_with_polite_backoff(client, f"{JSON_CDN_BASE}/pve/hideout")
             if h_resp.status_code == 200:
                 raw_h = h_resp.json().get("data", {})
                 if isinstance(raw_h, dict):
                     hideout_data = raw_h
-                    hideout_ok = True
+                    hideout_ok = bool(hideout_data)
         except Exception as exc:
-            logger.warning("拉取藏身处需求表 (%s/hideout) 失败，跳过藏身处角标更新: %s", game_mode, exc)
+            logger.warning("拉取藏身处需求表 (pve/hideout) 失败，跳过藏身处角标更新: %s", exc)
 
-        if not tasks_ok and not hideout_ok:
+        if not (tasks_ok and hideout_ok):
             return {}, False
 
-        parsed = self._parse_item_requirements(tasks_data, hideout_data)
+        try:
+            parsed = self._parse_item_requirements(tasks_data, hideout_data)
+            if not any(qt for _, qt, _, _ in parsed.values()) or not any(ht for _, _, _, ht in parsed.values()):
+                return {}, False
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("任务或藏身处字段异常，保留上次完整需求")
+            return {}, False
         logger.info(
-            "已汇总 %s 任务/藏身处需求物品 %d 种 (tasks=%s, hideout=%s)",
-            game_mode.upper(),
+            "已汇总 PvE 任务/藏身处需求物品 %d 种 (tasks=%s, hideout=%s)",
             len(parsed),
             "OK" if tasks_ok else "FAIL",
             "OK" if hideout_ok else "FAIL",
@@ -332,23 +335,29 @@ class TarkovApiClient:
         h_total: dict[str, int] = {}
 
         for task in (tasks_raw or {}).values():
-            if not isinstance(task, dict):
-                continue
+            if not isinstance(task, dict) or not isinstance(task.get("objectives"), list):
+                raise ValueError("缺少任务目标")
             # 按单任务去重合并 giveItem 与 findItem，避免同任务成对的 findItem+giveItem 双倍重复计数
             task_give_fir: dict[str, int] = {}
             task_give_all: dict[str, int] = {}
             task_find_fir: dict[str, int] = {}
-            for ob in task.get("objectives") or []:
-                if not isinstance(ob, dict):
-                    continue
+            for ob in task["objectives"]:
+                if not isinstance(ob, dict) or not isinstance(ob.get("type"), str):
+                    raise ValueError("任务目标结构异常")
                 otype = str(ob.get("type") or "")
                 if otype not in ("giveItem", "findItem"):
                     continue
                 items = ob.get("items") or []
                 # 跳过接受 >8 种宽泛替代品（如“任意食物/医疗品”）的通配目标，避免满屏无效角标
-                if not isinstance(items, list) or not (1 <= len(items) <= 8):
+                if not isinstance(items, list) or not items or any(
+                    not isinstance(uid, str) or not uid.strip() for uid in items
+                ):
+                    raise ValueError("任务物品列表异常")
+                if len(items) > 8:
                     continue
-                cnt = max(1, int(ob.get("count") or 1))
+                cnt = ob.get("count")
+                if type(cnt) is not int or cnt <= 0 or type(ob.get("foundInRaid", False)) is not bool:
+                    raise ValueError("任务物品数量或带出要求异常")
                 is_fir = bool(ob.get("foundInRaid"))
                 for raw_uid in items:
                     uid = str(raw_uid or "")
@@ -370,18 +379,19 @@ class TarkovApiClient:
                     q_fir[uid] = q_fir.get(uid, 0) + add_fir
 
         for station in (hideout_raw or {}).values():
-            if not isinstance(station, dict):
-                continue
-            for lvl in station.get("levels") or []:
-                if not isinstance(lvl, dict):
-                    continue
-                for req in lvl.get("itemRequirements") or []:
+            if not isinstance(station, dict) or not isinstance(station.get("levels"), list):
+                raise ValueError("藏身处等级异常")
+            for lvl in station["levels"]:
+                if not isinstance(lvl, dict) or not isinstance(lvl.get("itemRequirements"), list):
+                    raise ValueError("藏身处物品列表异常")
+                for req in lvl["itemRequirements"]:
                     if not isinstance(req, dict):
+                        raise ValueError("藏身处物品结构异常")
+                    uid, cnt = req.get("item"), req.get("count")
+                    if not isinstance(uid, str) or not uid.strip() or type(cnt) is not int or cnt <= 0:
+                        raise ValueError("藏身处物品编号或数量异常")
+                    if uid in CURRENCY_UIDS:
                         continue
-                    uid = str(req.get("item") or "")
-                    if not uid or uid in CURRENCY_UIDS:
-                        continue
-                    cnt = max(1, int(req.get("count") or 1))
                     attrs = req.get("attributes")
                     is_fir = False
                     if isinstance(attrs, dict):
@@ -542,7 +552,6 @@ class TarkovApiClient:
             en_short_name = short_name if is_en_lang else str(en_dict.get(short_key, "")).strip()
 
             types = [str(t) for t in (raw.get("types") or [])]
-            flea_allowed = "noFlea" not in types
             if "ammoBox" in types and "noFlea" in types:
                 raw_ci = raw.get("containsItems") or []
                 parsed_ci = [
@@ -563,25 +572,13 @@ class TarkovApiClient:
                     best_trader_name = TRADER_NAMES.get(tid, tid)
 
             base_price = int(raw.get("basePrice") or 0)
-            avg24h = int(raw.get("avg24hPrice") or 0) if flea_allowed else 0
-            last_low = int(raw.get("lastLowPrice") or 0) if flea_allowed else 0
             raw_offers = raw.get("lastOfferCount")
-            last_offer_count = int(raw_offers) if raw_offers is not None else -1
+            last_offer_count = raw_offers if type(raw_offers) is int and raw_offers >= 0 else -1
             bg_color = str(raw.get("backgroundColor") or "").strip().lower()
             if uid in CURRENCY_UIDS and best_trader_rub <= 0:
                 best_trader_rub = max(1, base_price)
                 best_trader_name = "货币"
-            flea_price, best_price, best_source = compute_best_price(
-                flea_avg24h=avg24h,
-                flea_last_low=last_low,
-                trader_price_rub=best_trader_rub,
-                strategy=self.cfg.flea_price_strategy,
-                base_price=base_price,
-                last_offer_count=last_offer_count,
-                is_mod=("mods" in types),
-                deduct_fee=self.cfg.flea_deduct_fee,
-                intel_center_level=self.cfg.intel_center_level,
-            )
+            flea_price, best_price, best_source = compute_best_price(0, best_trader_rub)
 
             w = max(1, int(raw.get("width") or 1))
             h = max(1, int(raw.get("height") or 1))
@@ -599,8 +596,6 @@ class TarkovApiClient:
                     width=w,
                     height=h,
                     stack_max_size=stack_max,
-                    flea_avg24h=avg24h,
-                    flea_last_low=last_low,
                     flea_price=flea_price,
                     trader_price_rub=best_trader_rub,
                     trader_name=best_trader_name,
@@ -625,10 +620,8 @@ class TarkovApiClient:
     def _fetch_via_graphql(
         self,
         client: httpx.Client,
-        mode: str,
         lang: str,
     ) -> list[ItemRecord]:
-        game_mode = "pve" if mode.lower() == "pve" else "regular"
         delay = 2.0
         resp: httpx.Response | None = None
         for attempt in range(3):
@@ -636,7 +629,7 @@ class TarkovApiClient:
                 GRAPHQL_ENDPOINT,
                 json={
                     "query": GRAPHQL_ITEMS_QUERY,
-                    "variables": {"lang": lang, "gameMode": game_mode},
+                    "variables": {"lang": lang, "gameMode": "pve"},
                 },
             )
             if resp.status_code in (429, 502, 503, 504) and attempt < 2:
@@ -674,15 +667,12 @@ class TarkovApiClient:
                 if parsed_ci:
                     contains_map[uid] = parsed_ci
             sell_for = raw.get("sellFor") or []
-            flea_allowed = False
             best_trader_rub = 0
             best_trader_name = ""
             for offer in sell_for:
                 src = str(offer.get("source") or "")
                 rub = int(offer.get("priceRUB") or 0)
-                if src == "fleaMarket":
-                    flea_allowed = True
-                elif rub > best_trader_rub:
+                if src and src != "fleaMarket" and rub > best_trader_rub:
                     best_trader_rub = rub
                     vendor = offer.get("vendor") or {}
                     best_trader_name = str(vendor.get("name") or src)
@@ -691,18 +681,7 @@ class TarkovApiClient:
             if uid in CURRENCY_UIDS and best_trader_rub <= 0:
                 best_trader_rub = max(1, base_price)
                 best_trader_name = "货币"
-            avg24h = int(raw.get("avg24hPrice") or 0) if flea_allowed else 0
-            last_low = int(raw.get("lastLowPrice") or 0) if flea_allowed else 0
-            flea_price, best_price, best_source = compute_best_price(
-                flea_avg24h=avg24h,
-                flea_last_low=last_low,
-                trader_price_rub=best_trader_rub,
-                strategy=self.cfg.flea_price_strategy,
-                base_price=base_price,
-                is_mod=("mods" in types),
-                deduct_fee=self.cfg.flea_deduct_fee,
-                intel_center_level=self.cfg.intel_center_level,
-            )
+            flea_price, best_price, best_source = compute_best_price(0, best_trader_rub)
 
             w = max(1, int(raw.get("width") or 1))
             h = max(1, int(raw.get("height") or 1))
@@ -717,8 +696,6 @@ class TarkovApiClient:
                     width=w,
                     height=h,
                     stack_max_size=stack_max,
-                    flea_avg24h=avg24h,
-                    flea_last_low=last_low,
                     flea_price=flea_price,
                     trader_price_rub=best_trader_rub,
                     trader_name=best_trader_name,

@@ -92,7 +92,7 @@ def test_load_config_tolerates_empty_yaml_sections(tmp_path: Path) -> None:
     cfg_file = tmp_path / "empty_sections.yaml"
     cfg_file.write_text("game:\nvision:\ndisplay:\n  tiers:\n", encoding="utf-8")
     cfg = load_config(cfg_file)
-    assert cfg.game.mode in ("pve", "pvp")
+    assert cfg.game.lang == "zh"
     assert cfg.display.tiers.red_min == 500_000
 
 

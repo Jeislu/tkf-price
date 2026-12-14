@@ -163,8 +163,8 @@ def _is_ascii_only(s: str) -> bool:
 class _WorkerState:
     """每个并行工作进程本地持有的图标与字体缓存，避免跨进程序列化大对象。"""
 
-    def __init__(self, db_path: Path, icons_dir: Path, mode: str = "pve") -> None:
-        self.db = PriceDatabase(db_path, mode=mode)
+    def __init__(self, db_path: Path, icons_dir: Path) -> None:
+        self.db = PriceDatabase(db_path)
         self.icons_dir = icons_dir
         self.cjk_fonts = [p for p in _CJK_FONT_PATHS if Path(p).exists()]
         self.ascii_fonts = [p for p in _ASCII_FONT_PATHS if Path(p).exists()]
@@ -246,9 +246,9 @@ class _WorkerState:
 _WORKER: _WorkerState | None = None
 
 
-def _init_worker(db_path_str: str, icons_dir_str: str, mode: str) -> None:
+def _init_worker(db_path_str: str, icons_dir_str: str) -> None:
     global _WORKER
-    _WORKER = _WorkerState(Path(db_path_str), Path(icons_dir_str), mode=mode)
+    _WORKER = _WorkerState(Path(db_path_str), Path(icons_dir_str))
 
 
 def _draw_empty_mesh_grid(
@@ -1189,7 +1189,6 @@ def _build_split(
     base_seed: int,
     db_path: Path,
     icons_dir: Path,
-    mode: str,
     workers: int,
 ) -> Path:
     img_dir = out_dir / "images" / split
@@ -1203,7 +1202,7 @@ def _build_split(
     with ProcessPoolExecutor(
         max_workers=workers,
         initializer=_init_worker,
-        initargs=(str(db_path), str(icons_dir), mode),
+        initargs=(str(db_path), str(icons_dir)),
     ) as ex:
         futs = [ex.submit(_generate_one, t) for t in tasks]
         done = 0
@@ -1274,7 +1273,7 @@ def main() -> int:
     parser.add_argument("--val-count", type=int, default=1200, help="验证集图像数")
     parser.add_argument("--train-seed", type=int, default=500_000_000, help="训练集种子（必须 >= 500_000_000 隔离评测集）")
     parser.add_argument("--val-seed", type=int, default=600_000_000, help="验证集种子（必须与训练集隔离）")
-    parser.add_argument("--mode", choices=["pve", "pvp"], default="pve")
+    parser.add_argument("--mode", choices=["pve"], default="pve", help=argparse.SUPPRESS)
     parser.add_argument("--workers", type=int, default=max(2, min(12, (os.cpu_count() or 8) - 2)))
     args = parser.parse_args()
 
@@ -1290,8 +1289,8 @@ def main() -> int:
     icons_dir = data_dir / "icons"
     if not db_path.exists() or not icons_dir.exists():
         raise FileNotFoundError(f"Missing db or icons dir: {db_path}, {icons_dir}")
-    _build_split(args.out_dir, "train", args.train_count, args.train_seed, db_path, icons_dir, args.mode, args.workers)
-    _build_split(args.out_dir, "val", args.val_count, args.val_seed, db_path, icons_dir, args.mode, args.workers)
+    _build_split(args.out_dir, "train", args.train_count, args.train_seed, db_path, icons_dir, args.workers)
+    _build_split(args.out_dir, "val", args.val_count, args.val_seed, db_path, icons_dir, args.workers)
     return 0
 
 

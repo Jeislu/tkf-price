@@ -548,7 +548,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Step 4B-0 真实截图离线三路独立交叉标注器")
     parser.add_argument("--images", type=Path, nargs="+", required=True, help="真实截图文件或目录列表")
     parser.add_argument("--out-dir", type=Path, required=True, help="输出目录（gt/、manifest.json、disagreements.json）")
-    parser.add_argument("--mode", choices=["pve", "pvp"], default="pve", help="物价模式")
+    parser.add_argument("--mode", choices=["pve"], default="pve", help=argparse.SUPPRESS)
     parser.add_argument("--vlm-url", type=str, default="", help="可选：离线 OpenAI 兼容 VLM 接口 URL")
     parser.add_argument("--vlm-model", type=str, default="", help="可选：离线 VLM 模型名")
     parser.add_argument("--vlm-api-key", type=str, default="", help="可选：VLM API Key")
@@ -574,7 +574,7 @@ def main() -> int:
 
     cfg = load_config()
     data_dir = cfg.data.resolved_data_dir()
-    db = PriceDatabase(data_dir / "tarkov_prices.db", mode=args.mode)
+    db = PriceDatabase(data_dir / "tarkov_prices.db")
     matcher = AlphaLabTemplateMatcher(db=db, icons_dir=data_dir / "icons")
     ocr = OcrEngine(enabled=True, rec_model_type=args.rec_model_type)
     ocr.warm_up()

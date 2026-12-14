@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from tkf_price.config import DisplayConfig, TierConfig
+from tkf_price.data.market_depth import MIN_OFFERS
 from tkf_price.models import (
     ItemRecord,
     OverlayTag,
@@ -81,66 +82,102 @@ def estimate_flea_fee(
 
 
 def compute_best_price(
-    flea_avg24h: int | None,
-    flea_last_low: int | None,
-    trader_price_rub: int | None,
-    strategy: str = "avg24h",
+    band_price: int,
+    trader_price_rub: int,
     *,
-    base_price: int = 0,
     last_offer_count: int = -1,
-    is_mod: bool = False,
+    base_price: int = 0,
     deduct_fee: bool = False,
     intel_center_level: int = 0,
 ) -> tuple[int, int, PriceSource]:
-    """比较跳蚤市场与商人收购价，返回 (flea_price, best_price, best_source)。"""
-    avg24h = max(0, int(flea_avg24h or 0))
-    last_low = max(0, int(flea_last_low or 0))
+    """统一市价、展示金额与渠道。只有经验证的订单分布可以产生市价。"""
     trader = max(0, int(trader_price_rub or 0))
-    base = max(0, int(base_price or 0))
+    gross = band_price if last_offer_count >= MIN_OFFERS and band_price > 0 else 0
+    if gross:
+        fee = estimate_flea_fee(gross, base_price, intel_center_level=intel_center_level)
+        # 已知手续费吃掉全部报价时，不把虚高挂单标成可实现价值。
+        if fee < gross:
+            return gross, gross - fee if deduct_fee else gross, PriceSource.FLEA
+    return 0, trader, PriceSource.TRADER if trader else PriceSource.NONE
 
-    if strategy == "last_low":
-        # 抗实时最低价异常冲高（如挂单被秒空只剩天价单）：超 24h 均价 2.5 倍时回退 avg24h
-        if last_low > 0 and avg24h > 0 and last_low > avg24h * 2.5:
-            flea = avg24h
-        else:
-            flea = last_low if last_low > 0 else avg24h
-    else:
-        # 抗跳蚤刷单/手滑天价毛刺保护：当 24h 均价虚高超过实时最低价 3.5 倍时自动回退至 last_low
-        if avg24h > 0 and last_low > 0 and avg24h > last_low * 3.5:
-            flea = last_low
-        else:
-            flea = avg24h if avg24h > 0 else last_low
 
-    # Tier S-3 通用 PvE 低流动性/亏税天价虚标护栏（覆盖全部物品类型，不限于枪械配件）：
-    # 1) 挂单手续费 >= 售价（或 >=10万且税超售价 1.1 倍）属于经济学不可能的亏税虚标单（如 1500₽ 盔罩 1 单标 53 万、光手续费 71 万）；
-    # 2) 仅 1~2 笔孤单挂单且跳蚤价超基准价 15 倍，同时为低价配件 (<5,000₽) 或跳蚤税吞噬 >=55% 售价（如 7100 万假钥匙卡/113 万消焰器），
-    #    自动回退商人收购价，杜绝 PvE 孤单挂单制造假大红。
-    anchor = max(base, trader)
-    fee0 = estimate_flea_fee(flea, base, intel_center_level=0) if (flea > 0 and base > 0) else 0
-    if trader > 0 and flea > 0 and base > 0:
-        if (0 < int(last_offer_count) <= 3 and fee0 >= flea) or (
-            flea >= 100_000 and fee0 >= int(round(flea * 1.10))
-        ):
-            return flea, trader, PriceSource.TRADER
-    if (
-        0 < int(last_offer_count) <= 2
-        and anchor > 0
-        and flea > anchor * 15
-        and trader > 0
-        and ((is_mod and anchor < 5_000) or (base > 0 and fee0 >= int(round(flea * 0.55))))
-    ):
-        return flea, trader, PriceSource.TRADER
+def market_attention(item: ItemRecord) -> str:
+    """对供给不足和未知行情单独提示。挂单数不能证明已经成交或无人购买。"""
+    if "noFlea" in item.tags or item.market_state == "unavailable":
+        return ""
+    if item.market_state == "expired":
+        return "少单过期" if 0 <= item.last_offer_count < MIN_OFFERS else "过期"
+    if item.market_state in ("thin", "empty") or 0 <= item.last_offer_count < MIN_OFFERS:
+        if item.supply.pattern:
+            return item.supply.pattern
+        if item.market_warning and "低置信" in item.market_warning:
+            return "少单待核"
+        return "少单" if item.last_offer_count else "暂无单"
+    if item.market_state == "incomplete":
+        return "缺档"
+    if item.market_state == "cost":
+        return "费用异常"
+    if item.market_state == "pending":
+        return "待查"
+    if "低置信" in item.market_warning:
+        return "待核"
+    if item.supply.volatile:
+        return "价格波动"
+    return ""
 
-    effective_flea = flea
-    if deduct_fee and flea > 0 and base > 0:
-        fee = estimate_flea_fee(flea, base, intel_center_level=intel_center_level)
-        effective_flea = max(0, flea - fee)
 
-    if effective_flea > trader and effective_flea > 0:
-        return flea, effective_flea, PriceSource.FLEA
-    if trader > 0:
-        return flea, trader, PriceSource.TRADER
-    return 0, 0, PriceSource.NONE
+@dataclass(frozen=True, slots=True)
+class PickupAdvice:
+    action: str = ""
+    reason: str = ""
+    badge: str = ""
+
+
+def pickup_advice(item: ItemRecord, cfg: DisplayConfig, *, per_slot: int | None = None) -> PickupAdvice:
+    """给出一条可解释的人工选择建议。公开需求不等于个人缺口。"""
+    if not cfg.show_pickup_advice:
+        return PickupAdvice()
+    goal = cfg.goals.get(item.uid)
+    if goal and goal.remaining:
+        action = "优先带出" if goal.fir else "优先留"
+        return PickupAdvice(action, f"{goal.origin}目标，{'带出' if goal.fir else '取得'}后手动确认")
+    if cfg.wishlist_enabled and matches_wishlist(item, cfg.wishlist_items):
+        return PickupAdvice("优先留", "已在你的愿望单")
+    if item.market_state in ("thin", "empty"):
+        reason = {
+            "长期少单": "长期少单，商人价可能低估价值",
+            "短时少单": "此前供应较多，等挂单恢复再比价",
+            "供应不稳": "挂单时多时少，留意补货时的价格",
+        }.get(item.supply.pattern, "样本不足，先核对用途和后续报价")
+        return PickupAdvice("先留核价", reason)
+    if item.supply.volatile or "低置信" in item.market_warning:
+        return PickupAdvice("先核价", "近期挂牌波动大" if item.supply.volatile else "来源提示报价可信度低")
+    if item.market_state in ("cost", "incomplete", "expired") or "旧快照" in item.market_warning:
+        return PickupAdvice("先核价", "等有效的新报价再决定")
+    if goal is None and (item.quest_fir_count or item.hideout_fir_count):
+        return PickupAdvice("核对带出要求", "有战局带出用途，确认自己的进度")
+    if not item.best_price:
+        return PickupAdvice("查用途", "没有可靠报价")
+    if item.market_state == "pending":
+        return PickupAdvice("先核价", "还缺市场分布")
+    if per_slot is None:
+        per_slot = round(item.best_price / max(1, item.slots))
+    if per_slot >= cfg.tiers.purple_min:
+        return PickupAdvice("优先拿", f"每格 {per_slot:,} ₽，达到紫档", "优先")
+    if goal is None and (item.quest_total_count or item.hideout_total_count):
+        return PickupAdvice("按需留", "有任务或藏身处用途，先确认进度")
+    return PickupAdvice("看空间", f"每格 {per_slot:,} ₽，可与背包里的物品比较")
+
+
+def item_tier(item: ItemRecord, cfg: DisplayConfig, *, amount: int | None = None) -> ValueTier:
+    if amount is None:
+        amount = item.best_price
+        if cfg.tier_by_per_slot:
+            amount = round(amount / max(1, item.slots))
+    tier = classify_tier(amount, cfg.tiers)
+    if market_attention(item) and tier not in (ValueTier.RED, ValueTier.PURPLE):
+        return ValueTier.WATCH
+    return tier
 
 
 def badge_for_source(source: PriceSource, display_cfg: DisplayConfig) -> str:
@@ -200,7 +237,7 @@ def build_overlay_tag(
     )
     per_slot_price = int(round(total_price / float(slots))) if total_price > 0 else 0
     need_quest = bool(
-        display_cfg.show_quest_badge
+        not result.is_low_confidence and display_cfg.show_quest_badge
         and (
             (item.quest_fir_count > 0)
             if display_cfg.quest_fir_only
@@ -208,7 +245,7 @@ def build_overlay_tag(
         )
     )
     need_hideout = bool(
-        display_cfg.show_hideout_badge
+        not result.is_low_confidence and display_cfg.show_hideout_badge
         and (
             (item.hideout_fir_count > 0)
             if display_cfg.hideout_fir_only
@@ -221,38 +258,15 @@ def build_overlay_tag(
         and matches_wishlist(item, display_cfg.wishlist_items)
     )
 
-    if total_price < display_cfg.min_display_price:
-        if (
-            total_price <= 0
-            and (result.matched_via == "inspect_item" or is_wishlist)
-            and (not result.is_low_confidence)
-        ):
-            return OverlayTag(
-                x=cell.x,
-                y=cell.y,
-                w=cell.w,
-                h=cell.h,
-                price=0,
-                price_text="不可售" if result.matched_via == "inspect_item" else "愿望单",
-                tier=ValueTier.WHITE,
-                source=PriceSource.NONE,
-                badge_text="",
-                is_low_confidence=False,
-                confidence=result.confidence,
-                item_name=item.name,
-                matched_via=result.matched_via,
-                stack_count=qty,
-                unit_price=0,
-                anchor="bottom_left",
-                detail_text=result.detail_text,
-                slots=slots,
-                per_slot_price=0,
-                need_quest=need_quest,
-                need_hideout=need_hideout,
-                is_wishlist=is_wishlist,
-                uid=item.uid,
-            )
-        return None
+    goal = display_cfg.goals.get(item.uid)
+    remaining = goal.remaining if goal and not result.is_low_confidence else 0
+    attention = market_attention(item) if not result.is_low_confidence else ""
+    protect = is_wishlist or remaining or attention or (
+        not result.is_low_confidence and (need_quest or need_hideout)
+    )
+    if total_price < max(1, display_cfg.min_display_price) and not protect:
+        if total_price or result.is_low_confidence or (result.matched_via != "inspect_item" and not attention):
+            return None
 
     # 堆叠物品（子弹/现金等）仅显示紧凑单价并统一放左下角（绝不遮挡右上角名称与右下角原生数量），
     # 颜色稀有度仍按整组总价（或单格价值）划分以体现整堆真实价值。
@@ -264,6 +278,8 @@ def build_overlay_tag(
     else:
         display_value = unit_price if is_stacked_multi else total_price
         price_text = format_price_zh(display_value)
+    if total_price <= 0:
+        price_text = "待核" if attention else "愿望单" if is_wishlist else "目标" if remaining else "不可售"
     anchor = "bottom_left"
 
     # 整枪/枪械预设（占格 >= 2）在背包全屏扫描阶段无法确认全部改装配件，统一以 ">基础价格" 标示保底价值；
@@ -316,7 +332,10 @@ def build_overlay_tag(
     if result.is_low_confidence and display_cfg.show_low_confidence_hint:
         price_text = f"?{price_text}"
 
-    tier_basis = per_slot_price if (display_cfg.tier_by_per_slot and not is_inspect_special) else total_price
+    tier_basis = per_slot_price if display_cfg.tier_by_per_slot else total_price
+    pickup = ""
+    if not result.is_low_confidence and not result.override_price and not is_weapon_base_estimate:
+        pickup = pickup_advice(item, display_cfg, per_slot=per_slot_price).badge
 
     return OverlayTag(
         x=cell.x,
@@ -325,9 +344,17 @@ def build_overlay_tag(
         h=cell.h,
         price=total_price,
         price_text=price_text,
-        tier=classify_tier(tier_basis, display_cfg.tiers),
+        tier=item_tier(item, display_cfg, amount=tier_basis),
         source=item.best_source,
-        badge_text=badge_for_source(item.best_source, display_cfg),
+        badge_text=(
+            "净" if item.fee_deducted and item.best_source == PriceSource.FLEA
+            else badge_for_source(item.best_source, display_cfg)
+        ),
+        attention=attention or ("旧快照" if not result.is_low_confidence and "旧快照" in item.market_warning else ""),
+        goal_remaining=remaining,
+        goal_fir=bool(remaining and goal.fir),
+        pickup=pickup,
+        fee_deducted=item.fee_deducted and item.best_source == PriceSource.FLEA,
         is_low_confidence=result.is_low_confidence,
         confidence=result.confidence,
         item_name=item.name,
@@ -344,6 +371,21 @@ def build_overlay_tag(
         is_wishlist=is_wishlist,
         uid=item.uid,
     )
+
+
+def tag_reminder(tag: OverlayTag) -> str:
+    """窄格优先展示个人缺口或风险。完整原因在 F5 中查看。"""
+    if tag.goal_remaining:
+        count = str(tag.goal_remaining) if tag.goal_remaining < 100 else "99+"
+        return ("带出" if tag.goal_fir else "缺") + count
+    if tag.attention:
+        return {
+            "少单待核": "少单!", "费用异常": "费高", "旧快照": "旧",
+            "价格波动": "波动",
+        }.get(tag.attention, tag.attention)
+    if tag.stack_count > 1:
+        return ("优" if tag.pickup else "") + f"×{tag.stack_count}"
+    return tag.pickup
 
 
 def matches_wishlist(item: ItemRecord, wishlist_items: list[str]) -> bool:
@@ -388,18 +430,15 @@ class PriceBreakdown:
 def compute_price_breakdown(
     item: ItemRecord,
     *,
-    strategy: str = "avg24h",
     intel_center_level: int = 0,
 ) -> PriceBreakdown:
     """计算单件物品的跳蚤毛价、精确挂单手续费、跳蚤扣税实得与商人直售对比结论。"""
-    flea_gross, _best_raw, _src_raw = compute_best_price(
-        item.flea_avg24h,
-        item.flea_last_low,
+    flea_gross, best_net, rec_src = compute_best_price(
+        item.flea_price if "noFlea" not in item.tags else 0,
         item.trader_price_rub,
-        strategy=strategy,
         base_price=item.base_price,
         last_offer_count=item.last_offer_count,
-        deduct_fee=False,
+        deduct_fee=item.fee_deducted,
         intel_center_level=intel_center_level,
     )
     flea_fee = (
@@ -415,20 +454,9 @@ def compute_price_breakdown(
     trader_price = max(0, int(item.trader_price_rub or 0))
     trader_name = (item.trader_name or "").strip() or "商人"
 
-    # 若触发低流动性/亏税护栏（compute_best_price 已判定回退商人），推荐渠道同步遵循防虚标结论
-    _fg, best_net, rec_src = compute_best_price(
-        item.flea_avg24h,
-        item.flea_last_low,
-        item.trader_price_rub,
-        strategy=strategy,
-        base_price=item.base_price,
-        last_offer_count=item.last_offer_count,
-        deduct_fee=True,
-        intel_center_level=intel_center_level,
-    )
     slots = max(1, int(item.slots or 1))
     per_slot = int(round(best_net / float(slots))) if best_net > 0 else 0
-    low_liq = 0 < int(item.last_offer_count) <= 3
+    low_liq = 0 <= item.last_offer_count < MIN_OFFERS and "noFlea" not in item.tags
     delta = (flea_net - trader_price) if (flea_gross > 0 and trader_price > 0) else 0
     return PriceBreakdown(
         flea_gross=flea_gross,
@@ -445,24 +473,43 @@ def compute_price_breakdown(
     )
 
 
+def countable_scan_tags(tags: list[OverlayTag]) -> list[OverlayTag]:
+    """每个可信实格单独计入。浮窗不代表另一件物品。"""
+    return [
+        tag for tag in tags
+        if not tag.is_low_confidence and tag.price > 0 and not tag.matched_via.startswith("inspect_")
+    ]
+
+
 def build_scan_history_entry(
     tags: list[OverlayTag],
     region_summaries: list[RegionValueSummary],
     *,
-    mode: str,
     elapsed_ms: float,
     timestamp: str | None = None,
 ) -> ScanHistoryEntry | None:
     """将单次 F2 高精度扫描结果汇总为结构化战利品历史条目（去重武器检视子配件防重复计价）。"""
-    valid = [
-        t
-        for t in tags
-        if (not t.is_low_confidence)
-        and (t.price > 0 or t.is_wishlist)
-        and t.matched_via != "inspect_mod"
+    valid = countable_scan_tags(tags)
+    detail_only = False
+    if not valid and not any(not t.matched_via.startswith("inspect_") for t in tags):
+        valid = [
+            t for t in tags
+            if t.matched_via in ("inspect_item", "inspect_weapon")
+            and not t.is_low_confidence and t.price > 0
+        ][:1]
+        detail_only = True
+    # 无报价的目标仍保留提醒，不把它伪装成 0 ₽ 的可计价物品。
+    notices = [
+        t for t in tags if not t.is_low_confidence and t.price <= 0
+        and (t.is_wishlist or t.attention or t.goal_remaining or t.need_quest or t.need_hideout)
+        and not t.matched_via.startswith("inspect_")
     ]
-    if not valid:
+    if not valid and notices:
+        detail_only = False
+    if not valid and not notices:
         return None
+    valued_count = len(valid)
+    valid.extend(notices)
     items = [
         ScanHistoryItem(
             uid=t.uid,
@@ -477,20 +524,24 @@ def build_scan_history_entry(
             need_quest=bool(t.need_quest),
             need_hideout=bool(t.need_hideout),
             is_weapon_base_estimate=bool(t.is_weapon_base_estimate),
+            attention=t.attention,
+            pickup=t.pickup,
+            goal_remaining=t.goal_remaining,
+            fee_deducted=t.fee_deducted,
         )
         for t in valid
     ]
     items.sort(key=lambda x: (x.is_wishlist, x.price, x.per_slot_price), reverse=True)
     total_price = sum(x.price for x in items)
-    total_slots = sum(x.slots for x in items)
+    total_slots = sum(x.slots for x in items if x.price > 0)
     wishlist_hits = sum(1 for x in items if x.is_wishlist)
     red_hits = sum(1 for x in items if x.tier == ValueTier.RED)
     ts = timestamp or datetime.now().strftime("%H:%M:%S")
     return ScanHistoryEntry(
         timestamp=ts,
-        mode=mode.upper(),
         total_price=total_price,
-        item_count=len(items),
+        item_count=valued_count,
+        detail_only=detail_only,
         total_slots=total_slots,
         elapsed_ms=float(elapsed_ms),
         wishlist_hits=wishlist_hits,
@@ -503,11 +554,12 @@ def build_scan_history_entry(
 def format_scan_history_clipboard(entry: ScanHistoryEntry, *, top_n: int = 12) -> str:
     """将单次扫描快照格式化为简洁中文清单，便于一键复制分享到群聊。"""
     avg_slot = int(round(entry.total_price / float(max(1, entry.total_slots))))
+    kind = "单品估值" if entry.detail_only else "单次扫描 · 估价总计"
     header = (
-        f"[tkf-price {entry.mode}] {entry.timestamp} 估价总计 {format_price_zh(entry.total_price)}"
+        f"[tkf-price PvE] {entry.timestamp} · {entry.scope} {kind} {format_price_zh(entry.total_price) or '暂无报价'}"
         f"（{entry.item_count}件 / {entry.total_slots}格 · 均{format_price_zh(avg_slot)}/格）"
     )
-    lines = [header]
+    lines = [header if entry.item_count else header.split("（")[0], "市 = 挂单 5%–10% 均价 · 净 = 估算扣费后 · 商 = 商人价 · 仅供扫描时参考"]
     if entry.region_labels:
         lines.append("分区汇总：" + " | ".join(entry.region_labels))
     for idx, it in enumerate(entry.items[: max(1, top_n)], 1):
@@ -515,18 +567,21 @@ def format_scan_history_clipboard(entry: ScanHistoryEntry, *, top_n: int = 12) -
             f
             for cond, f in (
                 (it.is_wishlist, "★"),
+                (it.goal_remaining, f"缺{it.goal_remaining}"),
+                (it.attention, it.attention),
+                (it.pickup, it.pickup),
                 (it.need_quest, "任"),
                 (it.need_hideout, "藏"),
             )
             if cond
         )
         flag_str = f"[{flags}] " if flags else ""
-        src_str = "市" if it.source == PriceSource.FLEA else ("商" if it.source == PriceSource.TRADER else "-")
+        src_str = it.source_label
         prefix = ">" if it.is_weapon_base_estimate else ""
         qty_str = f" ×{it.stack_count}" if it.stack_count > 1 else ""
         slot_str = f" ({format_price_zh(it.per_slot_price)}/格)" if it.slots > 1 and it.per_slot_price > 0 else ""
         lines.append(
-            f"{idx:2d}. {flag_str}{it.name}{qty_str} — {prefix}{format_price_zh(it.price)} [{src_str}]{slot_str}"
+            f"{idx:2d}. {flag_str}{it.name}{qty_str} — {prefix}{format_price_zh(it.price) or '暂无报价'} [{src_str}]{slot_str}"
         )
     if len(entry.items) > top_n:
         lines.append(f"... 其余 {len(entry.items) - top_n} 件已省略")
@@ -545,13 +600,7 @@ def compute_region_summaries(
         return []
 
     # 过滤单品/武器检视卡片，避免浮在网格上的检视窗被重复计入底层容器总价
-    grid_tags = [
-        t
-        for t in tags
-        if t.price > 0
-        and (not t.is_low_confidence)
-        and t.matched_via not in ("inspect_weapon", "inspect_mod", "inspect_item")
-    ]
+    grid_tags = countable_scan_tags(tags)
     if len(grid_tags) < min_items:
         return []
 

@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from tkf_price.config import DisplayConfig
+from tkf_price.data.pricing import tag_reminder
 from tkf_price.models import OverlayTag, PriceSource, RegionValueSummary, ValueTier
 
 _FONT_CANDIDATES = [
@@ -42,6 +43,8 @@ def _hex_to_rgba(hex_str: str, alpha: int = 255) -> tuple[int, int, int, int]:
 
 
 def _tier_rgba(tier: ValueTier, cfg: DisplayConfig, alpha: int = 255) -> tuple[int, int, int, int]:
+    if tier == ValueTier.WATCH:
+        return _hex_to_rgba("#FFD477", alpha)
     if tier == ValueTier.RED:
         return _hex_to_rgba(cfg.colors.red, alpha)
     if tier == ValueTier.PURPLE:
@@ -238,9 +241,15 @@ def render_tags_on_bgr(
                 fill=(167, 243, 208, 235),
             )
 
-        if (tag.is_wishlist or tag.need_quest or tag.need_hideout) and not debug_boxes:
+        reminder = tag_reminder(tag)
+        if (reminder or tag.is_wishlist or tag.need_quest or tag.need_hideout) and not debug_boxes:
             req_items: list[tuple[str, tuple[int, int, int, int], tuple[int, int, int, int]]] = []
-            if tag.is_wishlist and display_cfg.badges.wishlist:
+            if reminder:
+                if tag.pickup and not tag.attention and not tag.goal_remaining:
+                    req_items.append((reminder, hideout_bg, hideout_fg))
+                else:
+                    req_items.append((reminder, wishlist_bg, wishlist_fg))
+            if not tag.goal_remaining and tag.is_wishlist and display_cfg.badges.wishlist:
                 req_items.append((display_cfg.badges.wishlist, wishlist_bg, wishlist_fg))
             if tag.need_quest and display_cfg.badges.quest:
                 req_items.append((display_cfg.badges.quest, quest_bg, quest_fg))
@@ -254,6 +263,8 @@ def render_tags_on_bgr(
                     rb = draw.textbbox((0, 0), r_txt, font=req_font)
                     rw = (rb[2] - rb[0]) + max(4, int(round(4.5 * scale)))
                     rh = (rb[3] - rb[1]) + max(3, int(round(3.5 * scale)))
+                    if rx + rw > tag.x + tag.w:
+                        break
                     draw.rounded_rectangle(
                         [rx, ry, rx + rw, ry + rh],
                         radius=max(2, int(round(2.5 * scale))),

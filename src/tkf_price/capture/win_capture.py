@@ -20,6 +20,7 @@ from ctypes import wintypes
 import numpy as np
 
 from tkf_price.capture.base import CaptureBackend, FrameGrab, WindowRect
+from tkf_price.config import normalize_screenshot_hotkey
 
 logger = logging.getLogger(__name__)
 
@@ -332,6 +333,79 @@ class WindowsCaptureBackend(CaptureBackend):
     def poll_hotkeys(self) -> tuple[bool, bool]:
         """轻量轮询 (scan_pressed, clear_pressed)，零截屏开销。"""
         return self._poll_hotkey_edge(), self._poll_clear_edge()
+
+    def is_game_foreground(self) -> bool:
+        """严格检查游戏本身。不能借用允许地图/助手在前台的抓帧判定。"""
+        if not self.window_title:
+            return False
+        u = self._user32
+        hwnd = u.FindWindowW("UnityWndClass", self.window_title)
+        return bool(hwnd and u.IsWindowVisible(hwnd) and not u.IsIconic(hwnd)
+                    and u.GetForegroundWindow() == hwnd)
+
+    def request_map_screenshot(self, hotkey: str = "PrtScr") -> bool:
+        """发送游戏配置的单键截图。按键冲突、已有按键或前台变化时放弃本次。"""
+        key = normalize_screenshot_hotkey(hotkey)
+        vk = VK_MAP.get(key.upper(), 0)
+        if key == "PrtScr":
+            vk = 0x2C
+        elif len(key) == 1:
+            vk = ord(key)
+        if not vk or vk in (
+            getattr(self, "vk_code", 0),
+            getattr(self, "clear_vk_code", 0),
+            getattr(self, "map_vk_code", 0),
+            getattr(self, "assistant_vk_code", 0),
+        ):
+            return False
+        if not self.is_game_foreground():
+            return False
+        u = self._user32
+        if any(u.GetAsyncKeyState(code) & 0x8000 for code in (0x10, 0x11, 0x12, 0x5B, 0x5C, vk)):
+            return False
+
+        if key == "PrtScr":
+            input_vk, scan, flags = vk, 0x37, 0x0001
+        else:
+            # MAPVK_VK_TO_VSC_EX 保留 E0 前缀，区分 Home/Insert 等独立扩展键与数字小键盘。
+            map_key = u.MapVirtualKeyW
+            map_key.argtypes = [wintypes.UINT, wintypes.UINT]
+            map_key.restype = wintypes.UINT
+            mapped = int(map_key(vk, 4))
+            prefix, scan = mapped >> 8, mapped & 0xFF
+            if not scan or prefix not in (0, 0xE0):
+                return False
+            input_vk = 0  # KEYEVENTF_SCANCODE 时使用扫描码，避免被当前修饰键/布局重新解释。
+            flags = 0x0008 | (0x0001 if prefix == 0xE0 else 0)
+
+        class KeyboardInput(ctypes.Structure):
+            _fields_ = [("vk", wintypes.WORD), ("scan", wintypes.WORD),
+                        ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                        ("extra", ctypes.c_size_t)]
+
+        class InputData(ctypes.Union):
+            # INPUT 的联合体按最大的 MOUSEINPUT 对齐。
+            _fields_ = [("key", KeyboardInput), ("mouse", ctypes.c_byte * (32 if ctypes.sizeof(ctypes.c_void_p) == 8 else 24))]
+
+        class Input(ctypes.Structure):
+            _fields_ = [("type", wintypes.DWORD), ("data", InputData)]
+
+        events = (Input * 2)()
+        for event, event_flags in zip(events, (flags, flags | 0x0002), strict=True):
+            event.type = 1
+            event.data.key = KeyboardInput(input_vk, scan, event_flags, 0, 0)
+        send = u.SendInput
+        send.argtypes = [wintypes.UINT, ctypes.POINTER(Input), ctypes.c_int]
+        send.restype = wintypes.UINT
+        if not self.is_game_foreground():
+            return False
+        sent = send(2, events, ctypes.sizeof(Input))
+        if sent == 1:
+            # 按下已生效，尽力释放同一按键。绝不重发按下，也不把半次输入报告为成功。
+            release = (Input * 1)(events[1])
+            if send(1, release, ctypes.sizeof(Input)) != 1:
+                logger.warning("截图键 %s 的释放事件未送达", key)
+        return sent == 2
 
     def get_foreground_window_rect(self) -> WindowRect | None:
         """零截屏开销查询塔科夫窗口矩形与前台状态（供快捷键模式待机使用）。"""

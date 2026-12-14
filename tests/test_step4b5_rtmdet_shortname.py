@@ -178,7 +178,7 @@ def test_ocr_read_short_name_from_box_fast_blank_skip_and_rec_probs() -> None:
 
 def test_pipeline_rtmdet_retires_grid_classic_and_uses_direct_shortname_box(tmp_path: Path) -> None:
     db_path = tmp_path / "prices.db"
-    db = PriceDatabase(db_path, mode="pve")
+    db = PriceDatabase(db_path)
     item = ItemRecord(
         uid="gpu_uid_1",
         name="显卡",
@@ -205,7 +205,6 @@ def test_pipeline_rtmdet_retires_grid_classic_and_uses_direct_shortname_box(tmp_
             not_modified=False,
             source_endpoint="test",
         ),
-        mode="pve",
     )
 
     cfg = AppConfig()
@@ -284,7 +283,7 @@ def test_pipeline_rtmdet_retires_grid_classic_and_uses_direct_shortname_box(tmp_
 
 
 def test_pipeline_rtmdet_empty_falls_back_to_classical_grid(tmp_path: Path) -> None:
-    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    db = PriceDatabase(tmp_path / "prices.db")
     cfg = AppConfig()
     icon_idx = IconIndex(buckets={})
     fake_ocr = SimpleNamespace(enabled=False)
@@ -607,7 +606,6 @@ def test_scroll_clipped_branch_b_suppresses_cross_height_price_ambiguity(tmp_pat
             eur_to_rub=130.0,
             synced_at="2026-12-04T00:00:00Z",
         ),
-        mode="pve",
     )
 
     pipe = HybridVisionPipeline(
@@ -749,12 +747,11 @@ def test_hover_tooltip_bar_locator_and_anti_overwrite_guards(tmp_path: Path) -> 
     assert 28 <= crop_tip.shape[0] <= 36 and 140 <= crop_tip.shape[1] <= 152
 
     # 3) refine_locked_output_on_hover 绝不覆盖高置信已标格，且拦截纯数字 '40/40' 与跨尺寸物品误覆写
-    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    db = PriceDatabase(tmp_path / "prices.db")
     rfid = ItemRecord(uid="rfid", name="空白 RFID 钥匙卡", short_name="空白", slots=1, width=1, height=1, best_price=493_333)
     wd40 = ItemRecord(uid="wd40", name="400毫升WD-40", short_name="WD-40", slots=2, width=1, height=2, best_price=11_167)
     db.save_sync_payload(
         SyncPayload(items=[rfid, wd40], usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-04", source_endpoint="test"),
-        mode="pve",
     )
     from tkf_price.config import DataConfig
     from tkf_price.models import RecognitionResult
@@ -794,7 +791,7 @@ def test_state_gate_rtmdet_preflight_rescues_scav_inspect_but_blocks_negatives(t
     """v0.4.1 回归：Scav 战局结束大检视窗（Canny 返回 False 且无装备顶栏）由 RTMDet 预检安全放行且零重复推理；跳蚤/3D 跑图仍 100% 拦截。"""
     from tkf_price.config import DataConfig
 
-    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    db = PriceDatabase(tmp_path / "prices.db")
     cfg = AppConfig(data=DataConfig(data_dir=tmp_path))
     icon_idx = IconIndex(buckets={})
     blank_frame = np.full((1080, 1920, 3), 20, dtype=np.uint8)

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import itertools
 import math
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from priced_catalog import save_priced_catalog
 
 from tkf_price.config import load_config
 from tkf_price.data.icon_index import IconIndex, VisualCandidate
+from tkf_price.data.market_depth import MarketQuote
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import SyncPayload
 from tkf_price.models import GridCellBox, ItemRecord, PriceSource
@@ -62,7 +65,7 @@ def test_exact_ctc_forward_matches_brute_force_including_repeats() -> None:
 
 def test_hybrid_ctc_scorer_slice_margin_and_ambiguity(tmp_path: Path) -> None:
     """验证混合闭集 CTC 切片词表、Trie 召回及编号钥匙 306 vs 308 精确似然差与低 margin 告警。"""
-    db = PriceDatabase(tmp_path / "ctc_test.db", mode="pve")
+    db = PriceDatabase(tmp_path / "ctc_test.db")
     items = [
         ItemRecord(
             uid="key_306",
@@ -87,7 +90,8 @@ def test_hybrid_ctc_scorer_slice_margin_and_ambiguity(tmp_path: Path) -> None:
             best_source=PriceSource.FLEA,
         ),
     ]
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=items,
             source_endpoint="test",
@@ -95,7 +99,6 @@ def test_hybrid_ctc_scorer_slice_margin_and_ambiguity(tmp_path: Path) -> None:
             eur_to_rub=165.0,
             synced_at="2026-12-03",
         ),
-        mode="pve",
     )
     vocab = ["blank", "a", "b", "E", "0", "3", "6", "8", "东", "西"] + [f"x{i}" for i in range(100)]
     scorer = HybridCtcScorer(db=db, ocr_vocab=vocab)
@@ -158,7 +161,7 @@ def test_aligned_lab_reranker_color_variants_and_shift_invariance(tmp_path: Path
 def test_pipeline_ctc_low_margin_suppresses_high_value_key_misread(tmp_path: Path) -> None:
     """端到端回归：当编号钥匙 CTC margin < 0.95 且候选价差 >= 2.5× 时，即使贪心置信高也强制抑制防 P0。"""
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "ctc_guard.db", mode="pve")
+    db = PriceDatabase(tmp_path / "ctc_guard.db")
     items = [
         ItemRecord(
             uid="key_306",
@@ -181,7 +184,8 @@ def test_pipeline_ctc_low_margin_suppresses_high_value_key_misread(tmp_path: Pat
             best_source=PriceSource.FLEA,
         ),
     ]
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=items,
             source_endpoint="test",
@@ -189,10 +193,10 @@ def test_pipeline_ctc_low_margin_suppresses_high_value_key_misread(tmp_path: Pat
             eur_to_rub=165.0,
             synced_at="2026-12-03",
         ),
-        mode="pve",
     )
     vocab = ["blank", "0", "3", "6", "8", "东"]
-    ocr_mock = OcrEngine(enabled=False)
+    ocr_mock = OcrEngine(enabled=True)
+    ocr_mock.get_rec_vocab = lambda: vocab
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=ocr_mock)
     pipe._ctc_scorer = HybridCtcScorer(db=db, ocr_vocab=vocab)
     pipe._ctc_init_attempted = True
@@ -227,7 +231,7 @@ def test_scan_snapshot_preserves_ctc_suppression_across_post_deep_and_wave2(tmp_
     from tkf_price.vision.grid_detector import GridDetectionOutput
 
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "ctc_e2e.db", mode="pve")
+    db = PriceDatabase(tmp_path / "ctc_e2e.db")
     items = [
         ItemRecord(
             uid="key_306",
@@ -250,7 +254,8 @@ def test_scan_snapshot_preserves_ctc_suppression_across_post_deep_and_wave2(tmp_
             best_source=PriceSource.FLEA,
         ),
     ]
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=items,
             source_endpoint="test",
@@ -258,7 +263,6 @@ def test_scan_snapshot_preserves_ctc_suppression_across_post_deep_and_wave2(tmp_
             eur_to_rub=165.0,
             synced_at=1_700_000_000.0,
         ),
-        mode="pve",
     )
     vocab = ["blank", "0", "3", "6", "8", "东"]
     ambig_probs = np.full((7, len(vocab)), 1e-4, dtype=np.float32)
@@ -324,7 +328,7 @@ def test_scan_snapshot_preserves_ctc_suppression_across_post_deep_and_wave2(tmp_
 def test_ctc_1char_rescue_case_folding_dim_filter_and_single_candidate(tmp_path: Path) -> None:
     """证伪测试（Finding 3 & 9）：1 字符误读须能升级已有 matches 候选、ASCII 大小写无关、跨尺寸不污染、单候选不伪造 margin=10。"""
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "ctc_rescue.db", mode="pve")
+    db = PriceDatabase(tmp_path / "ctc_rescue.db")
     items = [
         ItemRecord(
             uid="key_306",
@@ -359,7 +363,8 @@ def test_ctc_1char_rescue_case_folding_dim_filter_and_single_candidate(tmp_path:
             best_source=PriceSource.FLEA,
         ),
     ]
-    db.save_sync_payload(
+    save_priced_catalog(
+        db,
         SyncPayload(
             items=items,
             source_endpoint="test",
@@ -367,7 +372,6 @@ def test_ctc_1char_rescue_case_folding_dim_filter_and_single_candidate(tmp_path:
             eur_to_rub=165.0,
             synced_at=1_700_000_000.0,
         ),
-        mode="pve",
     )
     vocab = [
         "blank", "0", "3", "6", "8", "东", ".",
@@ -410,10 +414,11 @@ def test_ctc_1char_rescue_case_folding_dim_filter_and_single_candidate(tmp_path:
     p_308[5:, 0] = 0.98
     p_308 /= p_308.sum(axis=1, keepdims=True)
 
-    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
+    ocr_mock = OcrEngine(enabled=True)
+    ocr_mock.get_rec_vocab = lambda: vocab
+    pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=ocr_mock)
     pipe._ctc_scorer = scorer
     pipe._ctc_init_attempted = True
-    pipe._ctc_db_snap_id = id(db._snap)
     res_rescue = pipe._fuse_visual_and_shortname(
         cell=GridCellBox(100, 100, 63, 63, 1, 1),
         bgr_crop=np.full((63, 63, 3), 30, dtype=np.uint8),
@@ -467,7 +472,7 @@ def test_lab_reranker_thin_sprite_overlays_postfx_wb_and_reset_invalidation(tmp_
     cfg = load_config()
     icons_dir = tmp_path / "icons"
     icons_dir.mkdir(parents=True, exist_ok=True)
-    db = PriceDatabase(tmp_path / "lab_reset.db", mode="pve")
+    db = PriceDatabase(tmp_path / "lab_reset.db")
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
     pipe.lab_reranker = AlignedLabReranker(icons_dir=icons_dir)
 
@@ -520,9 +525,7 @@ def test_price_db_reload_recomputes_when_toggling_fee_back_to_default(tmp_path: 
     """证伪测试（Finding 11）：flea_deduct_fee 从 True 切回 False 时 reload() 必须重算，绝不冻结旧扣费价！"""
     db = PriceDatabase(
         tmp_path / "fee_toggle.db",
-        mode="pve",
         flea_deduct_fee=True,
-        flea_price_strategy="avg24h",
     )
     it = ItemRecord(
         uid="test_fee_item",
@@ -547,11 +550,13 @@ def test_price_db_reload_recomputes_when_toggling_fee_back_to_default(tmp_path: 
             eur_to_rub=165.0,
             synced_at=1_700_000_000.0,
         ),
-        mode="pve",
     )
-    assert db.get("test_fee_item").best_price < 50_000  # type: ignore[union-attr]
+    assert db.get("test_fee_item").best_price == 10_000
+    now = datetime.now(UTC).isoformat()
+    db.save_market_quotes([MarketQuote(it.uid, 40, 50_000, "band", now, now)])
+    assert 10_000 < db.get("test_fee_item").best_price < 50_000  # type: ignore[union-attr]
 
-    db.configure_pricing(flea_deduct_fee=False, flea_price_strategy="avg24h")
+    db.configure_pricing(flea_deduct_fee=False)
     reloaded = db.get("test_fee_item")
     assert reloaded is not None and reloaded.best_price == 50_000
 
@@ -559,7 +564,7 @@ def test_price_db_reload_recomputes_when_toggling_fee_back_to_default(tmp_path: 
 def test_scroll_clipped_does_not_suppress_intact_bottom_row_1x1_strong_visual(tmp_path: Path) -> None:
     """证伪测试（Finding 8）：底行完整 1×1 格若视觉高度锁定 (0.88)，即使 OCR 误读成 2×1 简称也不得被 ambiguous_clipped 抹杀。"""
     cfg = load_config()
-    db = PriceDatabase(tmp_path / "clip_safe.db", mode="pve")
+    db = PriceDatabase(tmp_path / "clip_safe.db")
     items = [
         ItemRecord(
             uid="rpk_mb_1x1",
@@ -590,7 +595,6 @@ def test_scroll_clipped_does_not_suppress_intact_bottom_row_1x1_strong_visual(tm
             eur_to_rub=165.0,
             synced_at=1_700_000_000.0,
         ),
-        mode="pve",
     )
     pipe = HybridVisionPipeline(cfg=cfg, db=db, icon_index=IconIndex({}), ocr=OcrEngine(enabled=False))
     pipe._active_cell_px = 63.0

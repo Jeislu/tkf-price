@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from dataclasses import asdict, dataclass, field
@@ -82,7 +83,6 @@ DEFAULT_CONFIG_PATH = _bundle_root() / "config.default.yaml"
 
 @dataclass
 class GameConfig:
-    mode: str = "pve"  # 本期默认 "pve"，兼容 "pvp"
     lang: str = "zh"
     window_title: str = "EscapeFromTarkov"
     # 分辨率适配预设: "auto" 自动识别，或显式指定 "1920x1080" / "2560x1440" / "3840x2160" / "3440x1440" 等
@@ -99,7 +99,7 @@ class DataConfig:
     manual_refresh_cooldown_sec: int = 120
     icon_download_concurrency: int = 12
     request_timeout_sec: int = 25
-    flea_price_strategy: str = "avg24h"  # "avg24h" | "last_low"
+    market_depth_enabled: bool = True
     flea_deduct_fee: bool = False
     intel_center_level: int = 0
     fallback_usd_to_rub: float = 150.0
@@ -126,7 +126,7 @@ class ColorConfig:
     white: str = "#E5E7EB"
     blue: str = "#4EA8FF"
     purple: str = "#C084FC"
-    red: str = "#FF4D4F"
+    red: str = "#FF7886"
     low_confidence: str = "#9CA3AF"
     badge_flea_bg: str = "#78530A"
     badge_flea_fg: str = "#FDE68A"
@@ -149,6 +149,36 @@ class BadgeConfig:
     quest: str = "任"
     hideout: str = "藏"
     wishlist: str = "★"
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionGoal:
+    target: int = 1
+    owned: int = 0
+    origin: str = "自选"
+    fir: bool = False
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.target - self.owned)
+
+
+def _load_goals(raw: object) -> dict[str, CollectionGoal]:
+    goals: dict[str, CollectionGoal] = {}
+    if isinstance(raw, dict):
+        for uid, goal in raw.items():
+            if not isinstance(uid, str) or not uid.strip() or not isinstance(goal, dict):
+                continue
+            target, owned = goal.get("target", 1), goal.get("owned", 0)
+            if type(target) is not int or type(owned) is not int:
+                continue
+            origin = goal.get("origin")
+            goals[uid] = CollectionGoal(
+                max(1, min(target, 9999)), max(0, min(owned, 9999)),
+                origin if origin in ("任务", "藏身处", "愿望单") else "自选",
+                goal.get("fir") is True,
+            )
+    return goals
 
 
 @dataclass
@@ -176,6 +206,8 @@ class DisplayConfig:
     # 自定义愿望单高亮（命中后叠加金色外框与「★」微角标，支持中文名/简称/英文名关键字）
     wishlist_enabled: bool = True
     wishlist_items: list[str] = field(default_factory=list)
+    goals: dict[str, CollectionGoal] = field(default_factory=dict)
+    show_pickup_advice: bool = True
 
 
 @dataclass
@@ -195,6 +227,23 @@ class VisionConfig:
     manual_scan_hotkey: str = "F2"
 
 
+SCREENSHOT_HOTKEYS = (
+    "PrtScr", *(f"F{i}" for i in range(1, 13)),
+    "INSERT", "DELETE", "HOME", "END", "PAGEUP", "PAGEDOWN",
+    *(f"NUMPAD{i}" for i in range(10)), *"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+)
+
+
+def normalize_screenshot_hotkey(value: object) -> str:
+    """仅接受单键。无效配置不能隐式触发默认按键。"""
+    if not isinstance(value, str) or not value.isascii():
+        return ""
+    key = value.strip().upper()
+    if key in ("PRTSCR", "PRTSC", "PRINTSCREEN", "PRINT SCREEN", "PRINT"):
+        return "PrtScr"
+    return key if key in SCREENSHOT_HOTKEYS else ""
+
+
 @dataclass
 class MapConfig:
     enabled: bool = True
@@ -202,18 +251,57 @@ class MapConfig:
     maps_dir: str = "maps"
     opacity: float = 0.94
     exclude_from_capture: bool = True
-    # 局内 PrtScr 截屏坐标定位目录（留空自动探测 我的文档/Escape from Tarkov/Screenshots）
+    # 与游戏内置截图绑定一致的单键
+    screenshot_hotkey: str = "PrtScr"
+    # 局内截屏坐标定位目录（留空自动探测 我的文档/Escape from Tarkov/Screenshots）
     screenshots_dir: str = ""
-    # 解析完 PrtScr 坐标后是否自动删除该临时截图防占空间（默认 false，不删除用户任何截图）
+    read_only: bool = False
+    # 兼容旧配置，永不自动删除截图。
     auto_clean_screenshots: bool = False
     # 默认优先开启高颜值 2D 战术交互地图（tarkov.dev 卫星/矢量底图，零校准开箱自动定位，可一键切 3D/物资图）
     prefer_tactical_2d: bool = True
-    # 是否默认自动监听官方 PrtScr 截屏坐标（2D 战术模式下无需手动点定位/校准，按 PrtScr 直接标位）
+    # 是否默认自动监听游戏截屏坐标（2D 战术模式下无需手动点定位/校准，按游戏截图键直接标位）
     auto_track_screenshots: bool = True
     # 是否通过只读监听官方纯文本日志实现「进局自动切地图」（零读内存、零注入）
     auto_switch_from_logs: bool = True
+    # 收到新战局日志且游戏在前台时，自动显示穿透式小地图
+    auto_show_hud: bool = True
+    # 按官方截屏坐标的高度自动切换战术地图楼层
+    auto_floor: bool = True
+    # 小地图停靠位置：top_left / top_right / bottom_left / bottom_right
+    hud_corner: str = "top_right"
+    # 小地图宽度（280–520 px）与跟随玩家时的缩放倍率（1–5 倍）
+    hud_size: int = 360
+    hud_zoom: float = 2.5
+    # 定时触发游戏截图的间隔（默认 5 秒；0=仅手动；启用时为 5–120 秒）
+    # 仅在游戏前台的新战局小地图显示时触发；可能产生截图文件并改动系统剪贴板
+    auto_screenshot_interval: int = 5
     # 选配自定义游戏 Logs 目录（留空自动从注册表/默认安装路径探测）
     logs_dir: str = ""
+
+    def __post_init__(self) -> None:
+        self.read_only = self.read_only is not False
+        self.auto_clean_screenshots = False
+        try:
+            opacity = float(self.opacity)
+            self.opacity = max(0.30, min(1.0, opacity)) if math.isfinite(opacity) else 0.94
+        except (ValueError, TypeError, OverflowError):
+            self.opacity = 0.94
+        if self.hud_corner not in ("top_left", "top_right", "bottom_left", "bottom_right"):
+            self.hud_corner = "top_right"
+        try:
+            self.hud_size = max(280, min(520, int(self.hud_size)))
+        except (TypeError, ValueError, OverflowError):
+            self.hud_size = 360
+        try:
+            zoom = float(self.hud_zoom)
+            self.hud_zoom = max(1.0, min(5.0, zoom)) if math.isfinite(zoom) else 2.5
+        except (TypeError, ValueError, OverflowError):
+            self.hud_zoom = 2.5
+        # 定时输入必须是明确的合法整数；坏配置不能意外授权触发按键。
+        self.screenshot_hotkey = normalize_screenshot_hotkey(self.screenshot_hotkey)
+        if type(self.auto_screenshot_interval) is not int or not 5 <= self.auto_screenshot_interval <= 120:
+            self.auto_screenshot_interval = 0
 
     def resolved_maps_dir(self, base_dir: Path | None = None) -> Path:
         p = Path(self.maps_dir)
@@ -242,6 +330,13 @@ class AssistantConfig:
     opacity: float = 0.94
     exclude_from_capture: bool = True
     max_history: int = 30
+
+    def __post_init__(self) -> None:
+        try:
+            value = float(self.opacity)
+            self.opacity = max(0.30, min(1.0, value)) if math.isfinite(value) else 0.94
+        except (ValueError, TypeError, OverflowError):
+            self.opacity = 0.94
 
 
 @dataclass
@@ -381,6 +476,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
             hideout_fir_only=bool(disp_d.get("hideout_fir_only", False)),
             wishlist_enabled=bool(disp_d.get("wishlist_enabled", True)),
             wishlist_items=wishlist_items,
+            goals=_load_goals(disp_d.get("goals")),
+            show_pickup_advice=disp_d.get("show_pickup_advice", True) is True,
         ),
         vision=vis_cfg,
         maps=maps_cfg,

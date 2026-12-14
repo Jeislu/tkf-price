@@ -238,6 +238,9 @@ class HybridCtcScorer:
         ocr_vocab: list[str],
     ) -> None:
         self.db = db
+        # 强引用可识别集合，报价变化不会使词表失效，换库也不会因 id 重用误命中。
+        self.recognition_token = getattr(db, "recognition_token", getattr(db, "_snap", db))
+        self.ocr_vocab = tuple(ocr_vocab)
         # 构建原 OCR 词表映射（0 固定为 blank；与 RapidOCR CTCLabelDecode 保持一致：重复字符取末次索引）
         self._orig_char_to_id: dict[str, int] = {}
         for idx, ch in enumerate(ocr_vocab):

@@ -11,43 +11,56 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-import cv2
-import numpy as np
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
-from PySide6.QtWidgets import QApplication
+from tkf_price import __version__, _source_import_guard
 
-from tkf_price import __version__
-from tkf_price.capture.base import CaptureBackend
-from tkf_price.config import AppConfig, _runtime_app_dir, load_config, save_config
-from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
-from tkf_price.data.icon_index import IconIndex
-from tkf_price.data.model_registry import (
-    RTMDET_4CLS_SPEC,
-    ensure_rtmdet_grid_model,
-    verify_model_file,
-)
-from tkf_price.data.price_db import PriceDatabase
-from tkf_price.data.pricing import format_price_zh
-from tkf_price.data.tarkov_api import TarkovApiClient
-from tkf_price.overlay.assistant_window import BattleAssistantWindow
-from tkf_price.overlay.map_viewer import MapViewerWindow
-from tkf_price.overlay.renderer import PriceOverlayWindow
-from tkf_price.overlay.settings_dialog import SettingsDialog
-from tkf_price.overlay.tray import TrayController
-from tkf_price.updater import (
-    apply_hot_update,
-    check_for_updates,
-    launch_frozen_update_helper,
-    relaunch_current_process,
-)
-from tkf_price.vision.ocr_engine import OcrEngine
-from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline
-from tkf_price.vision.rtmdet_detector import RTMDET_MODEL_FILENAME, RtmDetGridDetector
-from tkf_price.vision.yolo_detector import YOLO_MODEL_FILENAME, YoloGridDetector
+with _source_import_guard():
+    import cv2
+    import numpy as np
+    from PySide6.QtCore import QObject, QProcess, QThread, QTimer, Signal
+    from PySide6.QtWidgets import QApplication
+
+    from tkf_price.capture.base import CaptureBackend
+    from tkf_price.config import AppConfig, _runtime_app_dir, load_config, save_config
+    from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex
+    from tkf_price.data.icon_index import IconIndex
+    from tkf_price.data.market_depth import MIN_OFFERS, format_local_time
+    from tkf_price.data.market_feed import MarketFeed
+    from tkf_price.data.model_registry import (
+        RTMDET_4CLS_SPEC,
+        ensure_rtmdet_grid_model,
+        verify_model_file,
+    )
+    from tkf_price.data.price_db import PriceDatabase
+    from tkf_price.data.pricing import (
+        build_overlay_tag,
+        compute_region_summaries,
+        countable_scan_tags,
+        format_price_zh,
+        matches_wishlist,
+    )
+    from tkf_price.data.readiness import missing_models
+    from tkf_price.data.tarkov_api import TarkovApiClient
+    from tkf_price.overlay.assistant_window import BattleAssistantWindow
+    from tkf_price.overlay.map_viewer import MapViewerWindow
+    from tkf_price.overlay.renderer import PriceOverlayWindow
+    from tkf_price.overlay.settings_dialog import SettingsDialog
+    from tkf_price.overlay.tray import TrayController
+    from tkf_price.updater import (
+        apply_hot_update,
+        check_for_updates,
+        launch_frozen_update_helper,
+        recover_source_update,
+        relaunch_current_process,
+    )
+    from tkf_price.vision.frame_cache import compute_stack_corner_fingerprint
+    from tkf_price.vision.ocr_engine import OcrEngine
+    from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline
+    from tkf_price.vision.rtmdet_detector import RTMDET_MODEL_FILENAME, RtmDetGridDetector
+    from tkf_price.vision.yolo_detector import YOLO_MODEL_FILENAME, YoloGridDetector
 
 logger = logging.getLogger(__name__)
 _SINGLE_INSTANCE_MUTEX_NAME = "Local\\tkf-price-overlay-single-instance"
@@ -151,6 +164,10 @@ class LockedFrameSnapshot:
         default_factory=list
     )  # ((x, y, w, h), inner_12x12_f32, std_f32)
     initial_tip_rect: tuple[int, int, int, int] | None = None
+    initial_cursor: tuple[int, int] | None = None
+    stack_refs: list[tuple[tuple[int, int, int, int], np.ndarray]] = field(default_factory=list)
+    obscured_cell_since: dict[tuple[int, int, int, int], float] = field(default_factory=dict)
+    obscured_stack_since: dict[tuple[int, int, int, int], float] = field(default_factory=dict)
 
 
 def _build_cursor_tooltip_rect(
@@ -158,7 +175,7 @@ def _build_cursor_tooltip_rect(
     fw: int,
     fh: int,
 ) -> tuple[int, int, int, int] | None:
-    """构造宽对称鼠标 + 塔科夫中文长 Tooltip 屏蔽框，兼容向左/右/上/下弹出且防止移动鼠标误清锁屏。"""
+    """提示框可能出现的候选范围；实际只短暂豁免发生变化的单格，不能整块长期屏蔽。"""
     if cursor_pos is None:
         return None
     cx, cy = cursor_pos
@@ -245,6 +262,23 @@ def build_locked_snapshot(
         grid_mask=grid_mask,
         cell_refs=cell_refs,
         initial_tip_rect=_build_cursor_tooltip_rect(cursor_pos, fw, fh),
+        initial_cursor=cursor_pos,
+        stack_refs=[
+            (
+                (rec.cell.x, rec.cell.y, rec.cell.w, rec.cell.h),
+                compute_stack_corner_fingerprint(
+                    bgr_frame[
+                        max(0, rec.cell.y):min(fh, rec.cell.y + rec.cell.h),
+                        max(0, rec.cell.x):min(fw, rec.cell.x + rec.cell.w),
+                    ]
+                ),
+            )
+            for rec in out.results
+            if rec.item is not None
+            and rec.item.stack_max_size > 1
+            and rec.cell.x < fw and rec.cell.y < fh
+            and rec.cell.x + rec.cell.w > 0 and rec.cell.y + rec.cell.h > 0
+        ],
     )
 
 
@@ -252,6 +286,8 @@ def has_locked_frame_changed(
     snapshot: LockedFrameSnapshot,
     cur_bgr: np.ndarray,
     cursor_pos: tuple[int, int] | None = None,
+    *,
+    ignore_tooltips: bool = False,
 ) -> tuple[bool, str]:
     """检测锁屏期间背包是否发生滚动、弹窗切换或单个物品挪动/移除（屏蔽宽 Tooltip 与悬停兼容槽高亮）。"""
     if cur_bgr is None or cur_bgr.size == 0:
@@ -259,28 +295,56 @@ def has_locked_frame_changed(
     fh, fw = cur_bgr.shape[:2]
     if (fh, fw) != snapshot.frame_shape:
         return True, "resolution_changed"
+    now = time.monotonic()
 
     gray = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2GRAY)
     cur_thumb = cv2.resize(gray, (40, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
     block_diff = np.abs(cur_thumb - snapshot.grid_thumb_gray)
 
     # 构造当前与建快照时的双鼠标 Tooltip 屏蔽框，避免旧 Tooltip 消散或宽中文 Tooltip 扫过时误清全屏价签
-    tip_rect = _build_cursor_tooltip_rect(cursor_pos, fw, fh)
-    unmasked_grid = snapshot.grid_mask.copy()
-    for mask_rect in (tip_rect, snapshot.initial_tip_rect):
-        if mask_rect is not None:
-            tx0, ty0, tx1, ty1 = mask_rect
-            bx0 = max(0, int(tx0 * 40 / max(1, fw)))
-            by0 = max(0, int(ty0 * 24 / max(1, fh)))
-            bx1 = min(40, int(tx1 * 40 / max(1, fw)) + 1)
-            by1 = min(24, int(ty1 * 24 / max(1, fh)) + 1)
-            unmasked_grid[by0:by1, bx0:bx1] = False
-
-    # 1) 宏观区域变化检测：滚动条上下滚动、打开/关闭容器弹窗、切换页签
-    if int(np.count_nonzero(unmasked_grid)) >= 4:
-        changed_frac = float(np.mean(block_diff[unmasked_grid] > 7.5))
-        if changed_frac >= 0.18:
-            return True, f"grid_scroll_or_layout({changed_frac:.0%})"
+    tip_rect = None if ignore_tooltips else _build_cursor_tooltip_rect(cursor_pos, fw, fh)
+    old_tip = None if ignore_tooltips else snapshot.initial_tip_rect
+    cursor_left = (
+        snapshot.initial_cursor is not None
+        and (
+            cursor_pos is None
+            or abs(cursor_pos[0] - snapshot.initial_cursor[0])
+            + abs(cursor_pos[1] - snapshot.initial_cursor[1]) > max(48, int(fh / 12))
+        )
+    )
+    if old_tip is not None and cursor_left:
+        # 初始提示消失后只在原先可见的图标结构仍被保留时重新建立基准；
+        # 空格或无法确认的遮挡不能成为旧价签的新底图。
+        refreshed = []
+        for box, ref_patch, ref_std in snapshot.cell_refs:
+            extracted = _extract_cell_inner_patch(gray, box)
+            if _rect_intersects(box, old_tip) and not _rect_intersects(box, tip_rect) and extracted is not None:
+                cur_patch, cur_std = extracted
+                if float(np.mean(np.abs(cur_patch - ref_patch))) >= 9.0:
+                    visible = ref_patch > float(np.mean(ref_patch)) + max(4.0, ref_std * 0.5)
+                    retained = (
+                        int(np.count_nonzero(visible)) >= 6
+                        and cur_std >= 4.5
+                        and float(np.mean(np.abs(cur_patch[visible] - ref_patch[visible]))) < 9.0
+                    )
+                    if not retained:
+                        return True, "item_moved_after_tooltip"
+                refreshed.append((box, cur_patch, cur_std))
+            else:
+                refreshed.append((box, ref_patch, ref_std))
+        snapshot.cell_refs = refreshed
+        tx0, ty0, tx1, ty1 = old_tip
+        bx0, by0 = max(0, int(tx0 * 40 / fw)), max(0, int(ty0 * 24 / fh))
+        bx1, by1 = min(40, int(tx1 * 40 / fw) + 1), min(24, int(ty1 * 24 / fh) + 1)
+        snapshot.grid_thumb_gray[by0:by1, bx0:bx1] = cur_thumb[by0:by1, bx0:bx1]
+        block_diff = np.abs(cur_thumb - snapshot.grid_thumb_gray)
+        snapshot.initial_tip_rect = None
+        old_tip = None
+    # 单格确认过的稳定结构和短暂遮挡才从宏观比较排除；宽 Tooltip 候选范围不直接充当遮罩。
+    comparison_exclusions: list[tuple[int, int, int, int]] = []
+    if cursor_pos is not None and not ignore_tooltips:
+        radius = max(12, int(round(fh * 18 / 1080)))
+        comparison_exclusions.append((cursor_pos[0] - radius, cursor_pos[1] - radius, 2 * radius, 2 * radius))
 
     # 2) 单格结构变化检测：结合零均值 MAD + 归一化相关系数（抗悬停提亮与塔科夫兼容配件绿/黄高亮）
     for box, ref_patch, ref_std in snapshot.cell_refs:
@@ -291,11 +355,15 @@ def has_locked_frame_changed(
         cur_patch, cur_std = extracted
         raw_mad = float(np.mean(np.abs(cur_patch - ref_patch)))
         if raw_mad < 9.0:
+            snapshot.obscured_cell_since.pop(box, None)
+            comparison_exclusions.append(box)
             continue
         ref_zm = ref_patch - float(np.mean(ref_patch))
         cur_zm = cur_patch - float(np.mean(cur_patch))
         struct_mad = float(np.mean(np.abs(cur_zm - ref_zm)))
         if struct_mad < 9.0:
+            snapshot.obscured_cell_since.pop(box, None)
+            comparison_exclusions.append(box)
             continue
 
         # 归一化结构相关性：同物品因悬停或兼容槽绿/黄高亮变亮时相关性仍 >=0.72，绝不误判为挪动物品！
@@ -309,13 +377,50 @@ def has_locked_frame_changed(
         if cursor_pos is not None:
             cx, cy = cursor_pos
             cursor_inside = x <= cx <= x + w and y <= cy <= y + h
-        in_tip = _rect_intersects(box, tip_rect) or _rect_intersects(box, snapshot.initial_tip_rect)
+        in_tip = _rect_intersects(box, tip_rect) or _rect_intersects(box, old_tip)
 
-        if not in_tip and struct_mad >= 14.0 and raw_mad >= 14.0 and (cur_std < 4.5 or corr < 0.72):
-            return True, f"item_moved(struct={struct_mad:.1f},raw={raw_mad:.1f},corr={corr:.2f})"
         # 若玩家在光标正下方把物品 Ctrl+点击收走/丢弃，原格内直接变回低方差暗灰空格
         if cursor_inside and ref_std >= 10.0 and cur_std < 4.5 and struct_mad >= 9.0:
             return True, f"item_removed_under_cursor(std={ref_std:.1f}->{cur_std:.1f})"
+        if corr >= 0.72 and cur_std >= 4.5:
+            snapshot.obscured_cell_since.pop(box, None)
+            comparison_exclusions.append(box)
+            continue
+        if in_tip:
+            first_seen = snapshot.obscured_cell_since.setdefault(box, now)
+            if now - first_seen >= 0.9:
+                return True, "tooltip_unconfirmed_item"
+            comparison_exclusions.append(box)
+        elif struct_mad >= 14.0 and raw_mad >= 14.0 and (cur_std < 4.5 or corr < 0.72):
+            return True, f"item_moved(struct={struct_mad:.1f},raw={raw_mad:.1f},corr={corr:.2f})"
+
+    for box, ref_corner in snapshot.stack_refs:
+        x, y, w, h = box
+        corner = compute_stack_corner_fingerprint(cur_bgr[max(0, y):min(fh, y + h), max(0, x):min(fw, x + w)])
+        # 去除均匀悬停提亮，仅检测数字区域的局部结构变化。
+        delta = corner.astype(np.float32) - ref_corner.astype(np.float32)
+        if float(np.mean(np.abs(delta - np.median(delta)))) > 3.0:
+            if _rect_intersects(box, tip_rect) or _rect_intersects(box, old_tip):
+                first_seen = snapshot.obscured_stack_since.setdefault(box, now)
+                if now - first_seen >= 0.9:
+                    return True, "tooltip_unconfirmed_stack"
+                comparison_exclusions.append(box)
+            else:
+                return True, "stack_count_changed"
+        else:
+            snapshot.obscured_stack_since.pop(box, None)
+
+    unmasked_grid = snapshot.grid_mask.copy()
+    for x, y, w, h in comparison_exclusions:
+        bx0 = max(0, int(x * 40 / max(1, fw)))
+        by0 = max(0, int(y * 24 / max(1, fh)))
+        bx1 = min(40, int((x + w) * 40 / max(1, fw)) + 1)
+        by1 = min(24, int((y + h) * 24 / max(1, fh)) + 1)
+        unmasked_grid[by0:by1, bx0:bx1] = False
+    if int(np.count_nonzero(unmasked_grid)) >= 4:
+        changed_frac = float(np.mean(block_diff[unmasked_grid] > 7.5))
+        if changed_frac >= 0.18:
+            return True, f"grid_scroll_or_layout({changed_frac:.0%})"
 
     return False, ""
 
@@ -323,11 +428,11 @@ def has_locked_frame_changed(
 class VisionWorker(QObject):
     """在独立后台线程运行截屏与视觉管线（默认快捷键单次 <3s 高精度锁屏扫描，亦支持切换自动模式）。"""
 
-    frame_ready = Signal(object, object)  # (WindowRect | None, FrameOutput | None)
-    status_banner = Signal(object, str, int)  # (WindowRect | None, banner_text, auto_clear_ms)
+    frame_ready = Signal(object, object, int)  # (WindowRect | None, FrameOutput | None, generation)
+    status_banner = Signal(object, str, int, int)  # (WindowRect | None, banner_text, auto_clear_ms, generation)
     map_toggle_requested = Signal(bool)  # game_is_foreground
     assistant_toggle_requested = Signal(bool)  # game_is_foreground
-    scan_recorded = Signal(object)  # FrameOutput（每次 F2 高精度扫描归档至战局助手历史）
+    scan_recorded = Signal(object, int)  # (FrameOutput, generation)
 
     def __init__(
         self,
@@ -343,9 +448,20 @@ class VisionWorker(QObject):
         self._pending_reset = False
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._generation = 0
+        self._iteration_generation = 0
+        self._pending_scan_hotkey = False
+
+    @property
+    def presentation_generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def set_paused(self, paused: bool) -> None:
         with self._lock:
+            if self._paused != paused:
+                self._generation += 1
+                self._pending_reset = True
             self._paused = paused
             if paused:
                 self._pending_reset = True
@@ -353,10 +469,49 @@ class VisionWorker(QObject):
     def request_reset(self) -> None:
         """跨线程安全请求清空视觉缓存与当前锁屏价签。"""
         with self._lock:
+            self._generation += 1
             self._pending_reset = True
 
     def stop(self) -> None:
+        with self._lock:
+            self._generation += 1
         self._stop_event.set()
+
+    def _restart_presentation(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._iteration_generation = self._generation
+
+    def _can_publish(self) -> bool:
+        with self._lock:
+            return self._iteration_generation == self._generation and not self._paused
+
+    def _publish_frame(self, rect, out: FrameOutput | None) -> None:
+        if self._iteration_generation != self.presentation_generation:
+            return
+        if out is not None and not self._can_publish():
+            return
+        self.frame_ready.emit(rect, out, self._iteration_generation)
+
+    def _publish_banner(self, rect, text: str, duration: int) -> None:
+        if self._iteration_generation != self.presentation_generation:
+            return
+        if text and not self._can_publish():
+            return
+        self.status_banner.emit(rect, text, duration, self._iteration_generation)
+
+    def _record_scan(self, out: FrameOutput) -> None:
+        if self._can_publish():
+            self.scan_recorded.emit(out, self._iteration_generation)
+
+    def _clear_pressed_after_work(self) -> bool:
+        if not hasattr(self.capture, "poll_hotkeys"):
+            return False
+        scan_pressed, clear_pressed = self.capture.poll_hotkeys()
+        self._pending_scan_hotkey = (
+            False if clear_pressed else self._pending_scan_hotkey or scan_pressed
+        )
+        return clear_pressed
 
     def run_loop(self) -> None:
         logger.info("视觉识别后台线程已启动 (模式=%s)", self.cfg.vision.trigger_mode)
@@ -364,9 +519,10 @@ class VisionWorker(QObject):
         locked_out: FrameOutput | None = None
         locked_snapshot: LockedFrameSnapshot | None = None
         locked_close_streak = 0
-        locked_fg_miss_streak = 0
         locked_item_move_streak = 0
         locked_err_streak = 0
+        last_valid_frame_ts = 0.0
+        auto_hidden = False
         last_close_check_ts = 0.0
         try:
             while not self._stop_event.is_set():
@@ -374,17 +530,19 @@ class VisionWorker(QObject):
                     paused = self._paused
                     need_reset = self._pending_reset
                     self._pending_reset = False
+                    self._iteration_generation = self._generation
 
                 if need_reset:
                     self.pipeline.reset()
+                    self._pending_scan_hotkey = False
                     if locked_active:
                         locked_active = False
                         locked_out = None
                         locked_snapshot = None
                         locked_close_streak = 0
                         locked_err_streak = 0
-                        self.frame_ready.emit(None, None)
-                        self.status_banner.emit(None, "", 0)
+                    self._publish_frame(None, None)
+                    self._publish_banner(None, "", 0)
 
                 if paused:
                     if locked_active:
@@ -411,15 +569,21 @@ class VisionWorker(QObject):
                             self.assistant_toggle_requested.emit(
                                 bool(rect_a is not None and rect_a.is_foreground)
                             )
-                    self.frame_ready.emit(None, None)
-                    self.status_banner.emit(None, "", 0)
+                    self._publish_frame(None, None)
+                    self._publish_banner(None, "", 0)
                     self._stop_event.wait(0.20)
                     continue
 
                 trigger_mode = self.cfg.vision.trigger_mode.lower().strip()
+                scan_pressed, clear_pressed = (
+                    self.capture.poll_hotkeys()
+                    if hasattr(self.capture, "poll_hotkeys")
+                    else (False, False)
+                )
+                scan_pressed |= self._pending_scan_hotkey
+                self._pending_scan_hotkey = False
                 if trigger_mode != "auto" and hasattr(self.capture, "poll_hotkeys"):
                     # ===== 快捷键单次高精度扫描模式（默认推荐：平时零截屏零占用，按 F2 一次性 <3s 精扫并锁屏零闪烁） =====
-                    scan_pressed, clear_pressed = self.capture.poll_hotkeys()
                     rect = self.capture.get_foreground_window_rect()
                     if self.cfg.maps.enabled and hasattr(self.capture, "poll_map_hotkey"):
                         if self.capture.poll_map_hotkey():
@@ -434,47 +598,50 @@ class VisionWorker(QObject):
 
                     if rect is None or not rect.is_foreground:
                         if locked_active:
-                            locked_fg_miss_streak += 1
-                            # 3 拍 (~360ms) 前台防抖，防止后台程序/系统通知瞬时抢焦点导致悬浮价签闪烁消失
-                            if locked_fg_miss_streak >= 3:
-                                locked_active = False
-                                locked_out = None
-                                locked_snapshot = None
-                                locked_close_streak = 0
-                                locked_fg_miss_streak = 0
-                                locked_item_move_streak = 0
-                                locked_err_streak = 0
-                                self.frame_ready.emit(rect, None)
-                                self.status_banner.emit(None, "", 0)
+                            self._restart_presentation()
+                            locked_active = False
+                            locked_out = None
+                            locked_snapshot = None
+                            locked_close_streak = 0
+                            locked_item_move_streak = 0
+                            locked_err_streak = 0
+                            self._publish_frame(rect, None)
+                            self._publish_banner(None, "", 0)
                         self._stop_event.wait(0.12)
                         continue
-                    locked_fg_miss_streak = 0
 
                     if clear_pressed:
+                        self._restart_presentation()
+                        self.pipeline.reset()
                         locked_active = False
                         locked_out = None
                         locked_snapshot = None
                         locked_close_streak = 0
                         locked_err_streak = 0
-                        self.frame_ready.emit(rect, None)
-                        self.status_banner.emit(None, "", 0)
+                        self._publish_frame(rect, None)
+                        self._publish_banner(None, "", 0)
                         self._stop_event.wait(0.05)
                         continue
 
                     if scan_pressed:
+                        self._restart_presentation()
+                        locked_active = False
+                        locked_out = None
+                        locked_snapshot = None
+                        self._publish_frame(rect, None)
                         scan_hk = self.cfg.vision.scan_hotkey.upper()
                         clear_hk = self.cfg.vision.clear_hotkey.upper()
-                        self.status_banner.emit(rect, "正在高精度扫描...", 0)
+                        self._publish_banner(rect, "正在高精度扫描...", 0)
                         try:
                             grab = self.capture.grab_single_frame()
                         except Exception as exc:
                             logger.warning("快捷键抓帧失败: %s", exc)
-                            self.status_banner.emit(rect, "抓帧失败，请确认游戏为无边框窗口", 2200)
+                            self._publish_banner(rect, "抓帧失败，请确认游戏为无边框窗口", 2200)
                             self._stop_event.wait(0.15)
                             continue
 
                         if grab is None or not grab.window_rect.is_foreground or grab.frame_bgr.size == 0:
-                            self.status_banner.emit(None, "", 0)
+                            self._publish_banner(None, "", 0)
                             self._stop_event.wait(0.10)
                             continue
 
@@ -486,67 +653,96 @@ class VisionWorker(QObject):
                             )
                         except Exception as exc:
                             logger.exception("高精度快照扫描异常: %s", exc)
-                            self.status_banner.emit(grab.window_rect, "扫描出错，请重试", 2200)
+                            self._publish_banner(grab.window_rect, "扫描出错，请重试", 2200)
                             self._stop_event.wait(0.15)
                             continue
 
+                        if not self._can_publish():
+                            continue
+                        if self._clear_pressed_after_work():
+                            self._restart_presentation()
+                            self.pipeline.reset()
+                            self._publish_frame(None, None)
+                            self._publish_banner(None, "", 0)
+                            continue
+
                         if out.tags:
-                            locked_active = True
-                            locked_out = out
-                            # 扫描耗时 ~2s 期间鼠标或 Tooltip 可能已变化：优先用刚结束时的最新帧建锁屏基准，
-                            # 避免 0.45s 后对比 2s 前旧帧导致不移动鼠标也秒清价签！
-                            snap_frame = grab.frame_bgr
-                            snap_cursor = grab.cursor_rel_pos
                             initial_snap = build_locked_snapshot(
-                                snap_frame, out, cursor_pos=snap_cursor
+                                grab.frame_bgr, out, cursor_pos=grab.cursor_rel_pos
                             )
+                            source_valid = False
+                            source_reason = "画面不可用"
                             try:
                                 post_grab = self.capture.grab_single_frame()
                                 if (
                                     post_grab is not None
                                     and post_grab.window_rect.is_foreground
-                                    and post_grab.frame_bgr.shape == snap_frame.shape
+                                    and post_grab.window_rect == grab.window_rect
+                                    and post_grab.frame_bgr.size > 0
                                 ):
-                                    macro_chg, macro_rsn = has_locked_frame_changed(
+                                    changed, reason = has_locked_frame_changed(
                                         initial_snap,
                                         post_grab.frame_bgr,
                                         cursor_pos=post_grab.cursor_rel_pos,
+                                        ignore_tooltips=True,
                                     )
-                                    if not (macro_chg and macro_rsn.startswith("grid_scroll")):
-                                        snap_frame = post_grab.frame_bgr
-                                        snap_cursor = post_grab.cursor_rel_pos
-                            except Exception:
-                                pass
-                            locked_snapshot = build_locked_snapshot(
-                                snap_frame, out, cursor_pos=snap_cursor
-                            )
+                                    source_valid = not changed
+                                    source_reason = "画面变了，请重扫" if changed else ""
+                                    if changed:
+                                        logger.info("识别源帧已失效，丢弃扫描结果: %s", reason)
+                            except Exception as exc:
+                                logger.warning("扫描完成后的源帧复核失败: %s", exc)
+                            if not self._can_publish():
+                                continue
+                            if self._clear_pressed_after_work():
+                                self._restart_presentation()
+                                self._pending_scan_hotkey = False
+                                self.pipeline.reset()
+                                self._publish_frame(None, None)
+                                self._publish_banner(None, "", 0)
+                                self._stop_event.wait(0.05)
+                                continue
+                            if not source_valid:
+                                self._restart_presentation()
+                                self.pipeline.reset()
+                                self._publish_frame(None, None)
+                                self._publish_banner(rect, source_reason, 2200)
+                                self._stop_event.wait(0.05)
+                                continue
+                            locked_active = True
+                            locked_out = out
+                            locked_snapshot = initial_snap
+                            out.source_frame_id = self._iteration_generation
                             locked_close_streak = 0
-                            locked_fg_miss_streak = 0
                             locked_item_move_streak = 0
                             locked_err_streak = 0
                             last_close_check_ts = time.monotonic()
-                            self.frame_ready.emit(grab.window_rect, out)
-                            self.scan_recorded.emit(out)
+                            last_valid_frame_ts = last_close_check_ts
+                            self._publish_frame(grab.window_rect, out)
+                            self._record_scan(out)
                             missed_n = max(0, len(out.results) - len(out.tags))
                             miss_tip = f"，{missed_n}格可悬停精查" if missed_n > 0 else ""
-                            grid_total = sum(
-                                t.price
-                                for t in out.tags
-                                if t.price > 0
-                                and (not t.is_low_confidence)
-                                and t.matched_via not in ("inspect_weapon", "inspect_mod", "inspect_item")
-                            )
+                            countable = countable_scan_tags(out.tags)
+                            grid_total = sum(t.price for t in countable)
                             wl_hits = sum(
-                                1 for t in out.tags if t.is_wishlist and not t.is_low_confidence
+                                1 for t in countable if t.is_wishlist
                             )
                             wl_tip = f" · ★愿望单{wl_hits}" if wl_hits > 0 else ""
                             total_tip = (
                                 f" · 总值 {format_price_zh(grid_total)}"
-                                if (grid_total > 0 and len(out.tags) >= 2)
+                                if grid_total > 0
                                 else ""
                             )
+                            if not countable:
+                                detail_prices = [
+                                    t.price for t in out.tags
+                                    if t.matched_via in ("inspect_item", "inspect_weapon")
+                                    and not t.is_low_confidence and t.price > 0
+                                ]
+                                if len(detail_prices) == 1:
+                                    total_tip = f" · 单品估值 {format_price_zh(detail_prices[0])}"
                             hint = f"扫描完成 · {len(out.tags)}/{len(out.results)}格{total_tip}{wl_tip} · {out.elapsed_ms / 1000.0:.1f}s{miss_tip}（{scan_hk}重扫 / {clear_hk}隐藏）"
-                            self.status_banner.emit(grab.window_rect, hint, 2600)
+                            self._publish_banner(grab.window_rect, hint, 2600)
                             stage_summary = ""
                             if getattr(out, "stage_ms", None):
                                 stage_summary = " | stages=" + " ".join(
@@ -572,8 +768,8 @@ class VisionWorker(QObject):
                             locked_active = False
                             locked_out = None
                             locked_snapshot = None
-                            self.frame_ready.emit(grab.window_rect, None)
-                            self.status_banner.emit(
+                            self._publish_frame(grab.window_rect, None)
+                            self._publish_banner(
                                 grab.window_rect,
                                 f"未检测到可标价物品（请打开背包/仓库后按 {scan_hk}）",
                                 2200,
@@ -596,6 +792,19 @@ class VisionWorker(QObject):
                             last_close_check_ts = now
                             try:
                                 chk = self.capture.grab_single_frame()
+                                if not self._can_publish():
+                                    continue
+                                if chk is None or not chk.window_rect.is_foreground or chk.frame_bgr.size == 0:
+                                    locked_err_streak += 1
+                                    if (now - last_valid_frame_ts) >= 1.8:
+                                        self._restart_presentation()
+                                        locked_active = False
+                                        locked_out = None
+                                        locked_snapshot = None
+                                        self._publish_frame(None, None)
+                                        self._publish_banner(rect, "画面不可用，请按扫描键重试", 2200)
+                                    self._stop_event.wait(0.05)
+                                    continue
                                 if chk is not None and chk.frame_bgr.size > 0:
                                     locked_err_streak = 0
                                     still_inv = self.pipeline.state_detector.detect_raw(
@@ -634,7 +843,7 @@ class VisionWorker(QObject):
                                             )
                                             if changed:
                                                 is_macro = reason.startswith(
-                                                    ("grid_scroll", "resolution_changed")
+                                                    ("grid_scroll", "resolution_changed", "tooltip_unconfirmed")
                                                 )
                                                 if is_macro:
                                                     locked_item_move_streak = 2
@@ -646,18 +855,29 @@ class VisionWorker(QObject):
                                                         "检测到背包滚动/物品变动 (%s)，已自动清空锁屏旧价签",
                                                         reason,
                                                     )
+                                                    self._restart_presentation()
                                                     locked_active = False
                                                     locked_out = None
                                                     locked_snapshot = None
                                                     locked_close_streak = 0
-                                                    locked_fg_miss_streak = 0
                                                     locked_item_move_streak = 0
-                                                    self.frame_ready.emit(chk.window_rect, None)
-                                                    self.status_banner.emit(None, "", 0)
+                                                    self._publish_frame(chk.window_rect, None)
+                                                    self._publish_banner(None, "", 0)
                                                     continue
                                             else:
                                                 locked_item_move_streak = 0
-                                        if locked_out is not None and chk.cursor_rel_pos is not None:
+                                        if (
+                                            locked_item_move_streak == 0
+                                            and (
+                                                locked_snapshot is None
+                                                or (
+                                                    not locked_snapshot.obscured_cell_since
+                                                    and not locked_snapshot.obscured_stack_since
+                                                )
+                                            )
+                                            and locked_out is not None
+                                            and chk.cursor_rel_pos is not None
+                                        ):
                                             if self.pipeline.refine_locked_output_on_hover(
                                                 chk.frame_bgr, locked_out, chk.cursor_rel_pos
                                             ):
@@ -669,7 +889,7 @@ class VisionWorker(QObject):
                                                     cursor_pos=chk.cursor_rel_pos,
                                                 )
                                                 locked_item_move_streak = 0
-                                                self.frame_ready.emit(
+                                                self._publish_frame(
                                                     chk.window_rect,
                                                     _dc_replace(
                                                         locked_out,
@@ -683,12 +903,14 @@ class VisionWorker(QObject):
                                     else:
                                         locked_close_streak += 1
                                         if locked_close_streak >= 2:
+                                            self._restart_presentation()
                                             locked_active = False
                                             locked_out = None
                                             locked_snapshot = None
                                             locked_close_streak = 0
-                                            self.frame_ready.emit(rect, None)
-                                            self.status_banner.emit(None, "", 0)
+                                            self._publish_frame(rect, None)
+                                            self._publish_banner(None, "", 0)
+                                    last_valid_frame_ts = now
                             except Exception as exc:
                                 locked_err_streak += 1
                                 if locked_err_streak == 1 or locked_err_streak % 10 == 0:
@@ -697,34 +919,66 @@ class VisionWorker(QObject):
                                         locked_err_streak,
                                         exc,
                                     )
+                                if (now - last_valid_frame_ts) >= 1.8:
+                                    self._restart_presentation()
+                                    locked_active = False
+                                    locked_out = None
+                                    locked_snapshot = None
+                                    self._publish_frame(None, None)
+                                    self._publish_banner(rect, "画面不可用，请按扫描键重试", 2200)
                     self._stop_event.wait(0.05)
                     continue
 
                 # ===== 可选持续自动识别模式 (trigger_mode == "auto") =====
                 locked_active = False
+                control_rect = (
+                    self.capture.get_foreground_window_rect()
+                    if hasattr(self.capture, "get_foreground_window_rect")
+                    else None
+                )
+                controls_active = (
+                    bool(control_rect is not None and control_rect.is_foreground)
+                    if hasattr(self.capture, "get_foreground_window_rect")
+                    else True
+                )
+                if self.cfg.maps.enabled and hasattr(self.capture, "poll_map_hotkey"):
+                    if self.capture.poll_map_hotkey():
+                        self.map_toggle_requested.emit(controls_active)
+                if self.cfg.assistant.enabled and hasattr(self.capture, "poll_assistant_hotkey"):
+                    if self.capture.poll_assistant_hotkey():
+                        self.assistant_toggle_requested.emit(controls_active)
+                if clear_pressed and controls_active:
+                    self._restart_presentation()
+                    auto_hidden = True
+                    self.pipeline.reset()
+                    self._publish_frame(None, None)
+                    self._publish_banner(None, "", 0)
+                    self._stop_event.wait(0.05)
+                    continue
+                if auto_hidden:
+                    if scan_pressed and controls_active:
+                        self._restart_presentation()
+                        auto_hidden = False
+                        self.pipeline.reset()
+                    else:
+                        self._stop_event.wait(0.05)
+                        continue
                 try:
                     grab = self.capture.grab()
                 except Exception as exc:
                     logger.warning("截屏异常，临时清空叠加层: %s", exc)
                     self.pipeline.reset()
-                    self.frame_ready.emit(None, None)
+                    self._restart_presentation()
+                    self._publish_frame(None, None)
+                    self._publish_banner(None, "", 0)
                     self._stop_event.wait(0.5)
                     continue
 
-                if self.cfg.maps.enabled and hasattr(self.capture, "poll_map_hotkey"):
-                    if self.capture.poll_map_hotkey():
-                        self.map_toggle_requested.emit(
-                            bool(grab is not None and grab.window_rect.is_foreground)
-                        )
-                if self.cfg.assistant.enabled and hasattr(self.capture, "poll_assistant_hotkey"):
-                    if self.capture.poll_assistant_hotkey():
-                        self.assistant_toggle_requested.emit(
-                            bool(grab is not None and grab.window_rect.is_foreground)
-                        )
-
                 if grab is None or not grab.window_rect.is_foreground or grab.frame_bgr.size == 0:
                     self.pipeline.reset()
-                    self.frame_ready.emit(grab.window_rect if grab else None, None)
+                    self._restart_presentation()
+                    self._publish_frame(grab.window_rect if grab else None, None)
+                    self._publish_banner(None, "", 0)
                     self._stop_event.wait(1.0 / max(1.0, self.cfg.vision.idle_fps))
                     continue
 
@@ -732,14 +986,37 @@ class VisionWorker(QObject):
                     out = self.pipeline.process_frame(
                         bgr_frame=grab.frame_bgr,
                         cursor_pos=grab.cursor_rel_pos,
-                        force_hover_scan=grab.manual_hotkey_pressed,
+                        force_hover_scan=grab.manual_hotkey_pressed or scan_pressed,
                     )
                 except Exception as exc:
                     logger.exception("单帧视觉处理异常，自动跳过并保持运行: %s", exc)
+                    self._restart_presentation()
+                    self._publish_frame(None, None)
+                    self._publish_banner(None, "", 0)
                     self._stop_event.wait(0.25)
                     continue
 
-                self.frame_ready.emit(grab.window_rect, out)
+                if not self._can_publish():
+                    continue
+                if self._clear_pressed_after_work():
+                    self._restart_presentation()
+                    auto_hidden = True
+                    self.pipeline.reset()
+                    self._publish_frame(None, None)
+                    self._publish_banner(None, "", 0)
+                    self._stop_event.wait(0.05)
+                    continue
+                if hasattr(self.capture, "get_foreground_window_rect"):
+                    current_rect = self.capture.get_foreground_window_rect()
+                    if current_rect is None or not current_rect.is_foreground or current_rect != grab.window_rect:
+                        self._restart_presentation()
+                        self.pipeline.reset()
+                        self._publish_frame(None, None)
+                        self._publish_banner(None, "", 0)
+                        self._stop_event.wait(0.05)
+                        continue
+                out.source_frame_id = self._iteration_generation
+                self._publish_frame(grab.window_rect, out)
 
                 target_fps = (
                     self.cfg.vision.active_fps if out.inventory_open else self.cfg.vision.idle_fps
@@ -751,9 +1028,30 @@ class VisionWorker(QObject):
             logger.info("视觉识别后台线程已安全退出")
 
 
+def refresh_frame_prices(out: FrameOutput, db: PriceDatabase, cfg: AppConfig) -> FrameOutput:
+    """按完整一帧重新估价。识别结果仍属于原图，不会再次触发识别或增加历史次数。"""
+    results = []
+    changed = False
+    with db.read_snapshot():
+        for result in out.results:
+            item = result.item
+            if item and not result.override_price:
+                fresh = db.get(item.uid)
+                if fresh is not item:
+                    result = replace(result, item=fresh)
+                    changed = True
+            results.append(result)
+    if not changed:
+        return out
+    tags = [t for result in results if (t := build_overlay_tag(result, cfg.display)) is not None]
+    regions = compute_region_summaries(tags, out.grid_regions, cfg.display)
+    return replace(out, tags=tags, results=results, region_summaries=regions)
+
+
 class TarkovPriceApp(QObject):
     """组装数据库、自动物价同步、视觉线程、悬浮窗、系统托盘与热更新。"""
 
+    quote_finished = Signal(str, str)
     sync_finished = Signal(str)  # 后台物价刷新完成后通知 Qt 主线程刷新托盘状态
     update_notice = Signal(str, str, str)  # (title, body, tray_menu_label)
     update_restart_ready = Signal(str, str)  # (new_version_or_sha, helper_script_or_empty)
@@ -773,12 +1071,17 @@ class TarkovPriceApp(QObject):
         _configure_logging(data_dir)
         self.db = PriceDatabase(
             data_dir / "tarkov_prices.db",
-            mode=cfg.game.mode,
-            flea_price_strategy=cfg.data.flea_price_strategy,
             flea_deduct_fee=cfg.data.flea_deduct_fee,
             intel_center_level=cfg.data.intel_center_level,
         )
         self.api = TarkovApiClient(cfg.data)
+        self.market = MarketFeed(self.db, self.quote_finished.emit, enabled=cfg.data.market_depth_enabled)
+        self.quote_finished.connect(self._on_quote_finished)
+        self._visible_scan = None
+        self._banner_clear_deadline = 0.0
+        self._source_note = ""
+        self._repair_note = ""
+        self._repair_process = None
         idx_path = data_dir / "icon_index.npz"
         self.icon_index = IconIndex.load(idx_path)
         self._icon_index_mtime = idx_path.stat().st_mtime if idx_path.exists() else 0.0
@@ -800,18 +1103,15 @@ class TarkovPriceApp(QObject):
         )
 
         self.overlay = PriceOverlayWindow(cfg.display)
-        self.map_viewer = MapViewerWindow(
-            cfg.maps,
-            state_file=data_dir / "ui_state.json",
-            on_maps_dir_changed=self._on_map_viewer_dir_changed,
-            cache_dir=data_dir / "maps_cache" / "tactical",
-        )
         self.assistant_window = BattleAssistantWindow(
             cfg,
             self.db,
             icons_dir=data_dir / "icons",
             state_file=data_dir / "ui_state.json",
             on_wishlist_changed=self._on_assistant_wishlist_changed,
+            on_goals_changed=self._on_goals_changed,
+            on_quote=lambda uid: self.market.request([uid], priority=True),
+            on_map_targets=self._on_map_target,
         )
         self._settings_dialog: SettingsDialog | None = None
         self._data_dir = data_dir
@@ -837,6 +1137,15 @@ class TarkovPriceApp(QObject):
             assistant_hotkey=cfg.assistant.hotkey if cfg.assistant.enabled else "",
         )
 
+        self.map_viewer = MapViewerWindow(
+            cfg.maps,
+            game_foreground=self.capture.is_game_foreground,
+            request_screenshot=self.capture.request_map_screenshot,
+            state_file=data_dir / "ui_state.json",
+            on_maps_dir_changed=self._on_map_viewer_dir_changed,
+            on_read_only_changed=self._on_map_read_only_changed,
+            cache_dir=data_dir / "maps_cache" / "tactical",
+        )
         self.worker_thread = QThread()
         self.worker = VisionWorker(cfg, self.capture, self.pipeline)
         self.worker.moveToThread(self.worker_thread)
@@ -855,9 +1164,7 @@ class TarkovPriceApp(QObject):
         self._banner_clear_timer.timeout.connect(self._clear_status_banner)
 
         self.tray = TrayController(
-            initial_mode=cfg.game.mode,
             on_toggle_pause=self._on_toggle_pause,
-            on_switch_mode=self._on_switch_mode,
             on_refresh_prices=lambda: self.trigger_background_price_sync(manual=True),
             on_toggle_debug=self._on_toggle_debug,
             on_quit=lambda: self.shutdown(quit_app=True),
@@ -870,6 +1177,8 @@ class TarkovPriceApp(QObject):
             on_toggle_map=self._on_toggle_map_from_tray,
             on_toggle_assistant=self._on_toggle_assistant_from_tray,
             on_open_settings=self._on_open_settings,
+            map_enabled=cfg.maps.enabled,
+            assistant_enabled=cfg.assistant.enabled,
         )
         self._update_tray_status()
 
@@ -958,17 +1267,17 @@ class TarkovPriceApp(QObject):
             logger.warning(msg)
             self.tray.show_message("首次运行提示", msg, duration_ms=6000)
 
+        self._update_targets()
         if not self.db.is_cache_fresh(self.cfg.data.min_refresh_interval_minutes):
             self.trigger_background_price_sync(manual=False)
-        elif not self.db.has_item_requirements(self.cfg.game.mode):
-            logger.info("本地 %s 物价库已新鲜但缺少任务/藏身处需求表，后台静默补全...", self.cfg.game.mode.upper())
+        elif not self.db.has_item_requirements():
+            logger.info("本地 PvE 物价库已新鲜但缺少任务/藏身处需求表，后台静默补全...")
             threading.Thread(
                 target=self._backfill_item_requirements_bg,
-                args=(self.cfg.game.mode,),
                 daemon=True,
             ).start()
         else:
-            logger.info("本地 %s 物价库仍新鲜，启动跳过远端拉取", self.cfg.game.mode.upper())
+            logger.info("本地 PvE 物价库仍新鲜，启动跳过远端拉取")
 
     def _update_tray_status(self, extra: str = "") -> None:
         if self._paused:
@@ -977,11 +1286,10 @@ class TarkovPriceApp(QObject):
             state = f"按 {self.cfg.vision.scan_hotkey.upper()} 扫描"
         else:
             state = "自动运行中"
-        mode = self.cfg.game.mode.upper()
         if self.icon_index.total_indexed == 0:
-            base = f"{state} · {mode} · 缺少图标索引(请运行 tkf-sync)"
+            base = f"{state} · PvE · 缺少图标索引(请运行 tkf-sync)"
         else:
-            base = f"{state} · {mode} · {self.db.item_count}件"
+            base = f"{state} · PvE · {self.db.item_count}件"
         if extra:
             base = f"{base} ({extra})"
         self.tray.update_status(base)
@@ -1115,11 +1423,76 @@ class TarkovPriceApp(QObject):
         threading.Thread(target=_reload_bg, daemon=True).start()
 
     def _on_sync_finished(self, note: str) -> None:
+        self._source_note = note
         self._try_reload_icon_index()
-        self.assistant_window.refresh_data()
+        self._update_targets()
+        self.assistant_window.refresh_data(note)
         self._update_tray_status(extra=note)
+        if self._settings_dialog is not None:
+            self._settings_dialog.refresh_health()
 
-    def _on_frame_ready(self, rect, out: FrameOutput | None) -> None:
+    def _on_quote_finished(self, uid: str, note: str) -> None:
+        self.assistant_window.quote_result(uid, note)
+        if self._paused or not self._visible_scan or not self.overlay._tags or note:
+            return
+        rect, out, generation = self._visible_scan
+        if generation != self.worker.presentation_generation:
+            return
+        if uid and not any(r.item and r.item.uid == uid for r in out.results):
+            return
+        current = self.capture.get_foreground_window_rect()
+        if not current or not current.is_foreground or current != rect:
+            self._visible_scan = None
+            self.overlay.clear_tags()
+            return
+        fresh = refresh_frame_prices(out, self.db, self.cfg)
+        if fresh is not out:
+            self._visible_scan = rect, fresh, generation
+            self.overlay.set_tags(fresh.tags, cell_px=fresh.cell_px, region_summaries=fresh.region_summaries)
+            if self._banner_clear_deadline > time.monotonic():
+                total = sum(t.price for t in countable_scan_tags(fresh.tags))
+                self.overlay.set_status_banner(
+                    f"挂单已更新 · 当前合计 {format_price_zh(total)}" if total else "挂单已更新"
+                )
+
+    def _update_targets(self) -> None:
+        cfg = self.cfg.display
+        names = set()
+        focused, popular = [], []
+        for item in self.db.all_items():
+            goal = cfg.goals.get(item.uid)
+            if goal and goal.remaining:
+                names.update(self._target_names(item))
+                focused.append(item.uid)
+            elif cfg.wishlist_enabled and matches_wishlist(item, cfg.wishlist_items):
+                focused.append(item.uid)
+            elif item.last_offer_count >= MIN_OFFERS and "noFlea" not in item.tags:
+                popular.append(item)
+        self.map_viewer.set_target_filter(names)
+        popular.sort(key=lambda it: it.trader_price_rub, reverse=True)
+        self.market.request(focused[:32] + [it.uid for it in popular[:10]])
+
+    @staticmethod
+    def _target_names(item) -> set[str]:
+        return {name.strip() for name in (item.name, item.short_name, item.en_name, item.en_short_name)
+                if len(name.strip()) >= 2 and not name.strip().isdigit()}
+
+    def _on_map_target(self, uid: str) -> None:
+        item = self.db.get(uid)
+        if item and self.cfg.maps.enabled:
+            self.assistant_window.hide()
+            self.map_viewer.show_target_pois(self._target_names(item))
+
+    def _on_frame_ready(self, rect, out: FrameOutput | None, generation: int | None = None) -> None:
+        if self._paused or (
+            generation is not None and generation != self.worker.presentation_generation
+        ):
+            return
+        if generation is not None and rect is not None and hasattr(self, "capture"):
+            current_rect = self.capture.get_foreground_window_rect()
+            if current_rect is None or not current_rect.is_foreground or current_rect != rect:
+                rect = None
+        self._visible_scan = None
         if rect is None or not rect.is_foreground:
             self.overlay.clear_tags()
             self.overlay.set_status_banner("")
@@ -1130,14 +1503,33 @@ class TarkovPriceApp(QObject):
         if out is None or not out.inventory_open:
             self.overlay.clear_tags()
         else:
+            if getattr(self, "market", None) is not None and out.results:
+                out = refresh_frame_prices(out, self.db, self.cfg)
+                self._visible_scan = rect, out, generation
+                # 一次只加入已确认的物品，先查有可能形成区间价的挂单。
+                items = [r.item for r in out.results if r.item and not r.is_low_confidence]
+                self.market.request(
+                    (it.uid for it in items if it.last_offer_count >= MIN_OFFERS or it.last_offer_count < 0),
+                    priority=True,
+                )
+                self.market.request(it.uid for it in items if 0 <= it.last_offer_count < MIN_OFFERS)
             self.overlay.set_tags(
                 out.tags,
                 cell_px=out.cell_px,
                 region_summaries=out.region_summaries,
             )
 
-    def _on_status_banner(self, rect, text: str, auto_clear_ms: int) -> None:
+    def _on_status_banner(self, rect, text: str, auto_clear_ms: int, generation: int | None = None) -> None:
+        if self._paused or (
+            generation is not None and generation != self.worker.presentation_generation
+        ):
+            return
+        if generation is not None and rect is not None and hasattr(self, "capture"):
+            current_rect = self.capture.get_foreground_window_rect()
+            if current_rect is None or not current_rect.is_foreground or current_rect != rect:
+                rect = None
         self._banner_clear_timer.stop()
+        self._banner_clear_deadline = 0.0
         if rect is None or not rect.is_foreground or not text:
             self.overlay.set_status_banner("")
             if not self.overlay._tags and self.overlay.isVisible():
@@ -1146,9 +1538,17 @@ class TarkovPriceApp(QObject):
         self.overlay.sync_to_window(rect)
         self.overlay.set_status_banner(text)
         if auto_clear_ms > 0:
+            self._banner_clear_deadline = time.monotonic() + auto_clear_ms / 1000.0
             self._banner_clear_timer.start(auto_clear_ms)
 
     def _clear_status_banner(self) -> None:
+        deadline = getattr(self, "_banner_clear_deadline", 0.0)
+        if deadline <= 0.0:
+            return
+        if deadline > time.monotonic():
+            self._banner_clear_timer.start(max(1, int((deadline - time.monotonic()) * 1000)))
+            return
+        self._banner_clear_deadline = 0.0
         self.overlay.set_status_banner("")
         if not self.overlay._tags and self.overlay.isVisible():
             self.overlay.hide()
@@ -1175,21 +1575,16 @@ class TarkovPriceApp(QObject):
     def _on_toggle_pause(self, paused: bool) -> None:
         self._paused = paused
         self.worker.set_paused(paused)
+        self.map_viewer.set_paused(paused)
         if paused:
+            self._visible_scan = None
+            self._banner_clear_timer.stop()
+            self._banner_clear_deadline = 0.0
             self.overlay.clear_tags()
+            self.overlay.set_status_banner("")
+            if self.overlay.isVisible():
+                self.overlay.hide()
         self._update_tray_status()
-
-    def _on_switch_mode(self, mode: str) -> None:
-        if mode == self.cfg.game.mode:
-            return
-        self.cfg.game.mode = mode
-        # PriceDatabase.reload 采用原子替换字典引用，再通知工作线程安全重置缓存
-        self.db.reload(mode)
-        self.worker.request_reset()
-        self.assistant_window.refresh_data()
-        self._update_tray_status()
-        if self.db.item_count == 0:
-            self.trigger_background_price_sync()
 
     def _on_toggle_debug(self, enabled: bool) -> None:
         self.overlay.debug_boxes = enabled
@@ -1200,12 +1595,14 @@ class TarkovPriceApp(QObject):
         if not self.cfg.maps.enabled:
             return
         if self.map_viewer.isVisible():
-            self.map_viewer.toggle_visible()
+            if not self.map_viewer.is_hud_locked or game_is_foreground:
+                self.map_viewer.toggle_visible()
         elif game_is_foreground:
             self.map_viewer.toggle_visible()
 
     def _on_toggle_map_from_tray(self) -> None:
-        self.map_viewer.toggle_visible()
+        if self.cfg.maps.enabled:
+            self.map_viewer.toggle_visible()
 
     def _on_assistant_toggle_requested(self, game_is_foreground: bool) -> None:
         """全局快捷键 F5 回调：游戏前台时呼出战局助手窗，已显示时再次按 F5 立即隐藏。"""
@@ -1217,34 +1614,135 @@ class TarkovPriceApp(QObject):
             self.assistant_window.toggle_visible()
 
     def _on_toggle_assistant_from_tray(self) -> None:
-        self.assistant_window.toggle_visible()
+        if self.cfg.assistant.enabled:
+            self.assistant_window.toggle_visible()
 
-    def _on_scan_recorded(self, out: FrameOutput) -> None:
+    def _on_scan_recorded(self, out: FrameOutput, generation: int | None = None) -> None:
+        if self._paused or (
+            generation is not None and generation != self.worker.presentation_generation
+        ):
+            return
+        if not self.cfg.assistant.enabled:
+            return
+        if generation is not None:
+            if not self._visible_scan or self._visible_scan[2] != generation:
+                return
+            rect, visible, _ = self._visible_scan
+            if visible.source_frame_id != out.source_frame_id:
+                return
+            out = visible
+            if self.capture.get_foreground_window_rect() != rect:
+                return
         self.assistant_window.record_scan(
-            out.tags,
-            out.region_summaries,
-            mode=self.cfg.game.mode,
-            elapsed_ms=out.elapsed_ms,
+            out.tags, out.region_summaries, elapsed_ms=out.elapsed_ms,
+            session=self.map_viewer.raid_session if self.cfg.maps.enabled else None,
+            frame_id=out.source_frame_id,
         )
 
     def _on_assistant_wishlist_changed(self, new_wishlist: list[str]) -> None:
         self.cfg.display.wishlist_items = list(new_wishlist)
+        self._on_goals_changed()
+
+    def _on_goals_changed(self) -> None:
         self.overlay.display_cfg = self.cfg.display
         self.pipeline.cfg = self.cfg
         self.worker.request_reset()
-        try:
-            saved = save_config(self.cfg, self._config_file)
-            self._config_mtime = saved.stat().st_mtime
-        except Exception as exc:
-            logger.warning("保存愿望单失败: %s", exc)
+        self.overlay.clear_tags()
+        self._update_targets()
+        self._save_preferences()
 
     def _on_map_viewer_dir_changed(self, new_dir: str) -> None:
         self.cfg.maps.maps_dir = new_dir
+        self._save_preferences()
+
+    def _on_map_read_only_changed(self, enabled: bool) -> None:
+        self.cfg.maps.read_only = enabled
+        self._save_preferences()
+
+    def _save_preferences(self) -> None:
         try:
             saved = save_config(self.cfg, self._config_file)
             self._config_mtime = saved.stat().st_mtime
         except Exception as exc:
-            logger.warning("保存自定义地图目录失败: %s", exc)
+            logger.warning("保存本地偏好失败: %s", exc)
+            self.tray.show_message("保存失败", "本次修改仅在当前运行期间有效，请检查配置文件写入权限。")
+
+    def _health_status(self) -> str:
+        records = self.db.all_items()
+        items = len(records)
+        known = {it.uid for it in records}
+        icons = len({uid for bucket in self.icon_index.buckets.values() for uid in bucket.uids if uid in known})
+        missing = missing_models(self._data_dir)
+        checks = self.db.last_synced_at()
+        quotes = sum(1 for it in records if it.flea_price)
+        icon_note = "已就绪" if icons == items and items else (
+            f"部分可用，尚缺 {items - icons:,} 项" if icons else "待修复，可先查文字"
+        )
+        changed = self.db.get_meta("last_changed_at:pve")
+        enabled = self.cfg.data.market_depth_enabled
+        lines = [
+            f"PvE   ·   物品 {items:,}   ·   图标 {icons:,}   ·   可用区间价 {quotes:,}",
+            "",
+            "基础资料    " + (self._source_note or ("已有缓存" if items else "待同步")),
+            "物品资料    " + (f"上次更新 {format_local_time(changed)}" if changed else "无更新记录")
+            + "    ·    " + (f"检查 {format_local_time(checks)}" if checks else "尚未检查") + "（本机时间）",
+            "任务与藏身处    " + ("已同步" if self.db.has_item_requirements() else "等待完整刷新"),
+            "挂单分布    " + ("按需获取" if enabled else "只使用有效缓存"),
+            "图标索引    " + icon_note,
+            "识别模型    " + (f"有 {len(missing)} 项缺失或未通过校验" if missing else "核心文件已校验"),
+        ]
+        if self._repair_note:
+            lines.extend(["", self._repair_note])
+        return "\n".join(lines)
+
+    def _repair(self, action: str) -> None:
+        if action == "prices":
+            self.trigger_background_price_sync(manual=True)
+            return
+        if action == "update":
+            self.trigger_hot_update()
+            return
+        if self._repair_process is not None or action not in ("icons", "models"):
+            return
+        args = ["--config", str(self._config_file), f"--{action}-only"]
+        if getattr(sys, "frozen", False):
+            program = Path(sys.executable).with_name("tkf-sync.exe")
+        else:
+            program = Path(sys.executable)
+            args = ["-m", "tkf_price.cli.sync", *args]
+        process = QProcess(self)
+        self._repair_process = process
+        title = "图标" if action == "icons" else "模型"
+        self._repair_note = f"{title}修复中，完成后会更新状态"
+        self._settings_dialog.refresh_health()
+
+        def done(success: bool, partial: bool = False) -> None:
+            if self._repair_process is not process:
+                return
+            self._repair_process = None
+            process.deleteLater()
+            if success or partial:
+                self._repair_note = (
+                    "图标已部分修复，仍有缺失，可稍后重试" if partial
+                    else f"{title}已修复" + ("，重启后加载识别模型" if action == "models" else "")
+                )
+                self._try_reload_icon_index()
+                if action == "icons":
+                    self.db.reload()
+            else:
+                self._repair_note = f"{title}修复未完成，请检查网络和数据目录后重试"
+            if self._settings_dialog is not None:
+                self._settings_dialog.refresh_health()
+            self.tray.show_message("本地检查", self._repair_note)
+
+        process.finished.connect(lambda code, status: done(
+            code == 0 and status == QProcess.ExitStatus.NormalExit,
+            action == "icons" and code == 4 and status == QProcess.ExitStatus.NormalExit,
+        ))
+        process.errorOccurred.connect(
+            lambda error: done(False) if error == QProcess.ProcessError.FailedToStart else None
+        )
+        process.start(str(program), args)
 
     def _on_open_settings(self) -> None:
         if self._settings_dialog is None:
@@ -1252,8 +1750,10 @@ class TarkovPriceApp(QObject):
                 cfg=self.cfg,
                 config_file=self._config_file,
                 on_saved=self._on_settings_saved,
+                map_viewer=self.map_viewer,
+                current_config=lambda: self.cfg, health=self._health_status, repair=self._repair,
             )
-        else:
+        elif not self._settings_dialog.isVisible():
             self._settings_dialog.load_from_config(self.cfg)
         self._settings_dialog.show()
         self._settings_dialog.raise_()
@@ -1267,15 +1767,18 @@ class TarkovPriceApp(QObject):
             pass
         self._apply_config(new_cfg, notify_title="设置已保存", notify_body="新配置已立即热生效，无需重启。")
 
-    def _backfill_item_requirements_bg(self, mode: str) -> None:
+    def _backfill_item_requirements_bg(self) -> None:
         if not self._sync_lock.acquire(blocking=False):
             return
         try:
-            reqs, ok = self.api.fetch_item_requirements(mode=mode)
-            if reqs:
-                self.db.save_item_requirements(reqs, mode=mode, mark_complete=ok)
+            reqs, ok = self.api.fetch_item_requirements()
+            if ok:
+                self.db.save_item_requirements(reqs, mark_complete=ok)
                 self.worker.request_reset()
-                logger.info("已静默补全 %s 任务/藏身处需求角标 (%d 种物品)", mode.upper(), len(reqs))
+                logger.info("已静默补全 PvE 任务/藏身处需求角标 (%d 种物品)", len(reqs))
+                self.sync_finished.emit("需求已补全")
+            else:
+                self.sync_finished.emit("需求待刷新")
         except Exception as exc:
             logger.warning("后台补全任务/藏身处需求表失败: %s", exc)
         finally:
@@ -1299,33 +1802,31 @@ class TarkovPriceApp(QObject):
                 return
             self._last_sync_attempt_ts = time.monotonic()
             try:
-                mode = self.cfg.game.mode
                 # 若旧库升级后尚无英文双语简称、武器配件兼容图谱或禁售弹药包拆包估价，忽略 ETag 触发一次完整同步自动补全
                 has_full_meta = (
                     self.db.has_bilingual_names()
                     and self.db.has_weapon_mod_graph()
-                    and self.db.has_unpacked_ammo_boxes(mode)
+                    and self.db.has_unpacked_ammo_boxes()
                 )
-                etag = self.db.last_etag(mode) if has_full_meta else None
+                etag = self.db.last_etag() if has_full_meta else None
                 payload = self.api.fetch_items(
-                    mode=mode,
                     lang=self.cfg.game.lang,
                     if_none_match=etag,
                 )
-                self.db.save_sync_payload(payload, mode=mode)
-                if payload.not_modified and not self.db.has_item_requirements(mode):
-                    reqs, reqs_ok = self.api.fetch_item_requirements(mode=mode)
+                self.db.save_sync_payload(payload)
+                if payload.not_modified and not self.db.has_item_requirements():
+                    reqs, reqs_ok = self.api.fetch_item_requirements()
                     if reqs:
-                        self.db.save_item_requirements(reqs, mode=mode, mark_complete=reqs_ok)
+                        self.db.save_item_requirements(reqs, mark_complete=reqs_ok)
                 if not payload.not_modified:
                     self.worker.request_reset()
-                    logger.info("后台物价刷新成功 (%s, %d 条)", mode.upper(), len(payload.items))
+                    logger.info("后台 PvE 物价刷新成功 (%d 条)", len(payload.items))
                     self.sync_finished.emit("已更新")
                 else:
                     # 即使远端返回 304，若外部脚本刚更新过本地 SQLite/图标索引，手动刷新也应重置缓存立刻生效
                     if manual:
                         self.worker.request_reset()
-                    self.sync_finished.emit("最新")
+                    self.sync_finished.emit("已检查 · 无变化" if self.db.has_item_requirements() else "需求待刷新")
             except Exception as exc:
                 logger.warning("后台物价刷新失败，继续使用本地缓存: %s", exc)
                 self.sync_finished.emit("离线缓存")
@@ -1340,6 +1841,13 @@ class TarkovPriceApp(QObject):
         self._try_hot_reload_config()
         if self._hot_reload_ticks % 6 == 0:
             self._try_reload_icon_index()
+            self._expire_quotes()
+
+    def _expire_quotes(self) -> None:
+        # 长时间驻留或离线跨过有效期时，不能继续沿用启动时的金额。
+        if self.db.refresh_market_age():
+            self.assistant_window.refresh_data(self._source_note)
+            self._on_quote_finished("", "")
 
     def _apply_config(
         self,
@@ -1348,7 +1856,6 @@ class TarkovPriceApp(QObject):
         notify_title: str = "配置热更新",
         notify_body: str = "检测到 config.yaml 修改，新设置已无需重启立即生效。",
     ) -> None:
-        old_mode = self.cfg.game.mode
         self.cfg = new_cfg
         self.overlay.display_cfg = new_cfg.display
         self.pipeline.cfg = new_cfg
@@ -1362,35 +1869,32 @@ class TarkovPriceApp(QObject):
         asst_hk = new_cfg.assistant.hotkey if new_cfg.assistant.enabled else ""
         if hasattr(self.capture, "set_hotkeys"):
             self.capture.set_hotkeys(scan_hk, new_cfg.vision.clear_hotkey, map_hk, asst_hk)
+        self.capture.window_title = new_cfg.game.window_title
         self.map_viewer.apply_config(new_cfg.maps)
         if not new_cfg.maps.enabled and self.map_viewer.isVisible():
             self.map_viewer.hide()
+        self.db.configure_pricing(
+            flea_deduct_fee=new_cfg.data.flea_deduct_fee,
+            intel_center_level=new_cfg.data.intel_center_level,
+        )
+        if getattr(self, "market", None) is not None:
+            self.market.configure(new_cfg.data.market_depth_enabled)
+            self._update_targets()
         self.assistant_window.apply_config(new_cfg)
         if not new_cfg.assistant.enabled and self.assistant_window.isVisible():
             self.assistant_window.hide()
         self.tray.sync_preferences(
-            mode=new_cfg.game.mode,
             trigger_mode=new_cfg.vision.trigger_mode,
             scan_hotkey=scan_hk,
             map_hotkey=map_hk,
             assistant_hotkey=asst_hk,
-        )
-        if new_cfg.game.mode != old_mode:
-            self.db.reload(new_cfg.game.mode)
-            if self.db.item_count == 0:
-                self.trigger_background_price_sync(manual=False)
-            elif not self.db.has_item_requirements(new_cfg.game.mode):
-                threading.Thread(
-                    target=self._backfill_item_requirements_bg,
-                    args=(new_cfg.game.mode,),
-                    daemon=True,
-                ).start()
-        self.db.configure_pricing(
-            flea_price_strategy=new_cfg.data.flea_price_strategy,
-            flea_deduct_fee=new_cfg.data.flea_deduct_fee,
-            intel_center_level=new_cfg.data.intel_center_level,
+            map_enabled=new_cfg.maps.enabled,
+            assistant_enabled=new_cfg.assistant.enabled,
         )
         self.worker.request_reset()
+        self._visible_scan = None
+        self.overlay.clear_tags()
+        self.overlay.set_status_banner("")
         self.overlay.update()
         self._update_tray_status(extra="配置已热重载")
         if notify_body:
@@ -1555,6 +2059,7 @@ class TarkovPriceApp(QObject):
             app.quit()
 
     def shutdown(self, *, quit_app: bool = True) -> None:
+        self.market.stop()
         self.refresh_timer.stop()
         self.hot_reload_timer.stop()
         self._banner_clear_timer.stop()
@@ -1609,7 +2114,7 @@ def _run_runtime_self_check() -> int:
     viewer = MapViewerWindow(cfg.maps)
     viewer.close()
     with tempfile.TemporaryDirectory(prefix="tkf_selfcheck_", ignore_cleanup_errors=True) as td:
-        tmp_db = PriceDatabase(Path(td) / "probe.db", mode=cfg.game.mode)
+        tmp_db = PriceDatabase(Path(td) / "probe.db")
         assistant = BattleAssistantWindow(cfg, tmp_db)
         assistant.close()
         conn = getattr(tmp_db, "_conn", None)
@@ -1645,7 +2150,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         parser = argparse.ArgumentParser(description="逃离塔科夫纯视觉物品价值悬浮窗")
         parser.add_argument("--config", default=None, help="自定义 config.yaml 路径")
-        parser.add_argument("--mode", choices=["pvp", "pve"], default=None, help="游戏模式")
+        parser.add_argument("--mode", choices=["pve"], help=argparse.SUPPRESS)
         parser.add_argument("--version", action="version", version=f"tkf-price {__version__}")
         parser.add_argument(
             "--self-check",
@@ -1668,8 +2173,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         cfg = load_config(args.config)
-        if args.mode:
-            cfg.game.mode = args.mode
+        if not getattr(sys, "frozen", False) and recover_source_update(
+            _runtime_app_dir(), cfg.data.resolved_data_dir(),
+        ):
+            _show_win_dialog("已恢复上次版本", "检测到上次更新中断，已保全原文件。请重新启动助手。", is_error=False)
+            return 0
 
         app = QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)

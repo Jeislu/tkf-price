@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from pathlib import Path
 
 from PIL import Image
@@ -19,6 +20,7 @@ from tkf_price.overlay.in_raid_map import (
     parse_tarkov_screenshot_coords,
 )
 from tkf_price.overlay.tactical_maps import (
+    POI_CACHE_VERSION,
     TACTICAL_MAPS,
     TacticalPoi,
     find_nearest_extract,
@@ -158,7 +160,7 @@ def test_qt_v090_tactical_2d_zero_calibration_svg_and_log_autoswitch(tmp_path: P
     assert customs_spec is not None
     Image.new("RGB", (1024, 640), (22, 34, 28)).save(cache_dir / "customs_main_z3.png")
     (cache_dir / "customs_main_z3.meta.json").write_text(
-        json.dumps({"crop_crs": list(customs_spec.crs_bounds()), "width": 1024, "height": 640}),
+        json.dumps({"crop_crs": list(customs_spec.crs_bounds()), "width": 1024, "height": 640, "complete": True}),
         encoding="utf-8",
     )
     (cache_dir / "streets-of-tarkov.svg").write_text(
@@ -171,10 +173,11 @@ def test_qt_v090_tactical_2d_zero_calibration_svg_and_log_autoswitch(tmp_path: P
     (cache_dir / "tactical_pois_zh.json").write_text(
         json.dumps(
             {
-                "saved_at": 9_999_999_999.0,
+                "version": POI_CACHE_VERSION,
+                "saved_at": time.time(),
                 "maps": {
                     "customs": [
-                        {"kind": "pmc_extract", "name": "ZB-1011", "x": 620.0, "y": 0.0, "z": -130.0, "faction": "pmc"},
+                        {"kind": "pmc_extract", "name": "ZB-1011", "x": 620.0, "y": 2.0, "z": -130.0, "faction": "pmc"},
                         {"kind": "switch", "name": "ZB-013 电源拉闸", "x": 352.0, "y": 2.6, "z": -40.8},
                     ],
                 },
@@ -214,6 +217,11 @@ def test_qt_v090_tactical_2d_zero_calibration_svg_and_log_autoswitch(tmp_path: P
     # 2. 无需任何手动校准，收到 PrtScr 坐标立刻落点、画视野扇形、并自动算出到 ZB-1011 距离
     coord = parse_tarkov_screenshot_coords("2026-12-13[12-00]_420.0, 2.0, -130.0_0.0, 0.0, 0.0, 1.0_15.0 (0).png")
     assert coord is not None
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write("application|Location: bigmap\napplication|GameStarted\n")
+    win._poll_eft_logs()
+    win._raid_role_combo.setCurrentIndex(win._raid_role_combo.findData("pmc"))
+    win._raid_exit_combo.setCurrentIndex(win._raid_exit_combo.findText("ZB-1011"))
     win.apply_screenshot_coord(coord)
     assert win._canvas._player_pos_uv is not None
     assert win._canvas._nearest_extract is not None
@@ -229,9 +237,9 @@ def test_qt_v090_tactical_2d_zero_calibration_svg_and_log_autoswitch(tmp_path: P
     # 4. EFT 官方日志追加新战局 -> 自动切图回海关！
     win._poll_eft_logs()  # prime
     with log_file.open("a", encoding="utf-8") as f:
-        f.write("info|Location: bigmap\n")
+        f.write("application|GameStopped\ninfo|Location: bigmap\napplication|GameStarted\n")
     win._poll_eft_logs()
-    assert win._current_category == "海关"
+    assert win._current_category == "海关" and win._log_watcher.raid_serial == 2
     assert "自动跟图" in win._auto_log_badge.text()
 
     # 5. 切回本地 3D 图模式测试 4 点透视校准持久化
@@ -245,6 +253,8 @@ def test_qt_v090_tactical_2d_zero_calibration_svg_and_log_autoswitch(tmp_path: P
         assert c is not None
         win.apply_screenshot_coord(c)
         win._on_calibration_canvas_click(u, v)
+    assert win._cal_preview is not None and img_3d.name not in win._calibrations
+    win._confirm_calibration()
     assert isinstance(win._calibrations.get(img_3d.name), MapHomographyCalibration)
     assert "校准完成" in win._canvas._banner_text
 

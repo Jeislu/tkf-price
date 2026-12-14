@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -125,6 +125,18 @@ class CellFrameCache:
         self._entries.clear()
 
     @staticmethod
+    def _cached_result(result: RecognitionResult, cell: GridCellBox) -> RecognitionResult:
+        return replace(
+            result,
+            cell=cell,
+            matched_via=(
+                result.matched_via
+                if result.is_low_confidence or result.matched_via == "hover_ocr" or result.matched_via.startswith("inspect_")
+                else "cache"
+            ),
+        )
+
+    @staticmethod
     def _is_same_stationary_item(
         entry: _CacheEntry,
         fp: np.ndarray,
@@ -239,15 +251,7 @@ class CellFrameCache:
             entry.mismatch_streak = 0
             entry.stable_frames += 1
             if entry.result is not None:
-                cached = RecognitionResult(
-                    cell=cell,
-                    item=entry.result.item,
-                    confidence=entry.result.confidence,
-                    is_low_confidence=entry.result.is_low_confidence,
-                    matched_via="cache" if entry.result.matched_via != "hover_ocr" else "hover_ocr",
-                    ocr_text=entry.result.ocr_text,
-                    stack_count=entry.result.stack_count,
-                )
+                cached = self._cached_result(entry.result, cell)
                 if stack_changed:
                     entry.corner_fp = cfp
                     return "refresh_stack", cached
@@ -263,19 +267,12 @@ class CellFrameCache:
         if (
             entry.result is not None
             and entry.result.item is not None
+            and not entry.result.is_low_confidence
             and not became_empty
             and entry.mismatch_streak < 1
         ):
             entry.mismatch_streak += 1
-            held = RecognitionResult(
-                cell=cell,
-                item=entry.result.item,
-                confidence=entry.result.confidence,
-                is_low_confidence=entry.result.is_low_confidence,
-                matched_via="cache" if entry.result.matched_via != "hover_ocr" else "hover_ocr",
-                ocr_text=entry.result.ocr_text,
-                stack_count=entry.result.stack_count,
-            )
+            held = self._cached_result(entry.result, cell)
             return "hit", held
 
         # 确认物品发生真实变化（拖走、替换、滚动或持续搜索转圈中）
@@ -309,7 +306,7 @@ class CellFrameCache:
                 continue
             res = entry.result
             cell = entry.last_cell
-            if res is None or res.item is None or cell is None:
+            if res is None or res.item is None or res.is_low_confidence or cell is None:
                 continue
             if (self._frame_seq - entry.last_seen_frame) > 2:
                 continue
@@ -341,17 +338,7 @@ class CellFrameCache:
             if is_same and not became_empty:
                 entry.last_seen_frame = self._frame_seq
                 entry.recovered_streak += 1
-                recovered.append(
-                    RecognitionResult(
-                        cell=cell,
-                        item=res.item,
-                        confidence=res.confidence,
-                        is_low_confidence=res.is_low_confidence,
-                        matched_via="cache" if res.matched_via != "hover_ocr" else "hover_ocr",
-                        ocr_text=res.ocr_text,
-                        stack_count=res.stack_count,
-                    )
-                )
+                recovered.append(self._cached_result(res, cell))
         return recovered
 
     def get_pending_visual(self, cell: GridCellBox) -> list | None:

@@ -15,6 +15,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 
 import cv2
@@ -710,8 +711,13 @@ class IconIndexBuilder:
         item: ItemRecord,
     ) -> tuple[str, bool]:
         dest = self.icons_dir / f"{item.uid}.webp"
-        if dest.exists() and dest.stat().st_size > 64:
-            return item.uid, True
+        if dest.is_file():
+            try:
+                with Image.open(dest) as icon:
+                    icon.verify()
+                return item.uid, True
+            except (OSError, ValueError, SyntaxError):
+                logger.debug("本地图标损坏，尝试补齐 %s", item.uid)
 
         urls = [u for u in (item.base_image_url, item.grid_image_url, item.icon_url) if u]
         async with sem:
@@ -719,8 +725,12 @@ class IconIndexBuilder:
                 for attempt in range(2):
                     try:
                         resp = await client.get(url)
-                        if resp.status_code == 200 and len(resp.content) > 64:
-                            dest.write_bytes(resp.content)
+                        if resp.status_code == 200 and resp.content:
+                            with Image.open(BytesIO(resp.content)) as icon:
+                                icon.load()
+                            tmp = dest.with_suffix(".webp.part")
+                            tmp.write_bytes(resp.content)
+                            tmp.replace(dest)
                             return item.uid, True
                         if resp.status_code in (429, 502, 503, 504):
                             await asyncio.sleep(1.5 * (attempt + 1))
@@ -818,6 +828,10 @@ class IconIndexBuilder:
             grouped[(cols, rows)].append(
                 (it.uid, a_l, p_l, w_ab, ab_n2, a_g, p_g, raw_l, raw_ab, raw_g, fg_st_pair)
             )
+
+        if not grouped:
+            logger.warning("没有有效图标，保留已有索引")
+            return IconIndex({}), {}
 
         save_dict: dict[str, np.ndarray] = {}
         manifest_buckets: dict[str, dict] = {}

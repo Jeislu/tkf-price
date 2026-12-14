@@ -1,7 +1,10 @@
-"""SQLite 物价库持久化、PvP/PvE 隔离与中文模糊匹配测试。"""
+"""SQLite 物价库持久化、旧分区兼容与中文模糊匹配测试。"""
 
+import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
+from tkf_price.data.market_depth import MarketQuote
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.tarkov_api import SyncPayload
 from tkf_price.models import ItemRecord, PriceSource
@@ -17,7 +20,7 @@ def _sample_items(price_mult: int = 1) -> list[ItemRecord]:
             width=2,
             height=1,
             flea_price=420_000 * price_mult,
-            trader_price_rub=124_000,
+            trader_price_rub=420_000 * price_mult,
             best_price=420_000 * price_mult,
             best_source=PriceSource.FLEA,
         ),
@@ -48,38 +51,59 @@ def _sample_items(price_mult: int = 1) -> list[ItemRecord]:
     ]
 
 
-def test_db_persistence_and_mode_switch(tmp_path: Path) -> None:
-    db = PriceDatabase(tmp_path / "prices.db", mode="pvp")
+def test_db_pve_refresh_preserves_other_partitions(tmp_path: Path) -> None:
+    db_path = tmp_path / "prices.db"
+    db = PriceDatabase(db_path)
     db.save_sync_payload(
         SyncPayload(
             items=_sample_items(1),
-            source_endpoint="rest_v1",
+            source_endpoint="fixture",
             usd_to_rub=122.0,
             eur_to_rub=132.0,
             synced_at="2026-12-01T00:00:00Z",
-        ),
-        mode="pvp",
+            etag="old",
+            item_requirements={"gpu": (1, 4, 0, 0)},
+            requirements_synced=True,
+        )
     )
+    # 模拟仅有旧分区的数据库。同一 UID 的旧价格与需求不能填补空的 PvE 库。
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE items SET mode = 'legacy'")
+        conn.execute("UPDATE item_requirements SET mode = 'legacy'")
+        conn.execute("UPDATE meta SET key = replace(key, ':pve', ':legacy')")
+    db = PriceDatabase(db_path)
+    assert db.item_count == 0 and db.get("gpu") is None
+    assert db.last_etag() is None and not db.has_item_requirements()
+
     db.save_sync_payload(
         SyncPayload(
             items=_sample_items(2),
-            source_endpoint="rest_v1",
+            source_endpoint="json_cdn:pve",
             usd_to_rub=122.0,
             eur_to_rub=132.0,
-            synced_at="2026-12-01T00:00:00Z",
-        ),
-        mode="pve",
+            synced_at="2026-12-01T00:10:00Z",
+            etag="current",
+        )
     )
-
-    assert db.item_count == 3
-    assert db.get("gpu").best_price == 420_000
-
-    db.reload("pve")
-    assert db.get("gpu").best_price == 840_000
+    db.save_item_requirements({"gpu": (1, 2, 0, 0)})
+    db.update_dimensions({"gpu": (3, 1)})
+    current = PriceDatabase(db_path)
+    assert current.item_count == 3
+    assert current.get("gpu").best_price == 840_000
+    assert current.get("gpu").width == 3 and current.get("gpu").quest_total_count == 2
+    assert current.last_etag() == "current" and current.has_item_requirements()
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT best_price, width FROM items WHERE uid = 'gpu' AND mode = 'legacy'"
+        ).fetchone() == (420_000, 2)
+        assert conn.execute(
+            "SELECT quest_total_count FROM item_requirements WHERE uid = 'gpu' AND mode = 'legacy'"
+        ).fetchone() == (4,)
+        assert conn.execute("SELECT value FROM meta WHERE key = 'etag:legacy'").fetchone() == ("old",)
 
 
 def test_db_chinese_fuzzy_matching(tmp_path: Path) -> None:
-    db = PriceDatabase(tmp_path / "prices.db", mode="pvp")
+    db = PriceDatabase(tmp_path / "prices.db")
     db.save_sync_payload(
         SyncPayload(
             items=_sample_items(1),
@@ -88,7 +112,6 @@ def test_db_chinese_fuzzy_matching(tmp_path: Path) -> None:
             eur_to_rub=132.0,
             synced_at="2026-12-01T00:00:00Z",
         ),
-        mode="pvp",
     )
 
     # Tooltip OCR 轻微识别误差也能精确命中完整中文名
@@ -104,7 +127,7 @@ def test_db_chinese_fuzzy_matching(tmp_path: Path) -> None:
 def test_db_etag_and_cache_freshness(tmp_path: Path) -> None:
     from datetime import UTC, datetime
 
-    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    db = PriceDatabase(tmp_path / "prices.db")
     assert db.is_cache_fresh(30) is False
 
     now_iso = datetime.now(UTC).isoformat()
@@ -117,9 +140,8 @@ def test_db_etag_and_cache_freshness(tmp_path: Path) -> None:
             synced_at=now_iso,
             etag='W/"abc123"',
         ),
-        mode="pve",
     )
-    assert db.last_etag("pve") == 'W/"abc123"'
+    assert db.last_etag() == 'W/"abc123"'
     assert db.is_cache_fresh(30) is True
 
     # 304 Not Modified 不应清空已有物品与 ETag
@@ -133,15 +155,14 @@ def test_db_etag_and_cache_freshness(tmp_path: Path) -> None:
             etag='W/"abc123"',
             not_modified=True,
         ),
-        mode="pve",
     )
     assert count == 3
     assert db.item_count == 3
-    assert db.last_etag("pve") == 'W/"abc123"'
+    assert db.last_etag() == 'W/"abc123"'
 
 
 def test_db_single_char_short_name_no_poison(tmp_path: Path) -> None:
-    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    db = PriceDatabase(tmp_path / "prices.db")
     items = [
         ItemRecord(uid="pm_p", name="9x18毫米 PM P", short_name="P", width=1, height=1, best_price=5, best_source=PriceSource.TRADER),
         ItemRecord(uid="ammo_t", name="5.45x39毫米 T", short_name="T", width=1, height=1, best_price=40, best_source=PriceSource.TRADER),
@@ -149,7 +170,6 @@ def test_db_single_char_short_name_no_poison(tmp_path: Path) -> None:
     ]
     db.save_sync_payload(
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
-        mode="pve",
     )
     # 任意含 'p'/'t' 字母的无关长词绝不能因 WRatio 子串加分命中单字简称 "P"/"T"
     for bad_query in ("Humpback", "Compass", "CPUI", "6IFAP", "9 BZT gzh", "Tetriz"):
@@ -162,7 +182,7 @@ def test_db_single_char_short_name_no_poison(tmp_path: Path) -> None:
 
 
 def test_db_short_query_no_wratio_substring_poison_and_canonical_tiebreak(tmp_path: Path) -> None:
-    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    db = PriceDatabase(tmp_path / "prices.db")
     items = [
         ItemRecord(uid="stm", name="联盟-TM AR-15 缓冲管", short_name="STM缓冲管", width=1, height=1, best_price=777_776, best_source=PriceSource.FLEA),
         ItemRecord(uid="bt_ammo", name="5.45x39毫米 BT", short_name="BT", width=1, height=1, best_price=243, best_source=PriceSource.TRADER),
@@ -172,7 +192,6 @@ def test_db_short_query_no_wratio_substring_poison_and_canonical_tiebreak(tmp_pa
     ]
     db.save_sync_payload(
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
-        mode="pve",
     )
     # 3~4 字符简称不得因 WRatio 子串匹配命中高价伪项（CST -> STM缓冲管 77.8万）
     cst_hits = db.match_short_name("CST", candidate_uids=["stm"], min_score=60.0)
@@ -188,7 +207,7 @@ def test_db_short_query_no_wratio_substring_poison_and_canonical_tiebreak(tmp_pa
 def test_db_304_reloads_external_sync_updates(tmp_path: Path) -> None:
     """回归测试 P1-3：外部 tkf-sync.exe 写入新物价后，运行中的实例收到 HTTP 304 仍须从磁盘热重载新价格。"""
     db_path = tmp_path / "prices.db"
-    live_db = PriceDatabase(db_path, mode="pve")
+    live_db = PriceDatabase(db_path)
     live_db.save_sync_payload(
         SyncPayload(
             items=_sample_items(1),
@@ -198,12 +217,11 @@ def test_db_304_reloads_external_sync_updates(tmp_path: Path) -> None:
             synced_at="2026-12-01T00:00:00Z",
             etag='W/"v1"',
         ),
-        mode="pve",
     )
     assert live_db.get("gpu").best_price == 420_000
 
     # 模拟独立进程 tkf-sync.exe 写入更新后的价格与新 ETag
-    ext_db = PriceDatabase(db_path, mode="pve")
+    ext_db = PriceDatabase(db_path)
     ext_db.save_sync_payload(
         SyncPayload(
             items=_sample_items(2),
@@ -213,7 +231,6 @@ def test_db_304_reloads_external_sync_updates(tmp_path: Path) -> None:
             synced_at="2026-12-01T01:00:00Z",
             etag='W/"v2"',
         ),
-        mode="pve",
     )
 
     # 运行中实例读到新 ETag 后远端返回 304 -> 必须 reload 让内存立刻拿到 840,000
@@ -227,14 +244,13 @@ def test_db_304_reloads_external_sync_updates(tmp_path: Path) -> None:
             etag='W/"v2"',
             not_modified=True,
         ),
-        mode="pve",
     )
     assert live_db.get("gpu").best_price == 840_000
 
 
 def test_db_bilingual_en_and_right_truncation_prefix(tmp_path: Path) -> None:
     """回归测试 方案 B：中英双语简称索引与塔科夫格子右边缘截断前缀匹配。"""
-    db = PriceDatabase(tmp_path / "bilingual.db", mode="pve")
+    db = PriceDatabase(tmp_path / "bilingual.db")
     items = [
         ItemRecord(
             uid="compass",
@@ -272,7 +288,6 @@ def test_db_bilingual_en_and_right_truncation_prefix(tmp_path: Path) -> None:
     ]
     db.save_sync_payload(
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
-        mode="pve",
     )
 
     assert db.has_bilingual_names() is True
@@ -290,7 +305,7 @@ def test_db_bilingual_en_and_right_truncation_prefix(tmp_path: Path) -> None:
 
 def test_db_pass4_no_prefix_or_fn_poisoning(tmp_path: Path) -> None:
     """回归测试 Pass-4 P0-3：短残字前缀（Blac/glock17/BL）绝不能跨界污染高价钥匙卡、改枪或血液样本。"""
-    db = PriceDatabase(tmp_path / "no_poison.db", mode="pve")
+    db = PriceDatabase(tmp_path / "no_poison.db")
     items = [
         ItemRecord(
             uid="black_card",
@@ -339,7 +354,6 @@ def test_db_pass4_no_prefix_or_fn_poisoning(tmp_path: Path) -> None:
     ]
     db.save_sync_payload(
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
-        mode="pve",
     )
 
     # 1) "Blac" (4 chars) 绝不能因前缀匹配以高分命中 579万 Black 钥匙卡
@@ -356,17 +370,16 @@ def test_db_pass4_no_prefix_or_fn_poisoning(tmp_path: Path) -> None:
     assert not any(it.uid == "glock_viper" for it, _ in g_hits), f"GLOCK17 poisoned Viper: {g_hits}"
 
     # 4) 验证无英文名的旧库能被 has_bilingual_names() 检出以触发一次性 304 绕过自愈
-    legacy_db = PriceDatabase(tmp_path / "legacy.db", mode="pve")
+    legacy_db = PriceDatabase(tmp_path / "legacy.db")
     legacy_db.save_sync_payload(
         SyncPayload(items=_sample_items(1), source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
-        mode="pve",
     )
     assert legacy_db.has_bilingual_names() is False
 
 
 def test_db_ocr_confusable_exact_match_rescues_small_font_typos(tmp_path: Path) -> None:
     """回归测试：6845->6B45 / LSAWM->L5AWM / NaCi->NaCl / 28-1013->ZB-1013 等形近字符以 95.0 (<96) 精准召回。"""
-    db = PriceDatabase(tmp_path / "confusable.db", mode="pve")
+    db = PriceDatabase(tmp_path / "confusable.db")
     items = [
         ItemRecord(uid="armor_6b45", name="6B45 防弹衣", short_name="6B45", en_short_name="6B45", width=3, height=4, best_price=108_000, best_source=PriceSource.FLEA),
         ItemRecord(uid="key_zb1013", name="ZB-1013 钥匙", short_name="ZB-1013", en_short_name="ZB-1013", width=1, height=1, best_price=32_000, best_source=PriceSource.FLEA),
@@ -375,7 +388,6 @@ def test_db_ocr_confusable_exact_match_rescues_small_font_typos(tmp_path: Path) 
     ]
     db.save_sync_payload(
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-01"),
-        mode="pve",
     )
     uids = [it.uid for it in items]
     for typo, expected_uid in [
@@ -430,7 +442,7 @@ def test_weapon_mod_graph_extraction_and_db_persistence(tmp_path: Path) -> None:
     assert "mod_illegal" not in legal_ak
     assert set(default_ak) == {"mod_brake_stock", "mod_hg"}
 
-    db = PriceDatabase(tmp_path / "graph.db", mode="pve")
+    db = PriceDatabase(tmp_path / "graph.db")
     assert db.has_weapon_mod_graph() is False
     items = [
         ItemRecord(
@@ -453,7 +465,6 @@ def test_weapon_mod_graph_extraction_and_db_persistence(tmp_path: Path) -> None:
             synced_at="2026-12-03T00:00:00Z",
             weapon_legal_mods=graph,
         ),
-        mode="pve",
     )
     assert db.has_weapon_mod_graph() is True
     assert db.legal_mods_for_weapon("gun_ak") == frozenset({"mod_hg", "mod_brake_stock", "mod_grip_nested"})
@@ -466,7 +477,7 @@ def test_weapon_mod_graph_extraction_and_db_persistence(tmp_path: Path) -> None:
 
 def test_db_left_truncated_cjk_short_name_beats_generic_fullname_substring(tmp_path: Path) -> None:
     """P0 回归测试：左截断 2 字中文简称 '匙卡' 必须锁定简称 '钥匙卡'(白卡 9.5万)，绝不因全名更短误劫持 '实验室钥匙卡·绿'(绿卡 90万)。"""
-    db = PriceDatabase(tmp_path / "keycards.db", mode="pve")
+    db = PriceDatabase(tmp_path / "keycards.db")
     items = [
         ItemRecord(
             uid="labs_white",
@@ -489,7 +500,6 @@ def test_db_left_truncated_cjk_short_name_beats_generic_fullname_substring(tmp_p
     ]
     db.save_sync_payload(
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-03"),
-        mode="pve",
     )
     hits = db.match_short_name("匙卡", candidate_uids=["labs_white", "labs_green"], limit=2, min_score=60.0)
     assert hits and hits[0][0].uid == "labs_white"
@@ -551,11 +561,11 @@ def test_noflea_ammobox_unpacked_valuation_and_net_fee_reload(tmp_path: Path) ->
     assert by_id["box_bs_120"].best_price == 120 * 586
     assert by_id["box_bs_120"].trader_price_rub == 120 * 586
     assert by_id["box_bs_120"].best_source == PriceSource.TRADER
-    assert by_id["borderline_item"].best_price == 10_000
-    assert by_id["borderline_item"].best_source == PriceSource.FLEA
+    assert by_id["borderline_item"].best_price == 9_500
+    assert by_id["borderline_item"].best_source == PriceSource.TRADER
 
-    db = PriceDatabase(tmp_path / "ammobox.db", mode="pve")
-    assert db.has_unpacked_ammo_boxes("pve") is False
+    db = PriceDatabase(tmp_path / "ammobox.db")
+    assert db.has_unpacked_ammo_boxes() is False
     db.save_sync_payload(
         SyncPayload(
             items=recs,
@@ -565,15 +575,16 @@ def test_noflea_ammobox_unpacked_valuation_and_net_fee_reload(tmp_path: Path) ->
             synced_at="2026-12-03T00:00:00Z",
             ammo_box_unpacked=True,
         ),
-        mode="pve",
     )
-    assert db.has_unpacked_ammo_boxes("pve") is True
+    assert db.has_unpacked_ammo_boxes() is True
     assert db.get("box_bs_120").best_price == 70_320
 
-    # 在线切换 flea_deduct_fee=True，立即重载并把扣费倒挂项翻为商人价
+    now = datetime.now(UTC).isoformat()
+    db.save_market_quotes([MarketQuote("borderline_item", 40, 10_000, "band", now, now)])
+    assert db.get("borderline_item").best_price == 10_000
     assert db.configure_pricing(flea_deduct_fee=True, intel_center_level=0) is True
-    assert db.get("borderline_item").best_price == 9_500
-    assert db.get("borderline_item").best_source == PriceSource.TRADER
+    assert db.get("borderline_item").best_price == 9_400
+    assert db.get("borderline_item").best_source == PriceSource.FLEA
     assert db.configure_pricing(intel_center_level=3) is True
     assert db.get("borderline_item").best_price == 9_580
     assert db.get("borderline_item").best_source == PriceSource.FLEA
@@ -581,7 +592,7 @@ def test_noflea_ammobox_unpacked_valuation_and_net_fee_reload(tmp_path: Path) ->
 
 def test_match_short_name_bucket_and_dynamic_pool_cache_equivalence(tmp_path: Path) -> None:
     """Step 4B-1 回归：整桶全分数缓存与单 query UID 分数缓存对任意动态子集/阈值/limit 100% 行为等价。"""
-    db = PriceDatabase(tmp_path / "cache_eq.db", mode="pve")
+    db = PriceDatabase(tmp_path / "cache_eq.db")
     items = [
         ItemRecord(uid="k306", name="疗养院东楼306钥匙", short_name="东306", en_short_name="E306", width=1, height=1, best_price=42_000, best_source=PriceSource.FLEA),
         ItemRecord(uid="k308", name="疗养院东楼308钥匙", short_name="东308", en_short_name="E308", width=1, height=1, best_price=95_000, best_source=PriceSource.FLEA),
@@ -591,7 +602,6 @@ def test_match_short_name_bucket_and_dynamic_pool_cache_equivalence(tmp_path: Pa
     ]
     db.save_sync_payload(
         SyncPayload(items=items, source_endpoint="test", usd_to_rub=150.0, eur_to_rub=165.0, synced_at="2026-12-03"),
-        mode="pve",
     )
     dim11 = db.dim_candidate_uids(1, 1)
 

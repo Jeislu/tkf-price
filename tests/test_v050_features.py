@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from tkf_price.config import AppConfig, DisplayConfig, MapConfig, load_config, save_config
@@ -219,7 +220,7 @@ def test_parse_item_requirements_tasks_and_hideout() -> None:
 
 def test_price_db_item_requirements_persistence_and_badges(tmp_path: Path) -> None:
     """SQLite 任务/藏身处需求表按模式持久化、旧库独立补全与角标开关控制。"""
-    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    db = PriceDatabase(tmp_path / "prices.db")
     items = [
         ItemRecord(uid="ledx", name="LEDX", short_name="LEDX", best_price=600_000, best_source=PriceSource.FLEA),
         ItemRecord(uid="gpu", name="显卡", short_name="显卡", best_price=400_000, best_source=PriceSource.FLEA),
@@ -233,9 +234,8 @@ def test_price_db_item_requirements_persistence_and_badges(tmp_path: Path) -> No
             eur_to_rub=165.0,
             synced_at="2026-12-11T00:00:00Z",
         ),
-        mode="pve",
     )
-    assert db.has_item_requirements("pve") is False
+    assert db.has_item_requirements() is False
 
     # 模拟旧库零重拉物价独立补全需求表
     saved_n = db.save_item_requirements(
@@ -244,11 +244,9 @@ def test_price_db_item_requirements_persistence_and_badges(tmp_path: Path) -> No
             "gpu": (0, 30, 0, 0),
             "bolts": (0, 0, 0, 63),
         },
-        mode="pve",
     )
     assert saved_n == 3
-    assert db.has_item_requirements("pve") is True
-    assert db.has_item_requirements("pvp") is False
+    assert db.has_item_requirements() is True
 
     ledx = db.get("ledx")
     gpu = db.get("gpu")
@@ -359,7 +357,7 @@ def test_map_viewer_window_offscreen_smoke_and_state(tmp_path: Path) -> None:
         Image.new("RGB", (320, 200), color=col).save(p)
 
     state_file = tmp_path / "ui_state.json"
-    cfg = MapConfig(enabled=True, hotkey="F4", maps_dir=str(maps_dir), opacity=0.88)
+    cfg = MapConfig(prefer_tactical_2d=False, auto_switch_from_logs=False, enabled=True, hotkey="F4", maps_dir=str(maps_dir), opacity=0.88)
     win = MapViewerWindow(cfg, state_file=state_file)
     try:
         assert len(win._categories) == 2
@@ -388,7 +386,6 @@ def test_config_save_load_and_settings_dialog_roundtrip(tmp_path: Path) -> None:
 
     cfg_path = tmp_path / "config.yaml"
     init_cfg = AppConfig()
-    init_cfg.game.mode = "pvp"
     init_cfg.display.price_display_mode = "per_slot"
     init_cfg.display.tier_by_per_slot = True
     init_cfg.display.show_region_totals = False
@@ -399,7 +396,7 @@ def test_config_save_load_and_settings_dialog_roundtrip(tmp_path: Path) -> None:
     save_config(init_cfg, cfg_path)
 
     reloaded = load_config(cfg_path)
-    assert reloaded.game.mode == "pvp"
+    assert not hasattr(reloaded.game, "mode")
     assert reloaded.display.price_display_mode == "per_slot"
     assert reloaded.display.tier_by_per_slot is True
     assert reloaded.display.show_region_totals is False
@@ -452,7 +449,7 @@ def test_config_save_load_and_settings_dialog_roundtrip(tmp_path: Path) -> None:
 def test_windows_capture_map_hotkey_registration() -> None:
     """Windows 截屏后端正确注册与热切换地图快捷键（F4 -> F5 -> 禁用）。"""
     if sys.platform != "win32":
-        return
+        pytest.skip("仅限 Windows 截屏后端")
     from tkf_price.capture.win_capture import VK_MAP, WindowsCaptureBackend
 
     cap = WindowsCaptureBackend(manual_hotkey="F2", clear_hotkey="F3", map_hotkey="F4")

@@ -41,28 +41,15 @@ def test_classify_tier_rpg_colors() -> None:
 
 
 def test_compute_best_price_flea_vs_trader() -> None:
-    # 跳蚤高于商人 -> 跳蚤
-    assert compute_best_price(180_000, 170_000, 90_000, "avg24h") == (
-        180_000,
-        180_000,
-        PriceSource.FLEA,
+    assert compute_best_price(180_000, 90_000, last_offer_count=20) == (
+        180_000, 180_000, PriceSource.FLEA,
     )
-    # 商人高于跳蚤 -> 商人
-    assert compute_best_price(35_000, 32_000, 42_000, "avg24h") == (
-        35_000,
-        42_000,
-        PriceSource.TRADER,
+    # 主价始终遵循同一统计口径，商人回收更高时保留单独对比。
+    assert compute_best_price(35_000, 42_000, last_offer_count=40) == (
+        35_000, 35_000, PriceSource.FLEA,
     )
-    # 跳蚤禁售 -> 商人
-    assert compute_best_price(0, 0, 493_000, "avg24h") == (0, 493_000, PriceSource.TRADER)
-    # 两者均无价 -> NONE
-    assert compute_best_price(None, None, None) == (0, 0, PriceSource.NONE)
-    # 优先实时最低价策略
-    assert compute_best_price(180_000, 120_000, 90_000, "last_low") == (
-        120_000,
-        120_000,
-        PriceSource.FLEA,
-    )
+    assert compute_best_price(0, 493_000) == (0, 493_000, PriceSource.TRADER)
+    assert compute_best_price(0, 0) == (0, 0, PriceSource.NONE)
 
 
 def test_build_overlay_tag_badges_and_low_confidence() -> None:
@@ -155,14 +142,11 @@ def test_build_overlay_tag_stack_unit_price_bottom_left() -> None:
     assert tag.stack_count == 60
 
 
-def test_pricing_spike_guard_and_question_mark_flags() -> None:
-    # 跳蚤挂单操纵防护：avg24h > 3.5 * last_low 自动回落 last_low
-    flea, best, src = compute_best_price(106_000, 2_060, 1_500, "avg24h")
-    assert (flea, best, src) == (2_060, 2_060, PriceSource.FLEA)
-
-    # 反向操纵防护：last_low 模式下 last_low > 2.5 * avg24h 自动回落 avg24h
-    flea2, best2, src2 = compute_best_price(50_000, 300_000, 10_000, "last_low")
-    assert (flea2, best2, src2) == (50_000, 50_000, PriceSource.FLEA)
+def test_pricing_depth_guard_and_question_mark_flags() -> None:
+    assert compute_best_price(106_000, 1_500, last_offer_count=19) == (
+        0, 1_500, PriceSource.TRADER,
+    )
+    assert compute_best_price(300_000, 0, last_offer_count=-1) == (0, 0, PriceSource.NONE)
 
     cell = GridCellBox(x=100, y=200, w=63, h=63, cols=1, rows=1)
     item = ItemRecord(
@@ -313,99 +297,30 @@ def test_weapon_base_price_greater_than_prefix() -> None:
     assert tag_flare.is_weapon_base_estimate is False
 
 
-def test_compute_best_price_low_liquidity_mod_guard() -> None:
-    """Tier S-3 回归：1-2 单 PvE 孤单天价垃圾配件自动回退商人价，高基价/多单稀有件不受误伤。"""
-    # 1) 1 单挂 30,000₽ 的 360₽ AK-74 木制护木 -> 拦截虚标，回退商人 360₽
-    flea, best, src = compute_best_price(
-        flea_avg24h=30_000,
-        flea_last_low=30_000,
-        trader_price_rub=360,
-        base_price=801,
-        last_offer_count=1,
-        is_mod=True,
-    )
-    assert flea == 30_000
-    assert best == 360
-    assert src == PriceSource.TRADER
-
-    # 2) 正常高流动性配件（offers=12）或高底价昂贵镜子（base=25,000）绝不拦截
-    _, best_liq, src_liq = compute_best_price(
-        flea_avg24h=45_000,
-        flea_last_low=42_000,
-        trader_price_rub=1_200,
-        base_price=2_000,
-        last_offer_count=12,
-        is_mod=True,
-    )
-    assert best_liq == 45_000 and src_liq == PriceSource.FLEA
-
-    _, best_rare, src_rare = compute_best_price(
-        flea_avg24h=180_000,
-        flea_last_low=175_000,
-        trader_price_rub=8_000,
-        base_price=15_000,
-        last_offer_count=1,
-        is_mod=True,
-    )
-    assert best_rare == 180_000 and src_rare == PriceSource.FLEA
-
-    # 3) 真实高底价稀缺神秘钥匙（如 RB-PKPM base=250,000, offers=1, 300万手续费远低于售价）绝不拦截
-    _, best_key, src_key = compute_best_price(
-        flea_avg24h=3_000_000,
-        flea_last_low=2_900_000,
-        trader_price_rub=127_500,
-        base_price=250_000,
-        last_offer_count=1,
-        is_mod=False,
-    )
-    assert best_key == 3_000_000 and src_key == PriceSource.FLEA
+def test_compute_best_price_low_liquidity_guard() -> None:
+    # 几笔低价或极端高价都只显示商人，稀缺提醒另行测试。
+    for band, trader, base, count in [
+        (30_000, 360, 801, 1),
+        (45_000, 1_200, 2_000, 12),
+        (180_000, 8_000, 15_000, 1),
+        (3_000_000, 127_500, 250_000, 1),
+        (529_444, 750, 1_500, 1),
+        (70_999_999, 336_600, 660_000, 2),
+        (17_238_955, 127_500, 250_000, 1),
+    ]:
+        assert compute_best_price(band, trader, base_price=base, last_offer_count=count) == (
+            0, trader, PriceSource.TRADER,
+        )
 
 
 def test_compute_best_price_universal_pve_impossible_fee_spike_guard() -> None:
-    """v0.4.1 回归：全品类 PvE 亏税孤单天价虚标护栏，拦截假大红同时 100% 保护真实高价钥匙卡。"""
-    # 1) Team Wendy EXFIL 盔罩：base=1,500, trader=750, 1 单标 529,444₽ (光手续费 714,478₽ > 售价!) -> 必须回退商人 750₽
-    _, best_exfil, src_exfil = compute_best_price(
-        flea_avg24h=529_444,
-        flea_last_low=888_888,
-        trader_price_rub=750,
-        base_price=1_500,
-        last_offer_count=1,
-        is_mod=False,
+    # 足量时仍须识别手续费会吃光售价的异常分布。
+    assert compute_best_price(529_444, 750, base_price=1_500, last_offer_count=20) == (
+        0, 750, PriceSource.TRADER,
     )
-    assert best_exfil == 750 and src_exfil == PriceSource.TRADER
-
-    # 2) C-3 舱室钥匙卡：base=660,000, trader=336,600, 2 单标 7100 万 (手续费 4197 万占 59%) -> 回退商人 336,600₽
-    _, best_c3, src_c3 = compute_best_price(
-        flea_avg24h=70_999_999,
-        flea_last_low=55_555_555,
-        trader_price_rub=336_600,
-        base_price=660_000,
-        last_offer_count=2,
-        is_mod=False,
+    assert compute_best_price(493_333, 357_000, base_price=700_000, last_offer_count=56) == (
+        493_333, 493_333, PriceSource.FLEA,
     )
-    assert best_c3 == 336_600 and src_c3 == PriceSource.TRADER
-
-    # 3) 真实空白 RFID 钥匙卡：base=700,000, trader=357,000, 56 单均价 493,333₽ (手续费仅 37,160₽) -> 完整保留跳蚤价
-    _, best_rfid, src_rfid = compute_best_price(
-        flea_avg24h=493_333,
-        flea_last_low=495_000,
-        trader_price_rub=357_000,
-        base_price=700_000,
-        last_offer_count=56,
-        is_mod=False,
-    )
-    assert best_rfid == 493_333 and src_rfid == PriceSource.FLEA
-
-    # 4) 真实 RB-PKPM 符号钥匙：base=250,000, trader=127,500, 1 单 1723 万 (手续费占比 44% < 55%) -> 保留跳蚤价
-    _, best_pkpm, src_pkpm = compute_best_price(
-        flea_avg24h=17_238_955,
-        flea_last_low=12_500_000,
-        trader_price_rub=127_500,
-        base_price=250_000,
-        last_offer_count=1,
-        is_mod=False,
-    )
-    assert best_pkpm == 17_238_955 and src_pkpm == PriceSource.FLEA
 
 
 def test_build_overlay_tag_unsellable_inspect_item() -> None:
@@ -460,19 +375,19 @@ def test_estimate_flea_fee_and_optional_net_price_deduction() -> None:
 
     # 1) 默认 deduct_fee=False 维持毛价：跳蚤 10,000 > 商人 9,500 -> 市
     flea_g, best_g, src_g = compute_best_price(
-        10_000, 10_000, 9_500, base_price=10_000, deduct_fee=False
+        10_000, 9_500, last_offer_count=20, base_price=10_000, deduct_fee=False
     )
     assert (flea_g, best_g, src_g) == (10_000, 10_000, PriceSource.FLEA)
 
-    # 2) 开启 deduct_fee=True（无情报中心 3 级）：净价 9,400 < 商人 9,500 -> 自动切为商 9,500
+    # 2) 开启 deduct_fee=True（无情报中心 3 级）：展示净价 9,400，同时在详情保留回收价
     flea_n0, best_n0, src_n0 = compute_best_price(
-        10_000, 10_000, 9_500, base_price=10_000, deduct_fee=True, intel_center_level=0
+        10_000, 9_500, last_offer_count=20, base_price=10_000, deduct_fee=True, intel_center_level=0
     )
-    assert (flea_n0, best_n0, src_n0) == (10_000, 9_500, PriceSource.TRADER)
+    assert (flea_n0, best_n0, src_n0) == (10_000, 9_400, PriceSource.FLEA)
 
     # 3) 情报中心 3 级减免 30% 手续费：净价 9,580 > 商人 9,500 -> 保持市并输出净价 9,580
     flea_n3, best_n3, src_n3 = compute_best_price(
-        10_000, 10_000, 9_500, base_price=10_000, deduct_fee=True, intel_center_level=3
+        10_000, 9_500, last_offer_count=20, base_price=10_000, deduct_fee=True, intel_center_level=3
     )
     assert (flea_n3, best_n3, src_n3) == (10_000, 9_580, PriceSource.FLEA)
 

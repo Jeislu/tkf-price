@@ -3,7 +3,7 @@
 特性：
 1. 覆盖 40+ 把主流突击步枪 / 精确射手步枪 (DMR) / 冲锋枪 / 栓动狙击 / 霰弹枪 / 轻机枪；
 2. 每把武器提供实战评级（T0–T3）、口径与推荐穿甲弹药、核心优缺点及 1–2 套改枪方案（满改毕业 / 高性价比）；
-3. 支持与本地 `PriceDatabase` 实时联动，自动解析底枪与每个推荐配件的当前 PvE / PvP 市场价并估算整套改枪成本；
+3. 支持与本地 `PriceDatabase` 实时联动，自动解析底枪与每个推荐配件的当前 PvE 市场价并估算整套改枪成本；
 4. 与 `F5` 战局助手窗与 `F2` 武器检视卡片无缝联动，支持一键将改枪方案中的高价值配件批量加入愿望单（金框 ★）。
 """
 
@@ -55,7 +55,7 @@ class WeaponTierProfile:
 
 @dataclass(slots=True)
 class ResolvedBuildMod:
-    """结合当前 PvE/PvP 物价库解析出的单件推荐配件实时价格。"""
+    """结合当前 PvE 物价库解析出的单件推荐配件实时价格。"""
 
     slot: str
     display_name: str
@@ -154,7 +154,7 @@ WEAPON_TIER_PROFILES: tuple[WeaponTierProfile, ...] = (
                     WeaponModSlot("瞄具", "EOTech EXPS3-0 全息", "EXPS3-0", "视野通透"),
                     WeaponModSlot("战术装置", "SureFire X400 Ultra", "X400 Ultra", "经典手电激光"),
                 ),
-                tips="成本约满改一半但保留 90% 压枪手感，PvE 刷图与 PvP 日常起装首选。",
+                tips="成本约满改一半但保留 90% 压枪手感，PvE 刷图首选。",
             ),
         ),
     ),
@@ -1323,7 +1323,7 @@ def resolve_weapon_build_pricing(
     build: WeaponBuildPlan,
     db: PriceDatabase,
 ) -> ResolvedWeaponBuild:
-    """结合当前 PvE/PvP 物价库，实时解析底枪与推荐改枪配件的市场价格（优先遵循官方合法配件图谱）。"""
+    """结合当前 PvE 物价库，实时解析底枪与推荐改枪配件的市场价格（优先遵循官方合法配件图谱）。"""
     all_items = db.all_items()
     base_item = _match_best_db_item(all_items, profile.base_query, want_gun=True)
     base_price = _resolve_default_preset_price(all_items, base_item) if base_item is not None else 0
@@ -1358,14 +1358,12 @@ def format_weapon_build_clipboard(
     profile: WeaponTierProfile,
     build: WeaponBuildPlan,
     resolved: ResolvedWeaponBuild,
-    *,
-    mode: str = "PVE",
 ) -> str:
     """将武器梯队与改枪方案格式化为简洁中文清单，便于一键复制分享或照单配枪。"""
     lines = [
         f"[{profile.tier} · {profile.category}] {profile.name} — {build.title} ({build.style})",
         f"口径/推荐弹药：{profile.caliber} · {build.ammo}",
-        f"实时预估总价 ({mode.upper()})：{format_price_zh(resolved.total_estimated_price) or '未知'}"
+        f"实时预估总价 (PvE)：{format_price_zh(resolved.total_estimated_price) or '未知'}"
         f"（底枪 {format_price_zh(resolved.base_price) or '-'} + 配件 {format_price_zh(resolved.mods_total_price) or '0'}）",
     ]
     if resolved.mods:

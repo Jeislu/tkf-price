@@ -41,6 +41,7 @@ def _make_dummy_db_and_icons(tmp_path: Path) -> tuple[PriceDatabase, Path]:
             slots=1,
             width=1,
             height=1,
+            trader_price_rub=950_000,
             best_price=950_000,
             best_source=PriceSource.FLEA,
             background_color="violet",
@@ -55,6 +56,7 @@ def _make_dummy_db_and_icons(tmp_path: Path) -> tuple[PriceDatabase, Path]:
             slots=2,
             width=1,
             height=2,
+            trader_price_rub=24_000,
             best_price=24_000,
             best_source=PriceSource.FLEA,
             background_color="blue",
@@ -70,6 +72,7 @@ def _make_dummy_db_and_icons(tmp_path: Path) -> tuple[PriceDatabase, Path]:
             width=1,
             height=1,
             stack_max_size=60,
+            trader_price_rub=1_800,
             best_price=1_800,
             best_source=PriceSource.FLEA,
             background_color="yellow",
@@ -84,6 +87,7 @@ def _make_dummy_db_and_icons(tmp_path: Path) -> tuple[PriceDatabase, Path]:
             slots=1,
             width=1,
             height=1,
+            trader_price_rub=12_000,
             best_price=12_000,
             best_source=PriceSource.FLEA,
             background_color="default",
@@ -102,7 +106,7 @@ def _make_dummy_db_and_icons(tmp_path: Path) -> tuple[PriceDatabase, Path]:
                 im.putpixel((x, y), col)
         im.save(icons_dir / f"{it.uid}.webp", format="WEBP")
 
-    db = PriceDatabase(tmp_path / "synth_test.db", mode="pve")
+    db = PriceDatabase(tmp_path / "synth_test.db")
     db.save_sync_payload(
         SyncPayload(
             items=items,

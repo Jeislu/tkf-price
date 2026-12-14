@@ -1,8 +1,7 @@
 # 逃离塔科夫物品价值显示插件 - 默认配置
 
 game:
-  # 游戏模式: 本期默认并优先支持 "pve"（亦可在配置中切换为 "pvp"）
-  mode: "pve"
+  # 固定使用 PvE 数据，旧配置中的 mode 字段会被忽略。
   # 游戏客户端语言（本项目专注简体中文）
   lang: "zh"
   # 目标游戏窗口标题关键字（Windows 窗口跟踪用）
@@ -27,9 +26,10 @@ data:
   icon_download_concurrency: 12
   # HTTP 请求超时（秒）
   request_timeout_sec: 25
-  # 跳蚤价格取值策略: "avg24h" (优先24小时均价，抗毛刺) | "last_low" (优先实时最低价)
-  flea_price_strategy: "avg24h"
-  # 是否在跳蚤与商人比价时扣除预估跳蚤上架手续费（默认 false 显示毛价；设为 true 可避免把扣费后低于商人的物品标成「市」）
+  # 把公开 PvE 挂单按单价升序排列，取挂单笔数 5%–10% 区间的均价。按需向公开接口请求物品 ID。
+  # 挂单少于 20、缺少分布或报价过期时仅显示商人价。关闭时仍可使用有效本地快照。
+  market_depth_enabled: true
+  # 选中后由区间均价扣除预估手续费，默认直接显示区间均价
   flea_deduct_fee: false
   # 藏身处情报中心等级（0~3；3 级享受跳蚤手续费 -30% 减免，仅在 flea_deduct_fee=true 时生效）
   intel_center_level: 0
@@ -48,7 +48,7 @@ display:
     white: "#E5E7EB"
     blue: "#4EA8FF"
     purple: "#C084FC"
-    red: "#FF4D4F"
+    red: "#FF7886"
     low_confidence: "#9CA3AF"
     badge_flea_bg: "#78530A"
     badge_flea_fg: "#FDE68A"
@@ -62,14 +62,14 @@ display:
     badge_wishlist_bg: "#854D0E"
     badge_wishlist_fg: "#FEF08A"
     pill_bg: "rgba(12, 14, 18, 210)"
-  # 来源与需求角标文本（「市」=跳蚤最高、「商」=商人最高、「任」=任务所需、「藏」=藏身处所需、「★」=自定义愿望单）
+  # 来源与需求角标文本（「市」=挂单区间均价、「净」=估算扣费后、「商」=商人回收、「任」=任务所需、「藏」=藏身处所需、「★」=自定义愿望单）
   badges:
     flea: "市"
     trader: "商"
     quest: "任"
     hideout: "藏"
     wishlist: "★"
-  # 价签最小隐藏阈值（价值为 0 的无价/任务物品不显示）
+  # 最低显示金额。愿望单、个人目标、用途角标和少单提醒仍会显示
   min_display_price: 1
   # 是否显示低置信度估算价（默认 false：严控高准确率、不显示满屏 "?" 猜测价；可改 true 查看低置信估算）
   show_low_confidence_tags: false
@@ -96,6 +96,10 @@ display:
   # 自定义愿望单高亮（命中后叠加金色外框与左上角「★」微角标，可在托盘设置或 F5 查价窗一键维护）
   wishlist_enabled: true
   wishlist_items: []
+  # 个人目标按物品 ID 保存，由玩家确认数量
+  goals: {}
+  # F2 高单格价值提示及 F5 拾取建议。关闭后保留个人目标、市场风险与历史证据。
+  show_pickup_advice: true
 
 vision:
   # 触发模式:
@@ -128,43 +132,57 @@ vision:
   manual_scan_hotkey: "F2"
 
 maps:
-  # 是否启用快捷键悬浮中文地图查阅器（读取项目内置 maps/ 目录，支持滚轮缩放与拖拽）
+  # 启用地图、图层和定位。关闭后同样禁用托盘入口和自动显示。
   enabled: true
   # 呼出/隐藏悬浮地图窗口的快捷键（留空禁用）
   hotkey: "F4"
   # 高清中文地图根目录（相对运行目录或绝对路径）
   maps_dir: "maps"
-  # 悬浮地图默认透明度（0.35 ~ 1.00）
+  # 悬浮地图默认透明度（0.30 ~ 1.00）
   opacity: 0.94
-  # 防截屏干扰保护（Win10 2004+ 启用 WDA_EXCLUDEFROMCAPTURE，开地图按 F2 扫描也不会扫到地图）
+  # 请求 Windows 在捕获画面时排除地图窗口，结果取决于系统与捕获软件。
   exclude_from_capture: true
-  # 局内 PrtScr 官方截屏坐标定位目录（留空自动定位 我的文档\Escape from Tarkov\Screenshots）
+  # 与游戏内截图绑定一致，支持 PrtScr、F1–F12、字母、数字、小键盘数字或导航单键。数字键须用引号包裹。
+  screenshot_hotkey: "PrtScr"
+  # 局内官方截屏坐标定位目录（留空自动定位 我的文档\Escape from Tarkov\Screenshots）
   screenshots_dir: ""
-  # 解析坐标后是否自动清理对应 PrtScr 截图（默认 false，不自动删图）
-  auto_clean_screenshots: false
+  # 只读时仅解析日志和手动生成的截图。所有模式都保留原文件。
+  read_only: false
   # 默认优先使用高颜值 2D 卫星/矢量战术图（tarkov.dev 开源底图，零校准开箱自动定位，可一键切 3D/物资图）
   prefer_tactical_2d: true
-  # 是否默认自动监听官方 PrtScr 截屏坐标（按 PrtScr 直接标位与绘制视野扇形）
+  # 是否默认自动监听官方截屏坐标（按游戏截图键 直接标位与绘制视野扇形）
   auto_track_screenshots: true
   # 是否通过只读监听游戏官方纯文本日志实现「进局自动切换地图」（零读内存、零注入）
   auto_switch_from_logs: true
+  # 收到新增进局日志且游戏在前台时，自动显示穿透式小地图
+  auto_show_hud: true
+  # 按官方截屏坐标的高度自动切换战术地图楼层
+  auto_floor: true
+  # 小地图停靠位置: top_left | top_right | bottom_left | bottom_right
+  hud_corner: "top_right"
+  # 小地图宽度（280 ~ 520 px）与跟随玩家时的缩放倍率（1 ~ 5 倍）
+  hud_size: 360
+  hud_zoom: 2.5
+  # 定时触发游戏截图（秒）：默认 5；0=仅手动；启用时限制 5 ~ 120 秒
+  # 仅游戏前台的新战局小地图显示时触发，可能产生截图文件并改动系统剪贴板。如需停止定时输入，可在地图中切换只读
+  auto_screenshot_interval: 5
   # 可选自定义游戏 Logs 目录（留空自动从注册表与常见安装路径探测）
   logs_dir: ""
 
 assistant:
-  # 是否启用快捷键悬浮战局助手窗（离线极速查价 + 跳蚤扣税净赚对比 + 愿望单管理 + 本局 F2 扫描记录）
+  # 启用 F5 查价与目标、税费对比和最近扫描，关闭后托盘入口也会停用
   enabled: true
   # 呼出/隐藏悬浮战局助手窗的快捷键（留空禁用）
   hotkey: "F5"
-  # 悬浮助手窗默认透明度（0.35 ~ 1.00）
+  # 悬浮助手窗默认透明度（0.30 ~ 1.00）
   opacity: 0.94
-  # 防截屏干扰保护（Win10 2004+ 启用 WDA_EXCLUDEFROMCAPTURE，开查价窗按 F2 扫描互不干扰）
+  # 请求 Windows 在捕获画面时排除助手，结果取决于系统和捕获软件
   exclude_from_capture: true
   # 内存中保留的最近 F2 扫描历史条数上限
   max_history: 30
 
 update:
-  # 是否启用自动检查更新（托盘菜单一键热更新代码，自动保留本地 data/、.venv/、config.yaml）
+  # 是否启用自动检查更新。源码有本地改动或缺少可信发布基线时停止自动覆盖。
   enabled: true
   # GitHub 仓库与分支
   repo: "Jeislu/tkf-price"

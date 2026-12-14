@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import cv2
 import numpy as np
+from priced_catalog import save_priced_catalog
 
 from tkf_price.data.price_db import PriceDatabase, normalize_text
 from tkf_price.data.tarkov_api import SyncPayload
@@ -46,8 +47,8 @@ def test_compute_ui_horizontal_bounds_and_resolution_presets() -> None:
 
 
 def test_price_db_o1_same_shortname_count_and_lossless_matching(tmp_path: Path) -> None:
-    """O(1) 同尺寸简称计数随模式原子刷新，且字符倒排+cutoff 预筛与全量扫描 100% 逐分等价。"""
-    db = PriceDatabase(tmp_path / "prices.db", mode="pve")
+    """O(1) 同尺寸简称计数随数据库原子刷新，且字符倒排+cutoff 预筛与全量扫描 100% 逐分等价。"""
+    db = PriceDatabase(tmp_path / "prices.db")
     items = [
         ItemRecord(uid="a1", name="MOE护木（黑色）", short_name="MOE", en_short_name="MOE", slots=2, width=2, height=1, best_price=15_000, best_source=PriceSource.FLEA),
         ItemRecord(uid="a2", name="MOE护木（沙色）", short_name="MOE", en_short_name="MOE", slots=2, width=2, height=1, best_price=18_000, best_source=PriceSource.FLEA),
@@ -58,16 +59,14 @@ def test_price_db_o1_same_shortname_count_and_lossless_matching(tmp_path: Path) 
         ItemRecord(uid="k4", name="M4A1 5.56x45 上机匣", short_name="M4A1", en_short_name="M4A1", slots=2, width=2, height=1, best_price=22_000, best_source=PriceSource.FLEA),
         ItemRecord(uid="k5", name="宿舍314神秘房间钥匙", short_name="314神秘", en_short_name="314", slots=1, width=1, height=1, best_price=2_800_000, best_source=PriceSource.FLEA),
     ]
-    db.save_sync_payload(
-        SyncPayload(
-            items=items,
-            source_endpoint="json_cdn:pve",
-            usd_to_rub=150.0,
-            eur_to_rub=165.0,
-            synced_at="2026-12-11T00:00:00Z",
-        ),
-        mode="pve",
+    payload = SyncPayload(
+        items=items,
+        source_endpoint="json_cdn:pve",
+        usd_to_rub=150.0,
+        eur_to_rub=165.0,
+        synced_at="2026-12-11T00:00:00Z",
     )
+    save_priced_catalog(db, payload)
 
     # 2x1 桶中只有 2 个有价 MOE（跳过 best_price=0 的 a3），旋转 1x2 也应一致
     assert db.count_same_shortname_in_dim("MOE", 2, 1) == 2
@@ -75,10 +74,13 @@ def test_price_db_o1_same_shortname_count_and_lossless_matching(tmp_path: Path) 
     assert db.count_same_shortname_in_dim("空白", 1, 1) == 1
     assert db.count_same_shortname_in_dim("不存在", 1, 1) == 0
 
-    # 切到空 PvP 模式后计数应立刻归零（无旧模式缓存污染）
-    db.reload("pvp")
+    # 刷新时暂时移除这个尺寸的记录，旧计数应一并失效。
+    payload.items = items[3:]
+    save_priced_catalog(db, payload)
     assert db.count_same_shortname_in_dim("MOE", 2, 1) == 0
-    db.reload("pve")
+    payload.items = items
+    save_priced_catalog(db, payload)
+    assert db.count_same_shortname_in_dim("MOE", 2, 1) == 2
 
     # 验证字符倒排索引 + score_cutoff 预筛与无索引列表扫描逐条完全一致
     u11 = db.dim_candidate_uids(1, 1)

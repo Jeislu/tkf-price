@@ -7,6 +7,8 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from tkf_price.updater import _fetch_remote_head, apply_hot_update, check_for_updates
 
 
@@ -15,7 +17,7 @@ def _build_fake_release_zip(new_main_body: str) -> bytes:
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("tkf-price-main/src/tkf_price/__init__.py", '__version__ = "0.4.0"\n')
         zf.writestr("tkf-price-main/src/tkf_price/main.py", new_main_body)
-        zf.writestr("tkf-price-main/config.default.yaml", "game:\n  mode: pve\n")
+        zf.writestr("tkf-price-main/config.default.yaml", "game:\n  lang: zh\n")
         zf.writestr("tkf-price-main/pyproject.toml", '[project]\nname = "tkf-price"\n')
     return buf.getvalue()
 
@@ -69,7 +71,13 @@ def test_apply_hot_update_zip_replaces_src_and_preserves_user_data(tmp_path: Pat
     fake_zip = _build_fake_release_zip("# updated main v2\n")
     target_sha = "abcdef1234567890abcdef1234567890abcdef12"
 
-    with patch("tkf_price.updater._download_archive_zip", return_value=fake_zip):
+    from tkf_price.updater import write_source_manifest
+
+    write_source_manifest(app_dir, "1" * 40, published=True)
+    with (
+        patch("tkf_price.updater._download_archive_zip", return_value=fake_zip),
+        patch("tkf_price.updater._run_source_self_check", return_value=True),
+    ):
         res = apply_hot_update(app_dir=app_dir, data_dir=data_dir, target_sha=target_sha)
 
     assert res.updated is True
@@ -372,8 +380,9 @@ def test_download_frozen_release_zip_enforces_official_host_and_sha256(tmp_path:
     assert (tmp_path / "good.zip").read_bytes() == good_zip
 
 
-def test_frozen_exe_self_update_powershell_swap_preserves_data_and_config(tmp_path: Path) -> None:
-    """v0.4.2 端到端实测：独立版生成 PowerShell 助手并在含中文路径目录真实完成替换、保留 data/config.yaml 与清理暂存。"""
+@pytest.mark.parametrize("self_check_exit", [0, 17])
+def test_frozen_exe_self_update_powershell_swap_preserves_data_and_config(tmp_path: Path, self_check_exit: int) -> None:
+    """真实 PowerShell 文件事务与最小可执行替身；不代表真实打包应用验收。"""
     import shutil
     import subprocess
     import sys
@@ -381,7 +390,18 @@ def test_frozen_exe_self_update_powershell_swap_preserves_data_and_config(tmp_pa
     from tkf_price.updater import _prepare_frozen_exe_update
 
     if sys.platform != "win32":
-        return
+        pytest.skip("PowerShell 文件事务仅在 Windows 执行")
+
+    ps_exe = shutil.which("powershell.exe") or "powershell.exe"
+    fixture_exe = tmp_path / "fixture.exe"
+    fixture_path = str(fixture_exe).replace("'", "''")
+    compile_result = subprocess.run(
+        [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
+         f"Add-Type -TypeDefinition 'public class Probe {{ public static int Main(string[] args) {{ return {self_check_exit}; }} }}' -OutputAssembly '{fixture_path}' -OutputType ConsoleApplication"],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert compile_result.returncode == 0, compile_result.stderr
+    new_exe_bytes = fixture_exe.read_bytes()
 
     app_dir = tmp_path / "逃离塔科夫 tkf-price"
     (app_dir / "_internal").mkdir(parents=True)
@@ -395,11 +415,13 @@ def test_frozen_exe_self_update_powershell_swap_preserves_data_and_config(tmp_pa
     # 构造模拟新版 Release ZIP（含新 exe、新 _internal、默认 config.yaml 与 config.default.yaml）
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("tkf-price.exe", b"NEW_EXE_V042")
+        zf.writestr("tkf-price.exe", new_exe_bytes)
         zf.writestr("tkf-sync.exe", b"NEW_SYNC_V042")
         zf.writestr("_internal/new_lib.dll", b"NEW_DLL_V042")
         zf.writestr("config.yaml", "default_should_not_overwrite: true\n")
         zf.writestr("config.default.yaml", "default_template: v042\n")
+        zf.writestr("LICENSE", "MIT fixture\n")
+        zf.writestr("THIRD_PARTY_NOTICES.md", "Fixture notices\n")
     fake_zip_bytes = zip_buf.getvalue()
 
     def _fake_dl(asset_url: str, dest_zip: Path, expected_sha256: str = "", min_bytes: int = 0) -> str:
@@ -420,7 +442,6 @@ def test_frozen_exe_self_update_powershell_swap_preserves_data_and_config(tmp_pa
     assert helper.exists()
     stage_root = helper.parent
 
-    ps_exe = shutil.which("powershell.exe") or "powershell.exe"
     proc = subprocess.run(
         [
             ps_exe,
@@ -439,10 +460,22 @@ def test_frozen_exe_self_update_powershell_swap_preserves_data_and_config(tmp_pa
         timeout=30,
         check=False,
     )
+    if self_check_exit != 0:
+        assert proc.returncode != 0
+        assert (app_dir / "tkf-price.exe").read_bytes() == b"OLD_EXE_V041"
+        assert (app_dir / "tkf-sync.exe").read_bytes() == b"OLD_SYNC_V041"
+        assert (app_dir / "_internal/old_lib.dll").read_bytes() == b"OLD_DLL"
+        assert not (app_dir / "_internal/new_lib.dll").exists()
+        assert not (app_dir / "config.default.yaml").exists()
+        assert not (app_dir / "LICENSE").exists()
+        assert (app_dir / "config.yaml").read_text(encoding="utf-8") == "user_hotkey: F4\n"
+        assert (app_dir / "data/tarkov_prices.db").read_bytes() == b"USER_PRICES_DB"
+        assert not stage_root.exists()
+        return
     assert proc.returncode == 0, f"Helper failed: stdout={proc.stdout} stderr={proc.stderr}"
 
     # 校验程序与 _internal 已完整替换、旧目录已清理、用户配置与数据库毫发无损！
-    assert (app_dir / "tkf-price.exe").read_bytes() == b"NEW_EXE_V042"
+    assert (app_dir / "tkf-price.exe").read_bytes() == new_exe_bytes
     assert (app_dir / "tkf-sync.exe").read_bytes() == b"NEW_SYNC_V042"
     assert (app_dir / "_internal" / "new_lib.dll").read_bytes() == b"NEW_DLL_V042"
     assert not (app_dir / "_internal" / "old_lib.dll").exists()

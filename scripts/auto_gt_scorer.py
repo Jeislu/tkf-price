@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -256,6 +258,16 @@ def _percentile(vals: list[float], p: float) -> float:
     return round(s[lo] * (1.0 - frac) + s[hi] * frac, 2)
 
 
+def _timing_summary(samples: list[float]) -> dict[str, int | float]:
+    return {
+        "samples": len(samples),
+        "p50_ms": _percentile(samples, 0.50),
+        "p90_ms": _percentile(samples, 0.90),
+        "p95_ms": _percentile(samples, 0.95),
+        "max_ms": max(samples, default=0.0),
+    }
+
+
 def _new_bucket() -> dict[str, Any]:
     return {
         "gt_evaluable": 0,
@@ -295,6 +307,36 @@ def _finalize_bucket(b: dict[str, Any]) -> dict[str, Any]:
         "detection_recall": round(gt_det / float(gt_ev), 5) if gt_ev > 0 else 0.0,
         "tier_accuracy": round(int(b["tier_exact"]) / float(max(1, gt_tag)), 5) if gt_tag > 0 else 0.0,
     }
+
+
+def validate_e2e_report(eval_report: dict[str, Any], expected_cases: set[str]) -> list[str]:
+    """正式门禁只接受真实 E2E 执行记录，不能从 skip 输出推导替代。"""
+    errors: list[str] = []
+    if eval_report.get("run_kind") != "regression":
+        errors.append("input run_kind must already be regression")
+    if eval_report.get("state_gate_mode") not in ("both", "e2e"):
+        errors.append("input must record E2E state_gate_mode")
+    if eval_report.get("image_identity_version") != "shape-dtype-pixels-v1":
+        errors.append("image identity must include shape and dtype")
+    cases = eval_report.get("cases")
+    if not isinstance(cases, dict) or set(cases) != expected_cases:
+        errors.append("input cases do not match complete ground truth")
+        cases = cases if isinstance(cases, dict) else {}
+    images = eval_report.get("dataset_image_sha256")
+    if (not isinstance(images, dict) or set(images) != expected_cases
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in images.values())):
+        errors.append("complete image SHA-256 identity is required")
+    for name, case in cases.items():
+        if not isinstance(case, dict):
+            errors.append(f"{name}: invalid E2E case")
+            continue
+        timing = case.get("e2e_elapsed_ms")
+        if (not isinstance(case.get("items_e2e"), list)
+                or not isinstance(case.get("e2e_inventory_open"), bool)
+                or not isinstance(timing, (int, float)) or isinstance(timing, bool)
+                or not math.isfinite(timing) or timing <= 0):
+            errors.append(f"{name}: explicit E2E outputs, timing and state are required")
+    return errors
 
 
 def score_report(
@@ -340,6 +382,8 @@ def score_report(
     error_examples: list[dict[str, Any]] = []
     ghost_examples: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
+    negative_ms: list[float] = []
+    timing_by_resolution: dict[str, list[float]] = defaultdict(list)
     stage_sums: dict[str, float] = defaultdict(float)
     stage_counts: dict[str, int] = defaultdict(int)
     cb_totals: Counter[str] = Counter()
@@ -354,12 +398,18 @@ def score_report(
 
         # 同时追踪 skip_state_gate=True 与端到端 skip_state_gate=False 的输出
         skip_items: list[dict[str, Any]] = list(pred_case.get("items") or [])
-        if "items_e2e" in pred_case:
-            e2e_items: list[dict[str, Any]] = list(pred_case.get("items_e2e") or [])
-        else:
-            e2e_items = skip_items if sd_new else []
+        e2e_items: list[dict[str, Any]] = list(pred_case.get("items_e2e") or [])
 
         active_items = e2e_items if use_e2e_predictions else skip_items
+
+        res = pred_case.get("shape") or gt.get("resolution") or [0, 0]
+        res_key = f"{res[0]}x{res[1]}"
+        elapsed = pred_case.get("e2e_elapsed_ms" if use_e2e_predictions else "elapsed_ms")
+        if (isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool)
+                and math.isfinite(elapsed) and elapsed > 0):
+            (negative_ms if is_neg else latencies_ms).append(float(elapsed))
+            group = "negative" if is_neg else "positive"
+            timing_by_resolution[f"{res_key} {group}"].append(float(elapsed))
 
         if is_neg:
             neg_frames_total += 1
@@ -378,21 +428,13 @@ def score_report(
         pos_state_gate_pass_act += int(bool(sd_act))
         pos_e2e_open += int(bool(pred_case.get("e2e_inventory_open", sd_new)))
 
-        if use_e2e_predictions and float(pred_case.get("e2e_elapsed_ms", 0.0) or 0.0) > 0.0:
-            el_ms = float(pred_case.get("e2e_elapsed_ms", 0.0) or 0.0)
-        else:
-            el_ms = float(pred_case.get("elapsed_ms", 0.0) or 0.0)
-        if el_ms > 0.0:
-            latencies_ms.append(el_ms)
-        for st_k, st_v in (pred_case.get("stage_ms") or {}).items():
+        for st_k, st_v in (pred_case.get("e2e_stage_ms" if use_e2e_predictions else "stage_ms") or {}).items():
             stage_sums[st_k] += float(st_v)
             stage_counts[st_k] += 1
-        for cb_k, cb_v in (pred_case.get("circuit_breakers") or {}).items():
+        for cb_k, cb_v in (pred_case.get("e2e_circuit_breakers" if use_e2e_predictions else "circuit_breakers") or {}).items():
             cb_totals[cb_k] += int(cb_v)
 
         scenario = str(gt.get("scenario") or pred_case.get("tier") or "unknown")
-        res = gt.get("resolution") or pred_case.get("shape") or [0, 0]
-        res_key = f"{res[0]}x{res[1]}"
 
         all_gt_items: list[dict[str, Any]] = list(gt.get("items") or [])
         vis_gts = [
@@ -628,6 +670,19 @@ def score_report(
 
     return {
         "eval_mode": "e2e_state_gate" if use_e2e_predictions else "skip_state_gate",
+        "run_kind": eval_report.get("run_kind", "unspecified"),
+        "dataset": {
+            "source_validation_errors": validate_e2e_report(eval_report, set(gt_by_case)) if use_e2e_predictions else ["skip-only scoring is not E2E evidence"],
+            "case_ids": sorted(cases_map),
+            "expected_case_ids": sorted(gt_by_case),
+            "positive_case_ids": sorted(name for name in cases_map if name in gt_by_case and not gt_by_case[name].get("is_negative")),
+            "negative_case_ids": sorted(name for name in cases_map if name in gt_by_case and gt_by_case[name].get("is_negative")),
+            "missing_cases": sorted(set(gt_by_case) - set(cases_map)),
+            "extra_cases": sorted(set(cases_map) - set(gt_by_case)),
+            "image_sha256": eval_report.get("dataset_image_sha256", {}),
+            "image_identity_version": eval_report.get("image_identity_version", ""),
+            "gt_sha256": hashlib.sha256(json.dumps(gt_by_case, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest(),
+        },
         "positive_frames": pos_frames_total,
         "state_gate_positive_recall": {
             "e2e_open": round(pos_e2e_open / float(max(1, pos_frames_total)), 5),
@@ -677,9 +732,9 @@ def score_report(
         "by_size": {k: _finalize_bucket(v) for k, v in sorted(by_size.items())},
         "by_clipped": {k: _finalize_bucket(v) for k, v in sorted(by_clipped.items())},
         "latency": {
-            "p50_ms": _percentile(latencies_ms, 0.50),
-            "p90_ms": _percentile(latencies_ms, 0.90),
-            "max_ms": _percentile(latencies_ms, 1.00),
+            **_timing_summary(latencies_ms),
+            "negative": _timing_summary(negative_ms),
+            "by_resolution": {k: _timing_summary(v) for k, v in sorted(timing_by_resolution.items())},
             "mean_stage_ms": mean_stage_ms,
             "circuit_breakers_total": dict(cb_totals),
         },
@@ -713,6 +768,27 @@ def compare_reports(
     cp = candidate["primary"]
     reasons: list[str] = []
 
+    for label, report in (("Baseline", baseline), ("Candidate", candidate)):
+        if report.get("run_kind") == "local_trial":
+            reasons.append(f"{label} is a local trial, not regression evidence")
+        dataset = report.get("dataset")
+        if not isinstance(dataset, dict) or not dataset.get("gt_sha256") or "case_ids" not in dataset:
+            reasons.append(f"{label} dataset identity missing; regenerate the score report")
+        elif dataset.get("missing_cases") or dataset.get("extra_cases"):
+            reasons.append(f"{label} dataset incomplete: missing={dataset.get('missing_cases', [])}, extra={dataset.get('extra_cases', [])}")
+        elif "source_validation_errors" not in dataset or dataset["source_validation_errors"]:
+            reasons.append(f"{label} has invalid E2E source evidence: {dataset.get('source_validation_errors', ['missing validation'])}")
+        elif set(dataset.get("image_sha256") or {}) != set(dataset.get("expected_case_ids") or []):
+            reasons.append(f"{label} image identity missing or incomplete; regenerate the evaluation report")
+    if int(cp.get("gt_evaluable", 0)) <= 0:
+        reasons.append("Candidate has no evaluable positive ground truth")
+    if not (0.0 < cp["coverage"] <= 1.0):
+        reasons.append("Candidate must cover at least one evaluable positive item")
+    if int(candidate["negative_frames"].get("total", 0)) <= 0:
+        reasons.append("Candidate has no negative frames")
+    if candidate.get("eval_mode") != "e2e_state_gate":
+        reasons.append("Regression requires E2E state-gated predictions")
+
     if not allow_dataset_mismatch:
         if baseline.get("eval_mode") != candidate.get("eval_mode"):
             reasons.append(
@@ -722,6 +798,13 @@ def compare_reports(
             reasons.append(
                 f"Positive frame count mismatch: baseline={baseline.get('positive_frames')} vs candidate={candidate.get('positive_frames')}"
             )
+        if baseline.get("negative_frames", {}).get("total") != candidate.get("negative_frames", {}).get("total"):
+            reasons.append(f"Negative frame count mismatch: baseline={baseline.get('negative_frames', {}).get('total')} vs candidate={candidate.get('negative_frames', {}).get('total')}")
+        bd = baseline.get("dataset") if isinstance(baseline.get("dataset"), dict) else {}
+        cd = candidate.get("dataset") if isinstance(candidate.get("dataset"), dict) else {}
+        for field in ("case_ids", "expected_case_ids", "positive_case_ids", "negative_case_ids", "gt_sha256", "image_sha256", "image_identity_version"):
+            if bd.get(field) != cd.get(field):
+                reasons.append(f"Dataset {field} mismatch")
         if int(bp.get("gt_evaluable", 0)) != int(cp.get("gt_evaluable", 0)):
             reasons.append(
                 f"GT evaluable count mismatch: baseline={bp.get('gt_evaluable')} vs candidate={cp.get('gt_evaluable')}"
@@ -729,7 +812,11 @@ def compare_reports(
 
     if cp["p0_error_count"] > max(0, int(bp["p0_error_count"])):
         reasons.append(f"P0 errors regressed: {bp['p0_error_count']} -> {cp['p0_error_count']}")
-    if candidate["negative_frames"]["fp_tags_e2e"] > 0:
+    elif cp["p0_error_count"] != 0:
+        reasons.append(f"Candidate P0 errors must be zero: {cp['p0_error_count']}")
+    if cp.get("ghost_tags") != 0:
+        reasons.append(f"Candidate ghost tags must be zero: {cp.get('ghost_tags')}")
+    if candidate["negative_frames"]["fp_tags_e2e"] != 0:
         reasons.append(f"Negative frame E2E FP > 0: {candidate['negative_frames']['fp_tags_e2e']}")
     if cp["displayed_price_error_rate"] > bp["displayed_price_error_rate"] + max_err_delta:
         reasons.append(
@@ -747,8 +834,16 @@ def compare_reports(
         reasons.append(
             f"Stack errors regressed: {bp.get('stack_errors', 0)} -> {cp.get('stack_errors', 0)}"
         )
-    if float(candidate["latency"]["max_ms"]) > sla_max_ms:
-        reasons.append(f"Max latency exceeded {sla_max_ms:.0f}ms SLA: {candidate['latency']['max_ms']:.1f}ms")
+    lat = candidate["latency"]
+    for group, stats, frames in (
+        ("positive", lat, candidate.get("positive_frames", 0)),
+        ("negative", lat.get("negative", {}), candidate["negative_frames"].get("total", 0)),
+    ):
+        if stats.get("samples") != frames:
+            reasons.append(f"Incomplete {group} timing evidence")
+        maximum = float(stats.get("max_ms", 0))
+        if not 0 < maximum < sla_max_ms:
+            reasons.append(f"Expected {group} latency below {sla_max_ms:.0f}ms, got {maximum:.1f}ms")
 
     return {
         "passed": len(reasons) == 0,
@@ -772,8 +867,11 @@ def load_gt_map(manifest_path: Path | None = None, gt_dir: Path | None = None) -
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         for entry in manifest:
             gp = entry.get("gt_path")
-            if gp and Path(gp).exists():
-                obj = json.loads(Path(gp).read_text(encoding="utf-8"))
+            gt_path = Path(gp) if gp else None
+            if gt_path is not None and not gt_path.is_absolute():
+                gt_path = manifest_path.parent / gt_path
+            if gt_path is not None and gt_path.exists():
+                obj = json.loads(gt_path.read_text(encoding="utf-8"))
                 gt_by_case[entry["name"]] = obj
     if gt_dir is not None and gt_dir.exists():
         for fp in sorted(gt_dir.glob("*.json")):
@@ -815,11 +913,16 @@ def format_scorecard(score: dict[str, Any]) -> str:
             f"NegFP(e2e/skip)={neg['fp_tags_e2e']}/{neg['fp_tags_skip_gate']} across {neg['total']} neg frames"
         ),
         (
-            f"  Latency (ms)          : P50={lat['p50_ms']:.1f} P90={lat['p90_ms']:.1f} Max={lat['max_ms']:.1f} | "
+            f"  Positive latency (ms) : P50={lat['p50_ms']:.1f} P90={lat['p90_ms']:.1f} P95={lat['p95_ms']:.1f} Max={lat['max_ms']:.1f} | "
             f"Stages={lat['mean_stage_ms']}"
         ),
-        "  --- By Tier ---",
     ]
+    for group, timing in lat["by_resolution"].items():
+        lines.append(
+            f"  {group:<24} n={timing['samples']} P50={timing['p50_ms']:.1f} "
+            f"P95={timing['p95_ms']:.1f} Max={timing['max_ms']:.1f} ms"
+        )
+    lines.append("  --- By Tier ---")
     for tk, tv in score["by_tier"].items():
         lines.append(
             f"    {tk:<7} gt={tv['gt_evaluable']:<4} cov={tv['coverage'] * 100:5.1f}% "
@@ -850,8 +953,16 @@ def main() -> int:
     parser.add_argument("--gt-dir", type=Path, default=None, help="gt/*.json 目录")
     parser.add_argument("--out", type=Path, default=None, help="输出评分 JSON 路径")
     parser.add_argument("--e2e", action="store_true", help="使用端到端 skip_state_gate=False 预测结果评分")
-    parser.add_argument("--baseline", type=Path, default=None, help="可选基线评分 JSON，启用 CI 防退化门禁")
+    parser.add_argument("--baseline", type=Path, default=None, help="发布回归所需的基线评分 JSON")
+    parser.add_argument("--local-run", action="store_true", help="仅本地试跑，不作为回归门禁通过证据")
     args = parser.parse_args()
+
+    if args.baseline is not None and not args.baseline.is_file():
+        print(f"ERROR: baseline not found: {args.baseline}", file=sys.stderr)
+        return 2
+    if args.baseline is None and not args.local_run:
+        print("ERROR: --baseline is required for regression; use --local-run for a local trial", file=sys.stderr)
+        return 2
 
     eval_report = json.loads(args.report.read_text(encoding="utf-8"))
     gt_by_case = load_gt_map(manifest_path=args.manifest, gt_dir=args.gt_dir)
@@ -859,20 +970,32 @@ def main() -> int:
         print("ERROR: no GT files found via --manifest or --gt-dir", file=sys.stderr)
         return 1
 
+    if not args.local_run:
+        errors = validate_e2e_report(eval_report, set(gt_by_case))
+        if not args.e2e:
+            errors.append("formal regression requires --e2e")
+        if errors:
+            print("ERROR: invalid regression input: " + "; ".join(errors), file=sys.stderr)
+            return 2
+
     score = score_report(eval_report, gt_by_case, use_e2e_predictions=args.e2e)
+    if args.local_run:
+        score["run_kind"] = "local_trial"
     print(format_scorecard(score))
 
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(score, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    if args.baseline is not None and args.baseline.exists():
+    if args.baseline is not None:
         base_score = json.loads(args.baseline.read_text(encoding="utf-8"))
         gate = compare_reports(base_score, score)
         print("\n=== CI REGRESSION GATE ===")
         print(json.dumps(gate, ensure_ascii=False, indent=2))
         if not gate["passed"]:
             return 2
+    elif args.local_run:
+        print("LOCAL TRIAL ONLY: no regression baseline compared")
     return 0
 
 

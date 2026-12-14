@@ -1242,7 +1242,7 @@ def main() -> int:
     parser.add_argument("--split", choices=["dev", "holdout"], default="dev", help="数据集划分")
     parser.add_argument("--cases-per-scenario", type=int, default=3, help="每类场景生成帧数（默认 3 × 7 = 21 帧）")
     parser.add_argument("--seed", type=int, default=20260401, help="随机种子（dev 与 holdout 必须使用不同种子）")
-    parser.add_argument("--mode", choices=["pve", "pvp"], default="pve", help="物价模式")
+    parser.add_argument("--mode", choices=["pve"], default="pve", help=argparse.SUPPRESS)
     parser.add_argument("--bg-dir", type=Path, default=None, help="可选：真实空仓库/背包背景截图目录")
     args = parser.parse_args()
 
@@ -1250,7 +1250,7 @@ def main() -> int:
 
     cfg = load_config()
     data_dir = cfg.data.resolved_data_dir()
-    db = PriceDatabase(data_dir / "tarkov_prices.db", mode=args.mode)
+    db = PriceDatabase(data_dir / "tarkov_prices.db")
     icon_idx = IconIndex.load(data_dir / "icon_index.npz")
     manifest_path = build_synthetic_suite(
         out_dir=args.out_dir,

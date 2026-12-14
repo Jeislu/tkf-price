@@ -407,7 +407,7 @@ def main() -> int:
     else:
         cfg = load_config()
         data_dir = cfg.data.resolved_data_dir()
-        db = PriceDatabase(data_dir / "tarkov_prices.db", mode=cfg.game.mode)
+        db = PriceDatabase(data_dir / "tarkov_prices.db")
         icon_index = IconIndex.load(data_dir / "icon_index.npz")
         deep_index = DeepVisualIndex.load(
             data_dir / "deep_index.npz",
