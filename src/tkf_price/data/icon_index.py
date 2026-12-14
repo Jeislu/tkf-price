@@ -9,6 +9,7 @@ v2 特征设计（彻底修复旧版 Lab 通道混拼导致暗灰空格虚高问
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -266,6 +267,7 @@ class IconIndex:
 
     def __init__(self, buckets: dict[tuple[int, int], BucketData]) -> None:
         self.buckets = buckets
+        self._identical_icon_groups: dict[tuple[int, int], dict[str, tuple[str, ...]]] = {}
         self._fg_stats_by_uid: dict[str, np.ndarray] = {}
         for bucket in buckets.values():
             if bucket.fg_stats is None or bucket.fg_stats.shape[0] != len(bucket.uids):
@@ -685,6 +687,36 @@ class IconIndex:
                 continue
             return bool(bucket.has_twin[i]), bucket.twin_map.get(uid, ())
         return False, ()
+
+    def get_identical_icon_uids(self, uid: str, cols: int, rows: int) -> tuple[str, ...]:
+        """查询同尺寸下模板及可用前景色统计完全相同的全部 UID，不受近似孪生 Top-K 截断影响。
+
+        每个尺寸桶仅按需构建一次内存签名索引，后续查询为 O(1)；不读取图标文件或重新评分。
+        """
+        for dims in ((cols, rows), (rows, cols)) if cols != rows else ((cols, rows),):
+            bucket = self.buckets.get(dims)
+            if bucket is None:
+                continue
+            groups = self._identical_icon_groups.get(dims)
+            if groups is None:
+                by_signature: dict[bytes, list[str]] = defaultdict(list)
+                channels = (bucket.a_l, bucket.p_l, bucket.w_ab, bucket.ab_norm2, bucket.a_g, bucket.p_g)
+                if bucket.fg_stats is not None and bucket.fg_stats.shape[0] == len(bucket.uids):
+                    channels += (bucket.fg_stats,)
+                for idx, bucket_uid in enumerate(bucket.uids):
+                    signature = hashlib.sha256()
+                    for channel in channels:
+                        signature.update(channel[idx].tobytes())
+                    by_signature[signature.digest()].append(bucket_uid)
+                groups = {}
+                for members in by_signature.values():
+                    group = tuple(members)
+                    for member_uid in members:
+                        groups[member_uid] = group
+                self._identical_icon_groups[dims] = groups
+            if uid in groups:
+                return groups[uid]
+        return ()
 
 
 class IconIndexBuilder:

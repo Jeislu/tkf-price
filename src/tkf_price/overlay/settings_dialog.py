@@ -674,7 +674,8 @@ class SettingsDialog(QDialog):
 
         self._auto_switch_logs_cb = _SettingCheckBox("根据官方游戏日志自动切换地图", auto_box)
         auto_form.addRow("", self._auto_switch_logs_cb)
-        self._auto_show_hud_cb = _SettingCheckBox("进局显示小地图", auto_box)
+        self._auto_show_hud_cb = _SettingCheckBox("进局自动显示小地图（默认关闭）", auto_box)
+        self._auto_show_hud_cb.setToolTip("默认按地图快捷键开启小地图，开启后按所选间隔更新位置。勾选后新战局自动显示。")
         self._auto_floor_cb = _SettingCheckBox("按截图高度切换楼层", auto_box)
         auto_form.addRow("", self._hbox(self._auto_show_hud_cb, self._auto_floor_cb))
 

@@ -27,7 +27,7 @@ def test_map_defaults_and_legacy_config_keep_automatic_preferences(tmp_path: Pat
     defaults = MapConfig()
     assert maps.hotkey == "F6"
     assert maps.opacity == 0.8
-    assert maps.auto_show_hud is defaults.auto_show_hud is True
+    assert maps.auto_show_hud is defaults.auto_show_hud is False
     assert maps.auto_floor is defaults.auto_floor is True
     assert maps.auto_track_screenshots is defaults.auto_track_screenshots is True
     assert maps.hud_corner == defaults.hud_corner == "top_right"
@@ -35,6 +35,32 @@ def test_map_defaults_and_legacy_config_keep_automatic_preferences(tmp_path: Pat
     assert maps.hud_zoom == defaults.hud_zoom == 2.5
     assert maps.auto_screenshot_interval == defaults.auto_screenshot_interval == 5
     assert maps.auto_clean_screenshots is defaults.auto_clean_screenshots is False
+
+
+@pytest.mark.parametrize("shown", [False, True])
+def test_saved_raid_entry_display_choice_is_preserved(tmp_path: Path, shown: bool) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"maps": {"auto_show_hud": shown}}), encoding="utf-8")
+    cfg = load_config(path)
+    assert cfg.maps.auto_show_hud is shown
+    save_config(cfg, path)
+    assert load_config(path).maps.auto_show_hud is shown
+
+
+@pytest.mark.parametrize("value", ["true", "false", 1, None, [], {}])
+def test_automatic_raid_entry_display_requires_explicit_boolean(tmp_path: Path, value) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"maps": {"auto_show_hud": value}}), encoding="utf-8")
+    assert load_config(path).maps.auto_show_hud is False
+
+
+def test_shipped_map_defaults_match_missing_config(tmp_path: Path) -> None:
+    defaults = load_config(Path(__file__).resolve().parents[1] / "config.default.yaml").maps
+    missing = load_config(tmp_path / "missing.yaml").maps
+    assert defaults.auto_show_hud is missing.auto_show_hud is False
+    assert defaults.enabled is missing.enabled is True
+    assert defaults.hotkey == missing.hotkey == "F4"
+    assert defaults.auto_screenshot_interval == missing.auto_screenshot_interval == 5
 
 
 @pytest.mark.parametrize(
@@ -96,7 +122,7 @@ def test_map_settings_save_new_preferences_without_changing_advanced_options(qap
     path = tmp_path / "config.yaml"
     dialog = SettingsDialog(cfg, path, on_saved=saved.append)
     try:
-        assert dialog._auto_show_hud_cb.isChecked()
+        assert not dialog._auto_show_hud_cb.isChecked()
         assert dialog._auto_floor_cb.isChecked()
         assert dialog._auto_screenshot_cb.isChecked()
         assert dialog._screenshot_interval_spin.value() == 5
@@ -104,7 +130,7 @@ def test_map_settings_save_new_preferences_without_changing_advanced_options(qap
         assert dialog._screenshot_interval_spin.singleStep() == 5
         assert not dialog._read_only_cb.isChecked()
 
-        dialog._auto_show_hud_cb.setChecked(False)
+        dialog._auto_show_hud_cb.setChecked(True)
         dialog._auto_floor_cb.setChecked(False)
         dialog._hud_corner_combo.setCurrentIndex(dialog._hud_corner_combo.findData("bottom_left"))
         dialog._hud_size_spin.setValue(440)
@@ -116,7 +142,7 @@ def test_map_settings_save_new_preferences_without_changing_advanced_options(qap
 
         assert len(saved) == 1
         reloaded = load_config(path)
-        assert reloaded.maps.auto_show_hud is False
+        assert reloaded.maps.auto_show_hud is True
         assert reloaded.maps.auto_floor is False
         assert reloaded.maps.hud_corner == "bottom_left"
         assert reloaded.maps.hud_size == 440
@@ -130,7 +156,7 @@ def test_map_settings_save_new_preferences_without_changing_advanced_options(qap
         assert reloaded.assistant.opacity == 0.73
         assert reloaded.data.icon_download_concurrency == 3
         assert asdict(saved[0].maps) == asdict(reloaded.maps)
-        assert cfg.maps.auto_show_hud is True
+        assert cfg.maps.auto_show_hud is False
     finally:
         dialog.close()
     assert qapp is not None
@@ -159,6 +185,7 @@ def test_legacy_cleanup_stays_off_when_toggling_timer_or_resetting(qapp, tmp_pat
 
         dialog._reset_defaults()
         assert dialog.build_config().maps.auto_screenshot_interval == 5
+        assert dialog.build_config().maps.auto_show_hud is False
         assert dialog.build_config().maps.auto_clean_screenshots is False
         assert dialog._screenshot_interval_spin.isEnabled()
     finally:

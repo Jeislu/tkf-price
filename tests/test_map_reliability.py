@@ -46,7 +46,8 @@ def map_scene(tmp_path, monkeypatch):
     # Any unexpected network request is a failure; all image/POI fixtures are complete.
     monkeypatch.setattr(httpx.Client, "get", lambda *a, **k: pytest.fail("unexpected network request"))
     state.win = map_viewer.MapViewerWindow(
-        MapConfig(maps_dir=str(tmp_path / "maps"), screenshots_dir=str(shots), logs_dir=str(tmp_path)),
+        MapConfig(maps_dir=str(tmp_path / "maps"), screenshots_dir=str(shots), logs_dir=str(tmp_path),
+                  auto_show_hud=True),
         cache_dir=tmp_path, state_file=tmp_path / "ui.json",
         game_foreground=lambda: True, request_screenshot=lambda key: state.sent.append(key) or True,
     )

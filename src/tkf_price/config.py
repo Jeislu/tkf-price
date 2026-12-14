@@ -264,8 +264,8 @@ class MapConfig:
     auto_track_screenshots: bool = True
     # 是否通过只读监听官方纯文本日志实现「进局自动切地图」（零读内存、零注入）
     auto_switch_from_logs: bool = True
-    # 收到新战局日志且游戏在前台时，自动显示穿透式小地图
-    auto_show_hud: bool = True
+    # 默认由地图快捷键开启；明确选用后才在新战局自动显示小地图。
+    auto_show_hud: bool = False
     # 按官方截屏坐标的高度自动切换战术地图楼层
     auto_floor: bool = True
     # 小地图停靠位置：top_left / top_right / bottom_left / bottom_right
@@ -281,6 +281,7 @@ class MapConfig:
 
     def __post_init__(self) -> None:
         self.read_only = self.read_only is not False
+        self.auto_show_hud = self.auto_show_hud is True
         self.auto_clean_screenshots = False
         try:
             opacity = float(self.opacity)

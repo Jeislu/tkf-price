@@ -28,6 +28,8 @@ from typing import Any
 import httpx
 from PIL import Image
 
+from tkf_price import __version__
+
 logger = logging.getLogger(__name__)
 
 TARKOV_DEV_PVE_MAPS_URL = "https://json.tarkov.dev/pve/maps"
@@ -36,7 +38,7 @@ TARKOV_DEV_PVE_ITEMS_ZH_URL = "https://json.tarkov.dev/pve/items_zh"
 POI_CACHE_VERSION = 2
 _POI_CACHE_TTL_SEC = 7 * 24 * 3600  # 7 天本地缓存，离线永久兜底
 _HTTP_HEADERS = {
-    "User-Agent": "tkf-price/0.9.0 (+https://github.com/Jeislu/tkf-price)",
+    "User-Agent": f"tkf-price/{__version__} (+https://github.com/Jeislu/tkf-price)",
     "Accept": "*/*",
 }
 

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -44,6 +45,7 @@ with _source_import_guard():
     )
     from tkf_price.data.readiness import missing_models
     from tkf_price.data.tarkov_api import TarkovApiClient
+    from tkf_price.models import RecognitionResult
     from tkf_price.overlay.assistant_window import BattleAssistantWindow
     from tkf_price.overlay.map_viewer import MapViewerWindow
     from tkf_price.overlay.renderer import PriceOverlayWindow
@@ -710,9 +712,10 @@ class VisionWorker(QObject):
                                 self._stop_event.wait(0.05)
                                 continue
                             locked_active = True
-                            locked_out = out
                             locked_snapshot = initial_snap
                             out.source_frame_id = self._iteration_generation
+                            # 后续驻留精查只更换锁定帧的结果，不改写已经交给 UI 的首帧。
+                            locked_out = replace(out)
                             locked_close_streak = 0
                             locked_item_move_streak = 0
                             locked_err_streak = 0
@@ -720,28 +723,7 @@ class VisionWorker(QObject):
                             last_valid_frame_ts = last_close_check_ts
                             self._publish_frame(grab.window_rect, out)
                             self._record_scan(out)
-                            missed_n = max(0, len(out.results) - len(out.tags))
-                            miss_tip = f"，{missed_n}格可悬停精查" if missed_n > 0 else ""
-                            countable = countable_scan_tags(out.tags)
-                            grid_total = sum(t.price for t in countable)
-                            wl_hits = sum(
-                                1 for t in countable if t.is_wishlist
-                            )
-                            wl_tip = f" · ★愿望单{wl_hits}" if wl_hits > 0 else ""
-                            total_tip = (
-                                f" · 总值 {format_price_zh(grid_total)}"
-                                if grid_total > 0
-                                else ""
-                            )
-                            if not countable:
-                                detail_prices = [
-                                    t.price for t in out.tags
-                                    if t.matched_via in ("inspect_item", "inspect_weapon")
-                                    and not t.is_low_confidence and t.price > 0
-                                ]
-                                if len(detail_prices) == 1:
-                                    total_tip = f" · 单品估值 {format_price_zh(detail_prices[0])}"
-                            hint = f"扫描完成 · {len(out.tags)}/{len(out.results)}格{total_tip}{wl_tip} · {out.elapsed_ms / 1000.0:.1f}s{miss_tip}（{scan_hk}重扫 / {clear_hk}隐藏）"
+                            hint = scan_complete_status(out, scan_hk, clear_hk)
                             self._publish_banner(grab.window_rect, hint, 2600)
                             stage_summary = ""
                             if getattr(out, "stage_ms", None):
@@ -759,7 +741,7 @@ class VisionWorker(QObject):
                                 "快捷键高精度扫描完成: %d/%d 件高置信物品 (未识别 %d 格), 耗时 %.0f ms%s%s",
                                 len(out.tags),
                                 len(out.results),
-                                missed_n,
+                                max(0, len(out.results) - len(out.tags)),
                                 out.elapsed_ms,
                                 stage_summary,
                                 cb_summary,
@@ -1028,7 +1010,35 @@ class VisionWorker(QObject):
             logger.info("视觉识别后台线程已安全退出")
 
 
-def refresh_frame_prices(out: FrameOutput, db: PriceDatabase, cfg: AppConfig) -> FrameOutput:
+def scan_complete_status(out: FrameOutput, scan_hotkey: str, clear_hotkey: str) -> str:
+    """由实际展示的结果生成扫描横幅，避免报价刷新后继续展示旧总值。"""
+    missed_n = max(0, len(out.results) - len(out.tags))
+    miss_tip = f"，{missed_n}格可悬停精查" if missed_n > 0 else ""
+    countable = countable_scan_tags(out.tags)
+    grid_total = sum(t.price for t in countable)
+    wl_hits = sum(1 for t in countable if t.is_wishlist)
+    wl_tip = f" · ★愿望单{wl_hits}" if wl_hits > 0 else ""
+    total_tip = f" · 总值 {format_price_zh(grid_total)}" if grid_total > 0 else ""
+    if not countable:
+        detail_prices = [
+            t.price for t in out.tags
+            if t.matched_via in ("inspect_item", "inspect_weapon")
+            and not t.is_low_confidence and t.price > 0
+        ]
+        if len(detail_prices) == 1:
+            total_tip = f" · 单品估值 {format_price_zh(detail_prices[0])}"
+    return (
+        f"扫描完成 · {len(out.tags)}/{len(out.results)}格{total_tip}{wl_tip} · "
+        f"{out.elapsed_ms / 1000.0:.1f}s{miss_tip}（{scan_hotkey}重扫 / {clear_hotkey}隐藏）"
+    )
+
+
+def refresh_frame_prices(
+    out: FrameOutput,
+    db: PriceDatabase,
+    cfg: AppConfig,
+    price_guard: Callable[[RecognitionResult], RecognitionResult] | None = None,
+) -> FrameOutput:
     """按完整一帧重新估价。识别结果仍属于原图，不会再次触发识别或增加历史次数。"""
     results = []
     changed = False
@@ -1039,6 +1049,11 @@ def refresh_frame_prices(out: FrameOutput, db: PriceDatabase, cfg: AppConfig) ->
                 fresh = db.get(item.uid)
                 if fresh is not item:
                     result = replace(result, item=fresh)
+                    changed = True
+            if price_guard is not None:
+                guarded = price_guard(result)
+                if guarded is not result:
+                    result = guarded
                     changed = True
             results.append(result)
     if not changed:
@@ -1438,14 +1453,21 @@ class TarkovPriceApp(QObject):
         rect, out, generation = self._visible_scan
         if generation != self.worker.presentation_generation:
             return
-        if uid and not any(r.item and r.item.uid == uid for r in out.results):
+        pipeline = getattr(self, "pipeline", None)
+        if uid and not any(
+            r.item and (
+                r.item.uid == uid
+                or (pipeline is not None and pipeline.key_price_update_affects(r, uid))
+            )
+            for r in out.results
+        ):
             return
         current = self.capture.get_foreground_window_rect()
         if not current or not current.is_foreground or current != rect:
             self._visible_scan = None
             self.overlay.clear_tags()
             return
-        fresh = refresh_frame_prices(out, self.db, self.cfg)
+        fresh = refresh_frame_prices(out, self.db, self.cfg, getattr(pipeline, "_guard_key_price_ambiguity", None))
         if fresh is not out:
             self._visible_scan = rect, fresh, generation
             self.overlay.set_tags(fresh.tags, cell_px=fresh.cell_px, region_summaries=fresh.region_summaries)
@@ -1504,7 +1526,10 @@ class TarkovPriceApp(QObject):
             self.overlay.clear_tags()
         else:
             if getattr(self, "market", None) is not None and out.results:
-                out = refresh_frame_prices(out, self.db, self.cfg)
+                out = refresh_frame_prices(
+                    out, self.db, self.cfg,
+                    getattr(getattr(self, "pipeline", None), "_guard_key_price_ambiguity", None),
+                )
                 self._visible_scan = rect, out, generation
                 # 一次只加入已确认的物品，先查有可能形成区间价的挂单。
                 items = [r.item for r in out.results if r.item and not r.is_low_confidence]
@@ -1536,6 +1561,13 @@ class TarkovPriceApp(QObject):
                 self.overlay.hide()
             return
         self.overlay.sync_to_window(rect)
+        visible_scan = getattr(self, "_visible_scan", None)
+        if text.startswith("扫描完成 ·") and visible_scan is not None:
+            scan_rect, scan_out, scan_generation = visible_scan
+            if scan_rect == rect and (generation is None or generation == scan_generation):
+                text = scan_complete_status(
+                    scan_out, self.cfg.vision.scan_hotkey.upper(), self.cfg.vision.clear_hotkey.upper()
+                )
         self.overlay.set_status_banner(text)
         if auto_clear_ms > 0:
             self._banner_clear_deadline = time.monotonic() + auto_clear_ms / 1000.0
@@ -1591,14 +1623,13 @@ class TarkovPriceApp(QObject):
         self.overlay.update()
 
     def _on_map_toggle_requested(self, game_is_foreground: bool) -> None:
-        """全局快捷键 F4 回调：若小地图穿透锁定则先解锁交互；已打开则隐藏；未打开且游戏前台时呼出。"""
+        """地图快捷键：局内先开穿透小地图，再展开大图，再关闭。"""
         if not self.cfg.maps.enabled:
             return
-        if self.map_viewer.isVisible():
-            if not self.map_viewer.is_hud_locked or game_is_foreground:
-                self.map_viewer.toggle_visible()
+        if self.map_viewer.isVisible() and not self.map_viewer.is_hud_locked:
+            self.map_viewer.hide()
         elif game_is_foreground:
-            self.map_viewer.toggle_visible()
+            self.map_viewer.toggle_visible(prefer_hud=True)
 
     def _on_toggle_map_from_tray(self) -> None:
         if self.cfg.maps.enabled:

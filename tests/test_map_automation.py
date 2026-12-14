@@ -65,7 +65,8 @@ def scene(tmp_path, monkeypatch):
     world.write = write
     world.win = map_viewer.MapViewerWindow(
         MapConfig(
-            maps_dir=str(tmp_path / "maps"), screenshots_dir=str(shots), logs_dir=str(tmp_path)
+            maps_dir=str(tmp_path / "maps"), screenshots_dir=str(shots), logs_dir=str(tmp_path),
+            auto_show_hud=True,
         ),
         cache_dir=tmp_path,
         state_file=tmp_path / "ui.json",
@@ -131,6 +132,292 @@ def test_raid_focus_timer_and_same_map_next_raid(scene):
     w.toggle_visible()
     scene.write("application|Location: bigmap, raidId: B")
     assert not w.isVisible() and len(scene.sent) == 3
+
+
+@pytest.fixture
+def manual_scene(scene):
+    """本轮默认；原 scene 显式选用进局自动显示，继续覆盖保存的旧偏好。"""
+    scene.win.apply_config(replace(scene.win._cfg, auto_show_hud=False))
+    return scene
+
+
+def test_default_hotkey_opens_nonactivating_hud_and_updates_coordinates(manual_scene, monkeypatch):
+    from PySide6.QtCore import Qt
+
+    from tkf_price.main import TarkovPriceApp
+
+    scene = manual_scene
+    w = scene.win
+    runtime = SimpleNamespace(cfg=AppConfig(maps=w._cfg), map_viewer=w)
+    activate = Mock()
+    monkeypatch.setattr(w, "activateWindow", activate)
+    monkeypatch.setattr(w, "raise_", activate)
+    scene.active = True
+    scene.write("application|Location: bigmap, raidId: A\napplication|GameStarting")
+    scene.write("application|GameStarted")
+    assert not w.isVisible() and not scene.sent
+    TarkovPriceApp._on_map_toggle_requested(runtime, True)
+    assert w.isVisible() and w.is_hud_locked and scene.sent == [100]
+    assert w.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert w.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    activate.assert_not_called()
+    first = scene.shots / "2026-12-14[14-10]_10, 2, -90_0, 0, 0, 1_15 (0).png"
+    first.touch()
+    w._poll_tarkov_screenshots()
+    assert w._last_coord.x == 10 and w._canvas._player_pos_uv is not None
+    scene.clock = 104.999
+    scene.write("tick")
+    assert scene.sent == [100]
+    scene.clock = 105
+    scene.write("tick")
+    assert scene.sent == [100, 105]
+    second = scene.shots / "2026-12-14[14-11]_20, 2, -80_0, 0, 0, 1_15 (0).png"
+    second.touch()
+    os.utime(second, (first.stat().st_mtime + 10,) * 2)
+    w._poll_tarkov_screenshots()
+    assert w._last_coord.x == 20 and first.exists() and second.exists()
+    TarkovPriceApp._on_map_toggle_requested(runtime, True)
+    assert w.isVisible() and not w.is_hud_locked
+    TarkovPriceApp._on_map_toggle_requested(runtime, False)
+    scene.clock = 110
+    scene.write("tick")
+    assert not w.isVisible() and scene.sent == [100, 105]
+
+
+@pytest.mark.parametrize("interruption", ["background", "pause"])
+def test_manually_opened_hud_resumes_only_in_same_raid(manual_scene, interruption):
+    scene = manual_scene
+    w = scene.win
+    scene.active = True
+    scene.write("application|Location: bigmap, raidId: A\napplication|GameStarted")
+    w.toggle_visible(prefer_hud=True)
+    assert scene.sent == [100]
+    if interruption == "background":
+        scene.active = False
+    else:
+        w.set_paused(True)
+    scene.clock = 105
+    scene.write("tick")
+    assert not w.isVisible() and scene.sent == [100]
+    scene.active = True
+    w.set_paused(False)
+    scene.write("tick")
+    assert w.isVisible() and w.is_hud_locked and scene.sent == [100, 105]
+    # 展开后 M 回小图；Esc 关闭后同局轮询不能再次弹出。
+    w.toggle_visible(prefer_hud=True)
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    QTest.keyClick(w, Qt.Key.Key_M)
+    assert w.is_hud_locked
+    w.toggle_visible(prefer_hud=True)
+    QTest.keyClick(w, Qt.Key.Key_Escape)
+    scene.clock += 5
+    scene.write("tick")
+    assert not w.isVisible() and scene.sent == [100, 105]
+
+
+@pytest.mark.parametrize("end_first", [False, True])
+@pytest.mark.parametrize("next_map", ["bigmap", "factory4_day"])
+def test_manual_hud_does_not_carry_into_another_raid(manual_scene, end_first, next_map):
+    scene = manual_scene
+    w = scene.win
+    scene.active = True
+    scene.write("application|Location: bigmap, raidId: A\napplication|GameStarted")
+    w.toggle_visible(prefer_hud=True)
+    previous = w.raid_session["serial"]
+    w.apply_screenshot_coord(ScreenshotCoord(10, 2, 5, 0, 0, 0, 1, 0))
+    if end_first:
+        scene.write("application|GameStopped")
+        assert not w.isVisible() and w._last_coord is None
+    scene.clock += 5
+    scene.write(f"application|Location: {next_map}, raidId: B\napplication|GameStarted")
+    assert w.raid_session["serial"] > previous
+    assert not w.isVisible() and w._last_coord is None and scene.sent == [100]
+    scene.write("tick")
+    assert not w.isVisible() and scene.sent == [100]
+    w.toggle_visible(prefer_hud=True)
+    assert w.isVisible() and w.is_hud_locked and scene.sent == [100, 105]
+
+
+@pytest.mark.parametrize("end_first", [False, True])
+def test_late_unanswered_capture_cannot_locate_the_next_raid(manual_scene, end_first):
+    scene = manual_scene
+    w = scene.win
+    scene.active = True
+    scene.write("application|Location: bigmap, raidId: A\napplication|GameStarted")
+    assert w.toggle_visible(prefer_hud=True)
+    if end_first:
+        scene.write("application|GameStopped")
+    scene.clock = 101
+    scene.write("application|Location: factory4_day, raidId: B\napplication|GameStarted")
+    assert not w.isVisible() and scene.sent == [100]
+    assert w.toggle_visible(prefer_hud=True)
+    late = scene.shots / "2026-12-14[14-10]_10, 2, -90_0, 0, 0, 1_15 (0).png"
+    late.touch()
+    w._poll_tarkov_screenshots()
+    assert w._last_coord is None and not w._player_trail_uv and scene.sent == [100]
+    scene.clock = 108
+    scene.write("tick")
+    w._poll_tarkov_screenshots()
+    assert scene.sent == [100, 108] and w._last_coord is None
+    fresh = scene.shots / "2026-12-14[14-11]_20, 2, -80_0, 0, 0, 1_15 (0).png"
+    fresh.touch()
+    os.utime(fresh, (late.stat().st_mtime + 10,) * 2)
+    w._poll_tarkov_screenshots()
+    assert w._last_coord.x == 20 and fresh.exists() and late.exists()
+
+
+def test_rapid_close_reopen_does_not_reset_capture_deadline(manual_scene):
+    scene = manual_scene
+    w = scene.win
+    scene.active = True
+    scene.write("application|Location: bigmap\napplication|GameStarted")
+    for _ in range(4):
+        assert w.toggle_visible(prefer_hud=True)
+        assert w.toggle_visible(prefer_hud=True)
+        assert not w.toggle_visible(prefer_hud=True)
+    assert scene.sent == [100]
+    scene.clock = 104.999
+    w.toggle_visible(prefer_hud=True)
+    assert scene.sent == [100]
+    scene.clock = 105
+    scene.write("tick")
+    assert scene.sent == [100, 105]
+
+
+@pytest.mark.parametrize("setting,value", [
+    ("read_only", True), ("auto_screenshot_interval", 0),
+    ("auto_track_screenshots", False), ("auto_switch_from_logs", False),
+    ("enabled", False), ("screenshot_hotkey", ""),
+])
+def test_hotkey_preserves_capture_opt_outs(manual_scene, setting, value):
+    scene = manual_scene
+    w = scene.win
+    scene.active = True
+    w.apply_config(replace(w._cfg, **{setting: value}))
+    scene.write("application|Location: bigmap\napplication|GameStarted")
+    w.toggle_visible(prefer_hud=True)
+    scene.clock += 30
+    scene.write("tick")
+    assert not scene.sent
+    if setting == "enabled":
+        assert not w.isVisible()
+    elif setting == "auto_switch_from_logs":
+        assert w.isVisible() and not w.is_hud_locked
+    else:
+        assert w.isVisible() and w.is_hud_locked
+
+
+def test_hotkey_uses_saved_screenshot_binding_and_honors_live_focus(manual_scene):
+    scene = manual_scene
+    w = scene.win
+    w.apply_config(replace(w._cfg, screenshot_hotkey="F8"))
+    scene.write("application|Location: bigmap\napplication|GameStarted")
+    assert not w.toggle_visible(prefer_hud=True)
+    scene.active = True
+    w.set_paused(True)
+    assert not w.toggle_visible(prefer_hud=True) and not scene.sent
+    w.set_paused(False)
+    assert w.toggle_visible(prefer_hud=True)
+    assert scene.keys == ["F8"]
+
+
+def test_unconfirmed_raid_and_tray_keep_manual_full_map(manual_scene):
+    from tkf_price.main import TarkovPriceApp
+
+    scene = manual_scene
+    w = scene.win
+    runtime = SimpleNamespace(cfg=AppConfig(maps=w._cfg), map_viewer=w)
+    scene.active = True
+    # 构造时已存在的历史 GameStarted 不授权自动定位。
+    assert not w.raid_session["live"]
+    TarkovPriceApp._on_map_toggle_requested(runtime, True)
+    assert w.isVisible() and not w.is_hud_locked and not scene.sent
+    w.hide()
+    scene.write("application|Location: bigmap\napplication|GameStarted")
+    TarkovPriceApp._on_toggle_map_from_tray(runtime)
+    assert w.isVisible() and not w.is_hud_locked and not scene.sent
+
+
+def test_hud_opened_before_a_confirmed_raid_is_not_carried_forward(manual_scene):
+    scene = manual_scene
+    w = scene.win
+    scene.active = True
+    w.toggle_visible(prefer_hud=True)
+    w.set_hud_locked(True)
+    assert w.isVisible() and w.is_hud_locked and not scene.sent
+    scene.write("application|Location: bigmap, raidId: A\napplication|GameStarted")
+    assert not w.isVisible() and not scene.sent
+
+
+@pytest.mark.parametrize("suspended", [False, True])
+def test_disabling_raid_entry_opt_in_cancels_existing_display_intent(scene, suspended):
+    w = scene.win
+    scene.active = True
+    scene.write("application|Location: bigmap\napplication|GameStarted")
+    assert scene.sent == [100]
+    if suspended:
+        scene.active = False
+        scene.write("tick")
+    w.apply_config(replace(w._cfg, auto_show_hud=False))
+    assert not w.isVisible()
+    scene.active = True
+    scene.clock += 5
+    scene.write("tick")
+    assert not w.isVisible() and scene.sent == [100]
+
+
+def test_queued_hotkey_does_not_activate_full_map_after_game_loses_focus(manual_scene, monkeypatch):
+    from tkf_price.main import TarkovPriceApp
+
+    scene = manual_scene
+    w = scene.win
+    runtime = SimpleNamespace(cfg=AppConfig(maps=w._cfg), map_viewer=w)
+    scene.active = True
+    scene.write("application|Location: bigmap, raidId: A\napplication|GameStarted")
+    TarkovPriceApp._on_map_toggle_requested(runtime, True)
+    assert w.isVisible() and w.is_hud_locked
+    scene.active = False
+    activate = Mock()
+    monkeypatch.setattr(w, "activateWindow", activate)
+    monkeypatch.setattr(w, "raise_", activate)
+    TarkovPriceApp._on_map_toggle_requested(runtime, True)
+    assert not w.isVisible() and scene.sent == [100]
+    activate.assert_not_called()
+    scene.active = True
+    scene.write("tick")
+    assert w.isVisible() and w.is_hud_locked and scene.sent == [100]
+    activate.assert_not_called()
+
+
+def test_focus_lost_while_hotkey_opens_never_falls_back_to_activating_map(manual_scene, monkeypatch):
+    scene = manual_scene
+    w = scene.win
+    scene.active = True
+    scene.write("application|Location: bigmap\napplication|GameStarted")
+    # 第一次入口检查在前台；日志轮询与后续检查时已切到其他应用。
+    monkeypatch.setattr(w, "_game_foreground", Mock(side_effect=[True, False, False]))
+    activate = Mock()
+    monkeypatch.setattr(w, "activateWindow", activate)
+    monkeypatch.setattr(w, "raise_", activate)
+    assert not w.toggle_visible(prefer_hud=True)
+    assert not w.isVisible() and not scene.sent
+    activate.assert_not_called()
+
+
+@pytest.mark.parametrize("setting,value", [("read_only", True), ("auto_screenshot_interval", 0)])
+def test_manual_hud_stays_visible_when_stopping_location_updates(manual_scene, setting, value):
+    scene = manual_scene
+    w = scene.win
+    scene.active = True
+    scene.write("application|Location: bigmap\napplication|GameStarted")
+    w.toggle_visible(prefer_hud=True)
+    assert scene.sent == [100]
+    w.apply_config(replace(w._cfg, **{setting: value}))
+    scene.clock += 5
+    scene.write("tick")
+    assert w.isVisible() and w.is_hud_locked and scene.sent == [100]
 
 
 def test_paused_unanswered_and_disabled_capture(scene):

@@ -1494,7 +1494,7 @@ class OcrEngine:
                 qfb = self._parse_stack_qty(tfb, max_stack)
                 if qfb is not None and cfb >= 0.55 and (best_qty is None or cfb > best_conf):
                     return qfb
-        if best_qty is not None and (best_conf >= 0.50 or best_qty >= 10):
+        if best_qty is not None and best_conf >= 0.50:
             return best_qty
         return 1
 
@@ -1504,48 +1504,57 @@ class OcrEngine:
             return None
         raw = text.strip()
         if "/" in raw:
-            # 弹药/护甲/医疗的 "30/30" 属于耐久或装弹比，绝非堆叠；现金无耐久，'/' 常来自左下角带出对勾误识（如 "/ 185"）
-            if max_stack < 1000:
+            # 资源比值不是堆叠数；仅保留货币左侧独立笔画的既有兼容格式。
+            if max_stack < 1000 or re.fullmatch(r"0?\s*/\s*[^/]+", raw) is None:
                 return None
-            raw = raw.rsplit("/", 1)[-1].strip()
-            if not raw:
-                return None
-        # 常见 OCR 数字纠偏（仅作用于纯数字区，如单字符 '8' 易被读成 'B'）
-        # 现金格中仅合并千分位空格（如 "10 000" / "1 149"），绝不把左下角 ✓ 勾误识出的 "7 75" 粘连成 "775"！
+            raw = raw.split("/", 1)[1].strip()
         if max_stack >= 1000:
-            raw_spaced = re.sub(r"(\d)\s+(?=\d{3}(?:\D|$))", r"\1", raw)
-        else:
-            raw_spaced = raw.replace(" ", "")
+            raw = raw.lstrip("✓✔").strip()
+            if raw[:1] in ("₽", "$", "€"):
+                raw = raw[1:].strip()
+            elif raw[-1:] in ("₽", "$", "€"):
+                raw = raw[:-1].strip()
+        # 形近字符可作为数字，但整段文本必须满足数量格式，不能从标签中提取数字子串。
         cleaned = (
-            raw_spaced
+            raw
             .replace("B", "8")
             .replace("S", "5")
             .replace("Z", "2")
-            .replace(",", "")
             .replace("O", "0")
             .replace("o", "0")
             .replace("l", "1")
             .replace("I", "1")
         )
-        matches = list(_STACK_NUM_RE.finditer(cleaned))
-        if not matches:
+        if max_stack >= 1000:
+            suffix = cleaned[-1:] if cleaned[-1:] in ("k", "K") else ""
+            number = cleaned[:-1].strip() if suffix else cleaned
+            if re.fullmatch(r"\d{1,3}(?:,\d{3})+", number):
+                number = number.replace(",", "")
+            elif re.fullmatch(r"\d{1,3}(?:\s+\d{3})+", number):
+                number = re.sub(r"\s+", "", number)
+            elif not suffix:
+                # 保留一个独立左侧噪声字形加短金额；不合并成更大的金额。
+                left_noise = re.fullmatch(r"\d\s+(\d{1,2})", number)
+                if left_noise is not None:
+                    number = left_noise.group(1)
+            cleaned = number + suffix
+        m = _STACK_NUM_RE.fullmatch(cleaned)
+        if m is None:
             return None
-        # 取最靠右的数字段（避免左侧杂纹被读成前缀数字）
-        m = matches[-1]
+        whole, _, fraction = m.group(1).partition(".")
+        if (fraction or m.group(2)) and (max_stack < 1000 or not m.group(2)):
+            return None
+        fraction = fraction.rstrip("0")
+        if len(fraction) > 3:
+            return None
         try:
-            val = float(m.group(1))
+            qty = int(whole)
+            if m.group(2):
+                qty = qty * 1000 + int(fraction.ljust(3, "0") or "0")
         except ValueError:
             return None
-        if m.group(2):
-            val *= 1000.0
-        qty = int(round(val))
         if 1 <= qty <= max_stack:
             return qty
-        # 若超上限（例如把左边残留 ✓ 勾误读成 "160" 实际是 "60"），尝试截取末 2 位校验
-        if max_stack <= 100 and qty > max_stack:
-            tail = qty % 100
-            if 1 <= tail <= max_stack:
-                return tail
         return None
 
     def read_hover_tooltip(

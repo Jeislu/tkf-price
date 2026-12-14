@@ -29,12 +29,30 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      REFERENCE_SHA: "31ca77543d2702faa9c2e1f8b190d4728bbaaa38"
+      PREPARE_EVAL: ${{ github.event_name == 'push' || (!inputs.local_trial && inputs.eval_manifest == 'release-eval/manifest.json' && inputs.eval_baseline == 'release-eval/baseline.json' && inputs.eval_data_dir == 'release-eval/data') }}
     defaults:
       run:
         shell: pwsh
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the independent recognition reference
+        if: env.PREPARE_EVAL == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REFERENCE_SHA }}
+          path: build/reference
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -47,7 +65,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           uv venv --clear --python 3.12
-          uv pip install -e ".[windows,dev]" pyinstaller
+          uv sync --frozen --extra windows --extra dev
+          uv pip install pyinstaller
 
       - name: Run Windows regression tests and lint
         run: |
@@ -55,6 +74,25 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           .venv\Scripts\python.exe -m pytest -q
           .venv\Scripts\ruff.exe check src/ tests/ scripts/
+          .venv\Scripts\python.exe scripts/eval_public_inventory.py
+
+      - name: Prepare the pinned evaluation inputs
+        if: env.PREPARE_EVAL == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          .venv\Scripts\python.exe scripts/prepare_release_eval.py --cache build/asset-cache --output release-eval --fetch
+
+      - name: Measure the reference with the same images and scorer
+        if: env.PREPARE_EVAL == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PYTHONPATH = (Resolve-Path build/reference/src).Path
+          .venv\Scripts\python.exe scripts/eval_all_cases.py --record-reference $env:REFERENCE_SHA `
+            --manifest release-eval/manifest.json --data-dir release-eval/data --out-dir build/reference-scores `
+            --state-gate-mode e2e --detector rtmdet --no-renders --cold-start-check
+          Copy-Item build/reference-scores/price_score_e2e.json release-eval/baseline.json
 
       - name: Build, self-check and package Windows release
         env:
@@ -68,12 +106,27 @@ jobs:
           if ($env:TKF_LOCAL_TRIAL -eq 'true') {
             .venv\Scripts\python.exe scripts/build_windows_release.py --smoke-test --local-trial --output tkf-price-windows-x64-trial.zip
           } else {
-            .venv\Scripts\python.exe scripts/build_windows_release.py --smoke-test --output tkf-price-windows-x64.zip `
+            .venv\Scripts\python.exe scripts/build_windows_release.py --smoke-test --output tkf-price-windows-x64.zip --work-dir build/package `
               --eval-manifest $env:TKF_EVAL_MANIFEST --eval-baseline $env:TKF_EVAL_BASELINE --eval-data-dir $env:TKF_EVAL_DATA_DIR
           }
+
+      - name: Retain regression evidence
+        if: always() && env.PREPARE_EVAL == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: recognition-evidence
+          path: |
+            release-eval/manifest.json
+            release-eval/baseline.json
+            build/reference-scores/all_cases_report.json
+            build/package/evaluation/*/all_cases_report.json
+            build/package/evaluation/*/regression_gate.json
+            build/package/evaluation/*/price_score_e2e.json
+          retention-days: 14
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ github.event_name == 'workflow_dispatch' && inputs.local_trial && 'tkf-price-windows-x64-trial' || 'tkf-price-windows-x64' }}
           path: tkf-price-windows-x64*.zip
+          if-no-files-found: error

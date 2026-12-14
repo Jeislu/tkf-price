@@ -279,6 +279,77 @@ class HybridVisionPipeline:
         db = getattr(self, "db", None)
         return getattr(db, "pricing_token", getattr(db, "_snap", db))
 
+    def _visible_key_label(self, item: ItemRecord) -> tuple[str, str]:
+        short = item.short_name
+        if self.cfg.game.lang.lower() == "en":
+            short = item.en_short_name or short
+        return normalize_text(short), (item.background_color or "default").strip().lower()
+
+    def _guard_key_price_ambiguity(
+        self,
+        rec: RecognitionResult,
+        icon_index: IconIndex | None = None,
+    ) -> RecognitionResult:
+        """同图同简称的钥匙有多种报价时，需用明确的完整名称消歧。"""
+        item = rec.item
+        if item is None or not any(tag in ("keys", "key") for tag in item.tags):
+            return rec
+        item = self.db.get(item.uid) or item
+        if item.best_price <= 0:
+            return rec
+        label = self._visible_key_label(item)
+        if not label[0]:
+            return rec
+        index = icon_index if icon_index is not None else self.icon_index
+        identical_uids = index.get_identical_icon_uids(item.uid, item.width, item.height)
+        plausible = [item]
+        for uid in identical_uids:
+            if uid == item.uid:
+                continue
+            other = self.db.get(uid)
+            if (
+                other is not None
+                and other.best_price > 0
+                and any(tag in ("keys", "key") for tag in other.tags)
+                and self._visible_key_label(other) == label
+            ):
+                plausible.append(other)
+        if len(plausible) < 2 or self.fusion_matcher.is_price_consistent_set(plausible):
+            return rec
+        if rec.matched_via in ("hover_ocr", "inspect_item") and rec.ocr_text:
+            # 模糊分数相同或缺失房号时，不能按数据库的候选顺序选价。
+            text = normalize_text(rec.ocr_text)
+            exact = [
+                candidate for candidate in plausible
+                if text and text in (normalize_text(candidate.name), normalize_text(candidate.en_name))
+            ]
+            if exact and exact[0].uid == item.uid and (
+                len(exact) == 1 or self.fusion_matcher.is_price_consistent_set(exact)
+            ):
+                return rec
+        return replace(
+            rec,
+            item=None,
+            confidence=0.0,
+            is_low_confidence=True,
+            matched_via="ambiguous_twin",
+            override_price=0,
+            detail_text="",
+        )
+
+    def key_price_update_affects(self, rec: RecognitionResult, updated_uid: str) -> bool:
+        """报价回调是否涉及当前简称格的同图钥匙；不修改识别结果或视觉线程状态。"""
+        item = rec.item
+        if item is None or not any(tag in ("keys", "key") for tag in item.tags):
+            return False
+        other = self.db.get(updated_uid)
+        if other is None or not any(tag in ("keys", "key") for tag in other.tags):
+            return False
+        label = self._visible_key_label(item)
+        if not label[0] or self._visible_key_label(other) != label:
+            return False
+        return updated_uid in self.icon_index.get_identical_icon_uids(item.uid, item.width, item.height)
+
     def _refresh_price_dependent_caches(self) -> object | None:
         """真实改价可能影响任意分支的价格拒识；同金额报价保持复用，历史对象保持冻结。"""
         token = self._current_pricing_token()
@@ -424,12 +495,14 @@ class HybridVisionPipeline:
 
         if is_static_frame and self._last_output is not None:
             reused_results = [
-                replace(
-                    r,
-                    matched_via=(
-                        r.matched_via
-                        if r.is_low_confidence or r.matched_via == "hover_ocr" or r.matched_via.startswith("inspect_")
-                        else "cache"
+                self._guard_key_price_ambiguity(
+                    replace(
+                        r,
+                        matched_via=(
+                            r.matched_via
+                            if r.is_low_confidence or r.matched_via == "hover_ocr" or r.matched_via.startswith("inspect_")
+                            else "cache"
+                        ),
                     ),
                 )
                 for r in self._last_output.results
@@ -737,6 +810,7 @@ class HybridVisionPipeline:
         if recovered:
             final_results.extend(recovered)
         self.cache.prune_stale()
+        final_results = [self._guard_key_price_ambiguity(rec, icon_index) for rec in final_results]
 
         # 方案 C：悬停精查兜底（低置信度自动触发，或手动快捷键强制触发）
         if cursor_pos is not None:
@@ -1735,6 +1809,25 @@ class HybridVisionPipeline:
                         results[idx_i] = enh_fused
         stage_ms["wave3"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
+        # 完整彩色钥匙格：仅补读短顶栏，仍须真实读出完整简称并通过原融合护栏。
+        t_stage = time.perf_counter()
+        key_title_attempts = 0
+        for idx_i, current in enumerate(results):
+            if key_title_attempts >= 4 or (
+                self._active_budget_deadline_ts > 0
+                and time.perf_counter() >= self._active_budget_deadline_ts - 0.20
+            ):
+                break
+            if current.matched_via != "unknown":
+                continue
+            recovered, attempted = self._try_recover_key_title(
+                current, valid_cells[idx_i][1], merged_cands[idx_i],
+                icon_index=icon_index, deep_index=deep_index, q_embs=q_embs_list[idx_i],
+            )
+            key_title_attempts += int(attempted)
+            results[idx_i] = recovered
+        stage_ms["key_title"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
+
         # 对 Wave 2 因超密满仓超时未及 DBNet 的残留格，仅在极高视觉置信且非孪生时放行（严防慢帧预算抖动漏出未经 OCR 核验的低分纯视觉误标！）
         t_stage = time.perf_counter()
         for idx_i in need_wave2:
@@ -2012,9 +2105,8 @@ class HybridVisionPipeline:
                 self._active_stack_cache[s_key] = stk_val
                 rec.stack_count = stk_val
 
-        final_results: list[RecognitionResult] = results
-        if inspect_results:
-            final_results.extend(inspect_results)
+        results.extend(inspect_results)
+        final_results = [self._guard_key_price_ambiguity(rec, icon_index) for rec in results]
 
         # 3) 若玩家把鼠标停在某件特殊改枪/未知物品上按 F2，同步执行一次悬停 Tooltip 全名精查转正
         if cursor_pos is not None and (time.perf_counter() - t0) * 1000.0 < (budget_ms - 20.0):
@@ -2063,18 +2155,21 @@ class HybridVisionPipeline:
         """快捷键锁屏状态下，鼠标驻留于未识别/低置信格时触发一次按需 Tooltip 精查并刷新价签（绝不覆盖高置信已标格）。"""
         if cursor_pos is None or not locked_out.results:
             return False
-        before_ids = [(r.item.uid if r.item else None, r.is_low_confidence) for r in locked_out.results]
+        # 挂单异步变化后，界面可能已隐藏了原先高置信的价格。锁屏线程也要允许在该格精查。
+        before_ids = [(r.item.uid if r.item else None, r.is_low_confidence, r.matched_via) for r in locked_out.results]
+        results = [self._guard_key_price_ambiguity(r) for r in locked_out.results]
         self._maybe_refine_on_hover(
             bgr_frame=bgr_frame,
-            results=locked_out.results,
+            results=results,
             cursor_pos=cursor_pos,
             cell_px=locked_out.cell_px,
             force=False,
             now=time.monotonic(),
         )
-        after_ids = [(r.item.uid if r.item else None, r.is_low_confidence) for r in locked_out.results]
+        after_ids = [(r.item.uid if r.item else None, r.is_low_confidence, r.matched_via) for r in results]
         if after_ids == before_ids:
             return False
+        locked_out.results = results
         new_tags: list[OverlayTag] = []
         for rec in locked_out.results:
             tag = build_overlay_tag(rec, self.cfg.display)
@@ -2085,6 +2180,88 @@ class HybridVisionPipeline:
             new_tags, locked_out.grid_regions, self.cfg.display
         )
         return True
+
+    def _try_recover_key_title(
+        self,
+        current: RecognitionResult,
+        bgr_crop: np.ndarray,
+        visual_cands: list[VisualCandidate],
+        *,
+        icon_index: IconIndex,
+        deep_index: DeepVisualIndex | None,
+        q_embs: tuple[np.ndarray, np.ndarray | None, np.ndarray | None] | None,
+    ) -> tuple[RecognitionResult, bool]:
+        """颜色/轮廓只触发重读；完整文本和原融合共同决定是否展示，不凭颜色选价。"""
+        cell = current.cell
+        if (
+            current.matched_via != "unknown" or current.item is not None
+            or not self.ocr.enabled or not visual_cands
+            or (cell.cols, cell.rows) != (1, 1)
+            or bgr_crop is None or bgr_crop.ndim != 3 or min(bgr_crop.shape[:2]) < 20
+            or not hasattr(self.ocr, "read_short_name_from_box_with_probs")
+        ):
+            return current, False
+        ref = self._active_cell_px
+        if ref <= 20 or min(cell.w, cell.h) < ref * 0.94 or max(cell.w, cell.h) > ref * 1.08:
+            return current, False
+        top = visual_cands[0]
+        item = self.db.get(top.uid)
+        if (
+            item is None or not any(t in ("keys", "key") for t in item.tags)
+            or item.best_price <= 0 or (item.width, item.height) != (1, 1)
+            or not np.isfinite(top.score)
+            or top.score < max(0.80, self.cfg.vision.fused_confidence) or top.has_visual_twin
+        ):
+            return current, False
+        names = {normalize_text(item.short_name), normalize_text(item.en_short_name)} - {""}
+        old_text = normalize_text(current.ocr_text)
+        if len(old_text) >= 2 and current.ocr_conf >= 0.90 and old_text not in names:
+            return current, False
+        observed = self._extract_fg_color_stats(bgr_crop)
+        template = icon_index.get_fg_color_stats(item.uid, False)
+        if (
+            observed is None or template is None
+            or not np.all(np.isfinite(observed)) or not np.all(np.isfinite(template))
+            or observed[3] < 35 or template[3] < 35
+            or abs(observed[1] - template[1]) > 12 or abs(observed[2] - template[2]) > 12
+        ):
+            return current, False
+        details = icon_index.score_specific_uids_detailed(bgr_crop, 1, 1, [item.uid])
+        combined, color, edge = details.get(item.uid, (0.0, 0.0, 0.0))
+        if not np.all(np.isfinite((combined, color, edge))) or combined < 0.93 or color < 0.88 or edge < 0.88:
+            return current, False
+        h, w = bgr_crop.shape[:2]
+        attempted = False
+        # 右上角的浅灰字三个通道接近，扣除通道极差可压暗彩色底纹。
+        # 先读较宽的顶栏，再用稍高的窄框保留汉字底部笔画。
+        for left, bottom in ((0.50, 0.18), (0.58, 0.20)):
+            if self._active_budget_deadline_ts > 0 and time.perf_counter() >= self._active_budget_deadline_ts - 0.12:
+                break
+            roi = bgr_crop[1:max(7, round(h * bottom)), round(w * left):w - 1]
+            low = roi.min(axis=2)
+            gray = cv2.subtract(low, roi.max(axis=2) - low)
+            strip = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            attempted = True
+            text, conf, probs = self.ocr.read_short_name_from_box_with_probs(
+                strip, (0, 0, strip.shape[1], strip.shape[0]), allow_inv_pass=False,
+            )
+            norm = normalize_text(text)
+            if not np.isfinite(conf) or conf < 0.85 or len(norm) < 2:
+                continue
+            if norm not in names:
+                return replace(current, matched_via="price_ambiguous", ocr_text=text, ocr_conf=conf), attempted
+            fused = self._fuse_visual_and_shortname(
+                cell=cell, bgr_crop=bgr_crop, visual_cands=visual_cands,
+                ocr_text=text, ocr_conf=conf, rec_probs=probs, q_embs=q_embs,
+                icon_index=icon_index, deep_index=deep_index,
+            )
+            if fused is not None and fused.matched_via in _PROTECTED_REJECT_MODES:
+                return fused, attempted
+            if fused is not None and fused.item is not None and fused.item.uid == item.uid and not fused.is_low_confidence:
+                return self._guard_key_price_ambiguity(fused, icon_index), attempted
+            # 原融合拒识（包括近色/同图价格歧义）不能靠再次重读绕过。
+            return current, attempted
+        return current, attempted
 
     def _fallback_visual_decision(
         self,
@@ -4165,19 +4342,22 @@ class HybridVisionPipeline:
             )
 
         best_item = self._prefer_weapon_preset(decision.item, cell)
-        return RecognitionResult(
-            cell=cell,
-            item=best_item,
-            confidence=decision.confidence,
-            is_low_confidence=decision.is_low_confidence,
-            matched_via=decision.matched_via,
-            ocr_text=ocr_text,
-            ocr_conf=ocr_conf,
-            stack_count=(
-                observed_ammo_stack
-                if (best_item is not None and observed_ammo_stack > 1 and "ammo" in best_item.tags)
-                else 1
+        return self._guard_key_price_ambiguity(
+            RecognitionResult(
+                cell=cell,
+                item=best_item,
+                confidence=decision.confidence,
+                is_low_confidence=decision.is_low_confidence,
+                matched_via=decision.matched_via,
+                ocr_text=ocr_text,
+                ocr_conf=ocr_conf,
+                stack_count=(
+                    observed_ammo_stack
+                    if (best_item is not None and observed_ammo_stack > 1 and "ammo" in best_item.tags)
+                    else 1
+                ),
             ),
+            i_idx,
         )
 
     def _prefer_weapon_preset(
@@ -4322,6 +4502,8 @@ class HybridVisionPipeline:
             ocr_text=tooltip_text,
             stack_count=qty,
         )
+        if self._guard_key_price_ambiguity(upgraded).item is None:
+            return
         results[target_idx] = upgraded
         self.cache.upgrade_with_hover(upgraded)
         logger.debug("悬停精查命中: %s -> %s (%.1f)", tooltip_text, matched_item.name, text_score)

@@ -5,7 +5,7 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 
 def _load_source_bootstrap():

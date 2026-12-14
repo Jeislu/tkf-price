@@ -17,9 +17,11 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +34,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from auto_gt_scorer import compare_reports, format_scorecard, load_gt_map, score_report  # noqa: E402
 
-from tkf_price.config import load_config  # noqa: E402
+from tkf_price.config import DEFAULT_CONFIG_PATH, load_config  # noqa: E402
 from tkf_price.data.deep_embedder import DINOV2_MODEL_FILENAME, DeepVisualIndex  # noqa: E402
 from tkf_price.data.icon_index import IconIndex  # noqa: E402
 from tkf_price.data.price_db import PriceDatabase  # noqa: E402
@@ -53,13 +55,24 @@ def image_identity(image) -> str:
 
 def _dump_items(out: FrameOutput) -> list[dict[str, Any]]:
     """将单帧 `FrameOutput` 序列化为评分器可直接消费的完整结构体（含 uid / unit_price / total_price）。"""
-    tag_by_xy = {(t.x, t.y, t.w, t.h): t for t in out.tags}
-    items_dump: list[dict[str, Any]] = []
+    tags_by_xy = defaultdict(deque)
+    for index, tag in enumerate(out.tags):
+        tags_by_xy[(tag.x, tag.y, tag.w, tag.h)].append(index)
+    used_tags: set[int] = set()
+    pairs = []
     for rec in out.results:
         c = rec.cell
-        tag = tag_by_xy.get((c.x, c.y, c.w, c.h))
-        it = rec.item
-        qty = max(1, int(rec.stack_count))
+        queue = tags_by_xy[(c.x, c.y, c.w, c.h)]
+        index = queue.popleft() if queue else None
+        if index is not None:
+            used_tags.add(index)
+        pairs.append((rec, out.tags[index] if index is not None else None))
+    pairs.extend((None, tag) for index, tag in enumerate(out.tags) if index not in used_tags)
+    items_dump: list[dict[str, Any]] = []
+    for rec, tag in pairs:
+        c = rec.cell if rec is not None else tag
+        it = rec.item if rec is not None else None
+        qty = max(1, int(tag.stack_count if tag is not None else rec.stack_count))
         if tag is not None:
             unit_p = int(tag.unit_price)
             total_p = int(tag.price)
@@ -76,11 +89,11 @@ def _dump_items(out: FrameOutput) -> list[dict[str, Any]]:
                 "y": c.y,
                 "w": c.w,
                 "h": c.h,
-                "cols": c.cols,
-                "rows": c.rows,
-                "uid": it.uid if it else "",
-                "name": it.name if it else "",
-                "short_name": it.short_name if it else "",
+                "cols": getattr(c, "cols", 0),
+                "rows": getattr(c, "rows", 0),
+                "uid": tag.uid if tag is not None else it.uid if it else "",
+                "name": tag.item_name if tag is not None else it.name if it else "",
+                "short_name": it.short_name if it and (tag is None or tag.uid == it.uid) else tag.item_name if tag else "",
                 "price": unit_p,
                 "unit_price": unit_p,
                 "total_price": total_p,
@@ -88,15 +101,33 @@ def _dump_items(out: FrameOutput) -> list[dict[str, Any]]:
                 "price_text": tag.price_text if tag else "",
                 "is_weapon_base": bool(tag.is_weapon_base_estimate) if tag else False,
                 "tier": tag.tier.value if tag else "",
-                "is_low": bool(rec.is_low_confidence),
-                "conf": round(float(rec.confidence), 4),
-                "via": rec.matched_via,
-                "ocr": rec.ocr_text,
-                "ocr_conf": round(float(rec.ocr_conf), 3),
+                "is_low": bool(tag.is_low_confidence if tag is not None else rec.is_low_confidence),
+                "conf": round(float(tag.confidence if tag is not None else rec.confidence), 4),
+                "via": tag.matched_via if tag is not None else rec.matched_via,
+                "ocr": rec.ocr_text if rec is not None else "",
+                "ocr_conf": round(float(rec.ocr_conf), 3) if rec is not None else 0.0,
                 "tagged": tag is not None,
             }
         )
     return items_dump
+
+
+def _offline_evaluation(event: str, _args: tuple) -> None:
+    if event in {"socket.connect", "socket.sendto", "socket.getaddrinfo"}:
+        raise OSError("Offline evaluation requires preloaded local assets")
+
+
+def verify_reference_checkout(source: Path, revision: str) -> None:
+    """基线必须来自单独检出的旧版源码，不能拿本次候选或本地试跑结果做基线。"""
+    if (source == _SCRIPTS_DIR.parent or not (source / ".git").exists()
+            or not re.fullmatch("[0-9a-f]{40}", revision)):
+        raise ValueError("An independent checkout and full reference commit are required")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    status = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=all"], cwd=source, text=True,
+    )
+    if head != revision or status.strip() or (source / "config.yaml").exists():
+        raise ValueError("Reference checkout has changes or does not match the pinned commit")
 
 
 def main() -> int:
@@ -113,6 +144,7 @@ def main() -> int:
     )
     parser.add_argument("--gt-dir", type=Path, default=None, help="可选：外部 gt/*.json 目录（若 manifest 未含 gt_path）")
     parser.add_argument("--baseline", type=Path, default=None, help="发布回归所需的基线评分 JSON")
+    parser.add_argument("--record-reference", help="单独运行指定旧版的完整提交号，记录对照成绩，不判定发布")
     parser.add_argument("--local-run", action="store_true", help="本地试跑；报告明确标记，不能视为回归门禁通过")
     parser.add_argument("--data-dir", type=Path, default=None, help="显式指定本地评测数据库、索引和模型目录")
     parser.add_argument(
@@ -137,7 +169,17 @@ def main() -> int:
     if args.baseline is not None and not args.baseline.is_file():
         print(f"ERROR: baseline not found: {args.baseline}", file=sys.stderr)
         return 2
-    if args.baseline is None and not args.local_run:
+    if args.record_reference is not None:
+        if args.baseline or args.local_run or args.state_gate_mode != "e2e" or args.data_dir is None:
+            print("ERROR: reference recording requires isolated E2E inputs and no comparison", file=sys.stderr)
+            return 2
+        source = Path(sys.modules["tkf_price"].__file__).resolve().parents[2]
+        try:
+            verify_reference_checkout(source, args.record_reference)
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    elif args.baseline is None and not args.local_run:
         print("ERROR: --baseline is required for regression; use --local-run for a local trial", file=sys.stderr)
         return 2
     if args.state_gate_mode == "skip" and not args.local_run:
@@ -186,10 +228,11 @@ def main() -> int:
         seen_image_ids[digest] = entry["name"]
         image_sha256[entry["name"]] = digest
 
-    cfg = load_config()
+    cfg = load_config() if args.local_run else load_config(DEFAULT_CONFIG_PATH)
     cfg.vision.scan_timeout_sec = args.budget_sec
     data_dir = args.data_dir.resolve() if args.data_dir is not None else cfg.data.resolved_data_dir(base_dir=Path(__file__).resolve().parent.parent)
 
+    cfg.data.data_dir = str(data_dir)
     db = PriceDatabase(data_dir / "tarkov_prices.db")
     icon_idx = IconIndex.load(data_dir / "icon_index.npz")
     deep_idx = DeepVisualIndex.load(
@@ -223,6 +266,14 @@ def main() -> int:
         if rtmdet_det is not None
         else (f"yolo:{yolo_det.model_path.name}" if yolo_det is not None else "classical")
     )
+
+    if not args.local_run and (
+        not icon_idx.total_indexed or not deep_idx.enabled or not deep_idx.total_indexed
+        or (args.detector == "rtmdet" and rtmdet_det is None)
+        or ocr.active_rec_model != f"PP-OCRv6_{args.rec_model_type}"
+    ):
+        print("ERROR: regression requires working indices and requested models", file=sys.stderr)
+        return 2
 
     enable_ctc = not args.disable_ctc
     enable_lab = not args.disable_lab
@@ -310,25 +361,15 @@ def main() -> int:
             out_e2e = pipeline_e2e.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
             e2e_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-        if args.state_gate_mode == "skip":
+        if args.state_gate_mode in ("skip", "both"):
+            # 门控会占用扫描预算并可能复用预检结果。即使放行也要独立测量裸管线。
             t0 = time.perf_counter()
             out_skip = pipeline_skip.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        elif args.state_gate_mode == "e2e":
+        else:
             assert out_e2e is not None
             out_skip = out_e2e
             elapsed_ms = e2e_elapsed_ms
-        else:
-            # both 模式：若真实 E2E 状态门控已放行，后续扫描链路与 skip_state_gate=True 完全一致，直接复用避免重复耗时；
-            # 若真实 E2E 门控拦截（如负样本或漏唤醒正样本），再补跑一次 skip_state_gate=True 暴露裸管线抗误报能力！
-            assert out_e2e is not None
-            if out_e2e.inventory_open:
-                out_skip = out_e2e
-                elapsed_ms = e2e_elapsed_ms
-            else:
-                t0 = time.perf_counter()
-                out_skip = pipeline_skip.scan_snapshot_high_precision(im, max_budget_sec=args.budget_sec)
-                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         assert out_skip is not None
         render_out = out_e2e if (args.state_gate_mode == "e2e" and out_e2e is not None) else out_skip
@@ -411,7 +452,7 @@ def main() -> int:
         main_tag = int(report[target_name].get("e2e_tagged_count", report[target_name].get("tagged_count", 0)))
         main_uids = sorted(
             (int(it["x"]) // 8, int(it["y"]) // 8, str(it["uid"]))
-            for it in report[target_name].get("e2e_items", report[target_name].get("items", []))
+            for it in report[target_name].get("items_e2e", [])
             if it.get("tagged")
         )
         runs = []
@@ -426,11 +467,10 @@ def main() -> int:
                 for r in out.results
                 if r.item is not None and not r.is_low_confidence and r.stack_count > 1
             )
-            tag_boxes = {(t.x, t.y, t.w, t.h) for t in out.tags}
             run_uids = sorted(
-                (r.cell.x // 8, r.cell.y // 8, str(r.item.uid))
-                for r in out.results
-                if r.item is not None and (r.cell.x, r.cell.y, r.cell.w, r.cell.h) in tag_boxes
+                (int(item["x"]) // 8, int(item["y"]) // 8, str(item["uid"]))
+                for item in _dump_items(out)
+                if item["tagged"]
             )
             uid_diffs.append(len(set(main_uids).symmetric_difference(set(run_uids))))
             runs.append({"det": len(out.results), "tag": len(out.tags), "stk_gt1": stk_gt1, "ms": ms})
@@ -488,11 +528,16 @@ def main() -> int:
         "image_identity_version": IMAGE_IDENTITY_VERSION,
         "provenance": {
             "runtime": runtime,
-            "git_commit": git_commit,
+            "git_commit": args.record_reference or git_commit,
+            "evaluator_commit": git_commit,
+            "reference_commit": args.record_reference,
             "db_mode": "pve",
             "requested_rec_model_type": args.rec_model_type,
             "active_rec_model_type": getattr(ocr, "active_rec_model", ""),
             "active_detector": active_detector,
+            "icon_indexed": icon_idx.total_indexed,
+            "deep_indexed": deep_idx.total_indexed,
+            "deep_enabled": deep_idx.enabled,
             "enable_ctc": enable_ctc,
             "enable_lab_reranker": enable_lab,
             "manifest_path": str(manifest_path),
@@ -533,6 +578,13 @@ def main() -> int:
         primary_score = score_skip if args.state_gate_mode == "skip" else score_e2e
         print("\n" + format_scorecard(primary_score))
 
+        if args.record_reference:
+            if (primary_score["dataset"]["source_validation_errors"]
+                    or not primary_score["primary"]["coverage"] or not primary_score["negative_frames"]["total"]):
+                print("ERROR: incomplete reference measurement", file=sys.stderr)
+                return 2
+            print(f"REFERENCE ONLY: {args.record_reference}. No release decision.")
+
         if args.baseline is not None:
             base_score = json.loads(args.baseline.read_text(encoding="utf-8"))
             gate = compare_reports(base_score, primary_score)
@@ -552,4 +604,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.addaudithook(_offline_evaluation)
     raise SystemExit(main())

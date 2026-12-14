@@ -24,7 +24,7 @@ This file provides repository-level context for AI coding agents and contributor
    - Never commit local screenshots, `.onnx` binaries, `.db`/`.npz` caches, `.env*`, or personal/corporate metadata.
 
 7. **PvE valuation**: Use the arithmetic mean over the 5%–10% slice of ascending individual PvE listings. Count listings, not units. Never substitute an overall average, minimum or median. With sparse listings or missing depth show only the trader amount if available, and flag potential scarcity separately so it is not graded as low value.
-8. **Map location**: Keep the default 5-second interval limited to the foreground game during a confirmed raid. Always offer an immediately switchable read-only mode with no simulated input and preserve the user's screenshots.
+8. **Map location**: Keep the in-raid map hidden by default; the map hotkey opens a click-through HUD and starts location updates, with automatic raid-entry display available only by explicit opt-in. Preserve saved preferences. Keep the default 5-second interval limited to the foreground game during a confirmed raid. Never carry a manually opened HUD into another raid. Always offer an immediately switchable read-only mode with no simulated input and preserve the user's screenshots.
 
 ## 2. Historical Post-Phase-4A Baseline
 

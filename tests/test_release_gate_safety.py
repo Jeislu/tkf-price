@@ -39,6 +39,17 @@ def _inputs():
     return report, gt
 
 
+def test_recorded_reference_can_only_be_used_on_the_baseline_side() -> None:
+    report, gt = _inputs()
+    current = score_report(report, gt, use_e2e_predictions=True)
+    report["provenance"] = {"reference_commit": "b" * 40}
+    ref = score_report(report, gt, use_e2e_predictions=True)
+    assert ref["reference_commit"] == "b" * 40
+    assert compare_reports(ref, current)["passed"]
+    assert not compare_reports(current, ref)["passed"]
+    assert not compare_reports(ref, ref)["passed"]
+
+
 @pytest.mark.parametrize(("problem", "reason"), [
     ("catastrophic", "P0 errors must be zero"),
     ("ghost", "ghost tags must be zero"),

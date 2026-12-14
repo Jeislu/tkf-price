@@ -267,9 +267,29 @@ class SyntheticTarkovGenerator:
 
         # 构建同模异色变体池（同 shortName 不同价格/颜色的配件/装备/耳机/头盔/钥匙卡）
         self.color_variant_pool: list[ItemRecord] = []
+        self.exact_price_twins: set[str] = set()
         for (_sn, _d0, _d1), sibs in self.short_norm_siblings.items():
             if len(sibs) >= 2:
                 self.color_variant_pool.extend(s for s in sibs if s.best_price > 0)
+
+            # 独立于运行时索引，按生成器实际绘制的完整 RGBA、中文简称与底色分组。
+            # 全组的视觉信息相同，不能根据某个成员的隐藏价格决定它是否可辨别。
+            if len(sibs) < 2 or (_d0, _d1) != (1, 1):
+                continue
+            identical: dict[tuple, list[ItemRecord]] = defaultdict(list)
+            for key in sibs:
+                if key.stack_max_size != 1 or key.best_price <= 0 or not {"key", "keys"}.intersection(key.tags):
+                    continue
+                sprite = self._load_sprite(key.uid)
+                if sprite is not None and key.short_name.strip():
+                    # 标签会影响耐久和快捷栏角标，绘制资格不同也必须分组。
+                    signature = (key.short_name.strip(), key.background_color, frozenset(key.tags),
+                                 sprite.size, sprite.tobytes())
+                    identical[signature].append(key)
+            for group in identical.values():
+                prices = [key.best_price for key in group]
+                if max(prices) >= 2 * min(prices):
+                    self.exact_price_twins.update(key.uid for key in group)
 
     def _load_sprite(self, uid: str) -> Image.Image | None:
         cached = self._rgba_cache.get(uid)
@@ -1119,6 +1139,7 @@ class SyntheticTarkovGenerator:
         for rec in placed_all:
             it = rec.item
             acc_uids, acc_unit_range, is_ambig = self._resolve_acceptable_set(it, rec.cols, rec.rows)
+            exact_key_twin = it.uid in self.exact_price_twins
             unit_p = max(0, int(it.best_price))
             total_p = unit_p * max(1, rec.stack)
             is_wb = _is_firearm_weapon_base(it, rec.cols, rec.rows)
@@ -1155,7 +1176,8 @@ class SyntheticTarkovGenerator:
                         acc_unit_range[0] * max(1, rec.stack),
                         acc_unit_range[1] * max(1, rec.stack),
                     ],
-                    "is_ambiguous_twin": is_ambig,
+                    "is_ambiguous_twin": is_ambig or exact_key_twin,
+                    "is_exact_price_twin": exact_key_twin,
                 }
             )
 

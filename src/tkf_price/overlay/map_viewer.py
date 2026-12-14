@@ -1,6 +1,6 @@
 """局内地图。根据游戏文本日志切图和管理小地图，从官方截图文件名读取位置。
 
-F4 打开交互大图，M 切回鼠标穿透的小地图。定时截图只在新战局和游戏前台启用。
+新战局前台按地图快捷键开启小地图，再按展开大图。定时截图只在新战局和游戏前台启用。
 2D 图使用地图坐标投影，本地图片保留两点及四点校准。
 """
 
@@ -1280,7 +1280,8 @@ class MapViewerWindow(QWidget):
         self._request_screenshot = request_screenshot
         self._position_test: _PositionTest | None = None
         self._screenshot_settle_until = 0.0
-        self._auto_hud = False
+        self._pending_shot_raid = 0
+        self._auto_hud = False  # 当前战局的小地图显示/恢复意图，含快捷键手动开启
         self._paused = False
         self._observed_raid = 0
         self._last_fix_time: float | None = None
@@ -1855,7 +1856,7 @@ class MapViewerWindow(QWidget):
         if reshow:
             self.show()
             self._apply_win32_capture_exclusion()
-        if locked and self._log_watcher.live_raid and self._cfg.auto_show_hud:
+        if locked and self._cfg.enabled and self._cfg.auto_switch_from_logs and self._log_watcher.live_raid:
             self._auto_hud = True
         self._set_click_through(locked)
         self._refresh_status()
@@ -2425,8 +2426,6 @@ class MapViewerWindow(QWidget):
             self._log_poll_timer.stop()
             self._auto_log_badge.hide()
             self._end_auto_hud()
-        if not self._cfg.auto_show_hud:
-            self._end_auto_hud()
         if not enabled:
             self._cancel_calibration()
             self.hide()
@@ -2477,7 +2476,20 @@ class MapViewerWindow(QWidget):
             return False
         sent = self._request_screenshot(key)
         self._screenshot_settle_until = time.monotonic() + _SCREENSHOT_WAIT_SECONDS
+        if sent:
+            self._pending_shot_raid = self._raid_offset + self._log_watcher.raid_serial
         return sent
+
+    def _waiting_for_prior_raid_shot(self) -> bool:
+        """文件名不含战局编号。上局有未返回的请求时，先等落盘窗口结束再取新水位。"""
+        serial = self._raid_offset + self._log_watcher.raid_serial
+        if not self._pending_shot_raid or self._pending_shot_raid == serial:
+            return False
+        if time.monotonic() < self._screenshot_settle_until:
+            return True
+        self._pending_shot_raid = 0
+        self._prime_screenshot_watermark()
+        return False
 
     def _poll_position_test(self, test: _PositionTest) -> None:
         watcher = self._log_watcher
@@ -2525,7 +2537,7 @@ class MapViewerWindow(QWidget):
             self._auto_hud = True  # 临时离开游戏，保留本局恢复意图
 
     def _end_auto_hud(self) -> None:
-        if self._auto_hud and self._hud_locked:
+        if self._hud_locked:
             self.hide()
         self._auto_hud = False
 
@@ -2557,6 +2569,8 @@ class MapViewerWindow(QWidget):
                 self._auto_log_badge.hide()
             return
         if self._observed_raid != watcher.raid_serial:
+            # 连续进局也必须结束上一局手动打开的小地图，不能继承显示意图。
+            self._end_auto_hud()
             self._observed_raid = watcher.raid_serial
             self._raid_role_combo.setCurrentIndex(0)
             self._selected_exit = ""
@@ -2565,7 +2579,7 @@ class MapViewerWindow(QWidget):
             self._prime_screenshot_watermark()
             self._floor_auto_btn.setChecked(self._cfg.auto_floor)
             self._follow_btn.setChecked(True)
-            self._auto_hud = self._cfg.auto_show_hud and (not self.isVisible() or self._auto_hud)
+            self._auto_hud = self._cfg.auto_show_hud and not self.isVisible()
             if watcher.last_map and self._current_category != watcher.last_map.category_zh:
                 self.select_category(watcher.last_map.category_zh)
             elif self._view_mode == "tactical" and self._active_floor_key != "main":
@@ -2579,8 +2593,8 @@ class MapViewerWindow(QWidget):
             self.show()
             self._apply_win32_capture_exclusion()
             self._set_click_through(True)
-        if test is not None:
-            return  # 测试独占本次轮询，防止定时截图被误判为测试成功
+        if test is not None or self._waiting_for_prior_raid_shot():
+            return  # 独占测试或等待上局截图落盘时，不再发起新请求
         interval = self._cfg.auto_screenshot_interval
         if self._capture_timed_out():
             self._refresh_status()
@@ -2692,6 +2706,8 @@ class MapViewerWindow(QWidget):
             return
         if not self._cfg.enabled or not (self._tracking_enabled or self._cal_stage):
             return
+        if self._waiting_for_prior_raid_shot():
+            return
         ss_dir = self._cfg.resolved_screenshots_dir()
         if not ss_dir.is_dir():
             return
@@ -2756,6 +2772,7 @@ class MapViewerWindow(QWidget):
 
     def apply_screenshot_coord(self, coord: ScreenshotCoord, *, preserve_banner: bool = False) -> None:
         """处理一次新解析的游戏截图坐标（2D 战术图零校准直落；本地 3D/社区图走已保存校准）。"""
+        self._pending_shot_raid = 0
         self._last_coord = coord
         self._last_fix_time = time.monotonic()
         self._canvas._position_stale = False
@@ -2950,6 +2967,8 @@ class MapViewerWindow(QWidget):
         old_excl = self._cfg.exclude_from_capture
         old = self._cfg
         self._cfg = map_cfg
+        if old.auto_show_hud and not map_cfg.auto_show_hud:
+            self._end_auto_hud()
         self._read_only_btn.blockSignals(True)
         self._read_only_btn.setChecked(map_cfg.read_only)
         self._read_only_btn.blockSignals(False)
@@ -3156,8 +3175,13 @@ class MapViewerWindow(QWidget):
         if self._on_maps_dir_changed is not None:
             self._on_maps_dir_changed(chosen)
 
-    def toggle_visible(self) -> bool:
-        """切换地图窗状态：若处于小地图穿透锁窗则先解锁回交互模式，否则切换显示/隐藏。"""
+    def toggle_visible(self, *, prefer_hud: bool = False) -> bool:
+        """快捷键在已确认战局先开小地图；托盘及未确认战局仍打开交互大图。"""
+        if not self._cfg.enabled:
+            return False
+        if prefer_hud and (self._paused or not self._game_foreground or not self._game_foreground()):
+            self._suspend_auto_hud()
+            return False
         if self.isVisible():
             if self._hud_locked:
                 self.set_hud_locked(False)
@@ -3171,6 +3195,19 @@ class MapViewerWindow(QWidget):
         if self._tracking_enabled and not self._ss_poll_timer.isActive():
             self._prime_screenshot_watermark()
             self._ss_poll_timer.start()
+        if prefer_hud:
+            # 先处理排队的进出局日志，避免把上局的身份带入新开的小地图。
+            self._poll_eft_logs()
+            if self._paused or not self._game_foreground or not self._game_foreground():
+                self._suspend_auto_hud()
+                return False
+            if self.isVisible():
+                return True
+            if self._log_poll_timer.isActive() and self._log_watcher.live_raid:
+                self._auto_hud = True
+                # 复用现有显示、首次定位门禁和截止时间，连按不能重置限速。
+                self._poll_eft_logs()
+                return self.isVisible()
         self._ensure_on_screen()
         self._auto_hud = False
         self._prepare_map()

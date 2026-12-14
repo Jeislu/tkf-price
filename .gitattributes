@@ -1,3 +1,6 @@
 # Windows batch scripts with UTF-8 (chcp 65001) require CRLF line endings
 *.bat text eol=crlf
 *.cmd text eol=crlf
+/benchmarks/**/*.json text eol=lf
+/benchmarks/**/*.jsonl text eol=lf
+/benchmarks/public_inventory/cells.png binary

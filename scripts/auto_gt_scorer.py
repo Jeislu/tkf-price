@@ -192,6 +192,10 @@ def _evaluate_tag_price(
     lo_v = max(1, min(pred_total, gt_total))
     ratio_err = hi_v / float(lo_v)
     is_p0 = (not is_correct) and (hi_v >= 100_000) and (ratio_err >= 5.0)
+    gt_uid = str(gt.get("uid", "") or "")
+    uid_exact = bool(gt_uid) and pred_uid == gt_uid
+    expected_text = gt.get("expected_price_text")
+    text_evaluable = uid_exact and isinstance(expected_text, str) and bool(expected_text)
 
     return {
         "is_correct": bool(is_correct),
@@ -205,6 +209,12 @@ def _evaluate_tag_price(
         "weight_rub": max(1, hi_v),
         "pred_total": pred_total,
         "gt_total": gt_total,
+        "uid_evaluable": bool(gt_uid),
+        "uid_exact": uid_exact,
+        "quantity_exact": pred_stack == gt_stack,
+        "gt_is_stacked": gt_stack > 1,
+        "same_uid_text_evaluable": text_evaluable,
+        "same_uid_text_exact": text_evaluable and pred_ptext == expected_text,
     }
 
 
@@ -277,6 +287,7 @@ def _new_bucket() -> dict[str, Any]:
         "price_errors": 0,
         "p0_errors": 0,
         "tier_exact": 0,
+        "tier_evaluable": 0,
         "ghost_tags": 0,
         "weight_total": 0.0,
         "weight_err": 0.0,
@@ -305,7 +316,8 @@ def _finalize_bucket(b: dict[str, Any]) -> dict[str, Any]:
         "value_weighted_error_rate": round(w_err / w_tot, 5) if w_tot > 0 else 0.0,
         "coverage": round(gt_tag / float(gt_ev), 5) if gt_ev > 0 else 0.0,
         "detection_recall": round(gt_det / float(gt_ev), 5) if gt_ev > 0 else 0.0,
-        "tier_accuracy": round(int(b["tier_exact"]) / float(max(1, gt_tag)), 5) if gt_tag > 0 else 0.0,
+        "tier_evaluable": int(b["tier_evaluable"]),
+        "tier_accuracy": round(int(b["tier_exact"]) / float(b["tier_evaluable"]), 5) if b["tier_evaluable"] > 0 else 0.0,
     }
 
 
@@ -336,6 +348,15 @@ def validate_e2e_report(eval_report: dict[str, Any], expected_cases: set[str]) -
                 or not isinstance(timing, (int, float)) or isinstance(timing, bool)
                 or not math.isfinite(timing) or timing <= 0):
             errors.append(f"{name}: explicit E2E outputs, timing and state are required")
+        for count_key, items_key in (("tagged_count", "items"), ("e2e_tagged_count", "items_e2e")):
+            if count_key not in case:
+                continue
+            count = case[count_key]
+            items = case.get(items_key)
+            if (not isinstance(count, int) or isinstance(count, bool) or count < 0
+                    or not isinstance(items, list) or any(not isinstance(item, dict) for item in items)
+                    or count != sum(bool(item.get("tagged")) for item in items)):
+                errors.append(f"{name}: {count_key} must match displayed {items_key}")
     return errors
 
 
@@ -360,7 +381,9 @@ def score_report(
     ambig_gt_suppressed = 0
     ambig_gt_correct = 0
     ambig_gt_wrong = 0
+    exact_twins = exact_twin_quotes = 0
     stack_errors_total = 0
+    accuracy_counts: Counter[str] = Counter()
     weapon_prefix_errors_total = 0
     high_val_ghosts = 0
     partial_box_hits = 0
@@ -467,7 +490,35 @@ def score_report(
             clip_k = "clipped" if raw_clip != "none" else "unclipped"
             clip_sub_k = f"clipped_{raw_clip}" if raw_clip in ("top", "bottom") else ""
             is_ambig = bool(g.get("is_ambiguous_twin", False))
+            if g.get("is_exact_price_twin", False):
+                exact_twins += 1
+                exact_twin_quotes += int(gi in matched_gt_map)
             was_det = gi in detected_gt_idxs
+            buckets_list = [overall, by_tier[tier_k], by_scenario[scenario],
+                            by_resolution[res_key], by_size[sz_k], by_clipped[clip_k]]
+            if clip_sub_k:
+                buckets_list.append(by_clipped[clip_sub_k])
+            buckets = tuple(buckets_list)
+
+            if gi in matched_gt_map:
+                pi, iou = matched_gt_map[gi]
+                p = displayed_preds[pi]
+                ev = _evaluate_tag_price(p, g)
+                accuracy_counts["matched_displayed_tags"] += 1
+                for dimension, evaluable, correct in (
+                    ("uid", ev["uid_evaluable"], ev["uid_exact"]),
+                    ("quantity", True, ev["quantity_exact"]),
+                    ("stacked_quantity", ev["gt_is_stacked"], ev["quantity_exact"]),
+                    ("same_uid_text", ev["same_uid_text_evaluable"], ev["same_uid_text_exact"]),
+                ):
+                    if evaluable:
+                        accuracy_counts[f"{dimension}_evaluable"] += 1
+                        accuracy_counts[f"{dimension}_correct"] += int(correct)
+                if ev["stack_error"]:
+                    stack_errors_total += 1
+                for bk in buckets:
+                    bk["tier_evaluable"] += 1
+                    bk["tier_exact"] += int(ev["tier_ok"])
 
             if is_ambig:
                 ambig_gt_total += 1
@@ -475,31 +526,20 @@ def score_report(
                     ambig_gt_suppressed += 1
                     continue
                 # 若对真双胞胎贴了标，仍严格检验其所贴价格是否正确！
-                pi, iou = matched_gt_map[gi]
-                p = displayed_preds[pi]
-                ev = _evaluate_tag_price(p, g)
                 if ev["is_correct"]:
                     ambig_gt_correct += 1
                 else:
                     ambig_gt_wrong += 1
-                overall["displayed_tags"] += 1
-                overall["weight_total"] += ev["weight_rub"]
-                by_scenario[scenario]["displayed_tags"] += 1
-                by_scenario[scenario]["weight_total"] += ev["weight_rub"]
-                by_resolution[res_key]["displayed_tags"] += 1
-                by_resolution[res_key]["weight_total"] += ev["weight_rub"]
+                for bk in buckets:
+                    bk["displayed_tags"] += 1
+                    bk["weight_total"] += ev["weight_rub"]
                 conf_err_pairs.append((float(p.get("conf", 0.0)), not ev["is_correct"]))
                 if not ev["is_correct"]:
-                    overall["price_errors"] += 1
-                    overall["weight_err"] += ev["weight_rub"]
-                    by_scenario[scenario]["price_errors"] += 1
-                    by_scenario[scenario]["weight_err"] += ev["weight_rub"]
-                    by_resolution[res_key]["price_errors"] += 1
-                    by_resolution[res_key]["weight_err"] += ev["weight_rub"]
-                    if ev["is_p0"]:
-                        overall["p0_errors"] += 1
-                        by_scenario[scenario]["p0_errors"] += 1
-                        by_resolution[res_key]["p0_errors"] += 1
+                    for bk in buckets:
+                        bk["price_errors"] += 1
+                        bk["weight_err"] += ev["weight_rub"]
+                        if ev["is_p0"]:
+                            bk["p0_errors"] += 1
                     if len(error_examples) < 80:
                         error_examples.append(
                             {
@@ -527,17 +567,6 @@ def score_report(
                 continue
 
             # 非歧义常规 GT：计入主覆盖率与所有分层桶（同时拆分 clipped_top / clipped_bottom）
-            buckets_list = [
-                overall,
-                by_tier[tier_k],
-                by_scenario[scenario],
-                by_resolution[res_key],
-                by_size[sz_k],
-                by_clipped[clip_k],
-            ]
-            if clip_sub_k:
-                buckets_list.append(by_clipped[clip_sub_k])
-            buckets = tuple(buckets_list)
             for bk in buckets:
                 bk["gt_evaluable"] += 1
                 if was_det:
@@ -546,11 +575,6 @@ def score_report(
             if gi not in matched_gt_map:
                 continue
 
-            pi, iou = matched_gt_map[gi]
-            p = displayed_preds[pi]
-            ev = _evaluate_tag_price(p, g)
-            if ev["stack_error"]:
-                stack_errors_total += 1
             if ev["weapon_prefix_err"]:
                 weapon_prefix_errors_total += 1
 
@@ -559,8 +583,6 @@ def score_report(
                 bk["gt_tagged"] += 1
                 bk["displayed_tags"] += 1
                 bk["weight_total"] += ev["weight_rub"]
-                if ev["tier_ok"]:
-                    bk["tier_exact"] += 1
                 if not ev["is_correct"]:
                     bk["price_errors"] += 1
                     bk["weight_err"] += ev["weight_rub"]
@@ -645,6 +667,8 @@ def score_report(
     # 负样本误报同样计入总 P0 灾难错误（按当前评分模式严格对齐 e2e / skip）
     neg_fp_active = neg_fp_tags_e2e if use_e2e_predictions else neg_fp_tags_skip
     overall_final = _finalize_bucket(overall)
+    all_visible = int(overall["gt_evaluable"]) + ambig_gt_total
+    all_matched = int(overall["gt_tagged"]) + ambig_gt_correct + ambig_gt_wrong
     total_p0 = int(overall["p0_errors"]) + int(neg_fp_active)
 
     top_confusions = [
@@ -667,10 +691,29 @@ def score_report(
         k: round(stage_sums[k] / float(max(1, stage_counts[k])), 2)
         for k in sorted(stage_sums.keys())
     }
+    recognition_accuracy = {"matched_displayed_tags": accuracy_counts["matched_displayed_tags"]}
+    for dimension in ("uid", "quantity", "stacked_quantity", "same_uid_text"):
+        evaluable = accuracy_counts[f"{dimension}_evaluable"]
+        correct = accuracy_counts[f"{dimension}_correct"]
+        recognition_accuracy.update({
+            f"{dimension}_evaluable": evaluable,
+            f"{dimension}_correct": correct,
+            f"{dimension}_errors": evaluable - correct,
+            f"{dimension}_accuracy": round(correct / evaluable, 5) if evaluable else 0.0,
+        })
 
     return {
         "eval_mode": "e2e_state_gate" if use_e2e_predictions else "skip_state_gate",
         "run_kind": eval_report.get("run_kind", "unspecified"),
+        "reference_commit": eval_report.get("provenance", {}).get("reference_commit"),
+        "metric_scope": {
+            "primary_price": "positive_frames",
+            "recognition_accuracy": "matched_displayed_positive_tags_including_ambiguous",
+            "same_uid_text": "exact_text_with_nonempty_expected_text_and_exact_uid",
+            "tier_accuracy": "matched_displayed_positive_tags_including_ambiguous",
+            "negative_false_positives": "reported_separately_and_included_in_p0_gate",
+        },
+        "recognition_accuracy": recognition_accuracy,
         "dataset": {
             "source_validation_errors": validate_e2e_report(eval_report, set(gt_by_case)) if use_e2e_predictions else ["skip-only scoring is not E2E evidence"],
             "case_ids": sorted(cases_map),
@@ -717,6 +760,13 @@ def score_report(
             "suppressed_cleanly": ambig_gt_suppressed,
             "tagged_correctly": ambig_gt_correct,
             "tagged_wrongly": ambig_gt_wrong,
+        },
+        "all_visible": {
+            "total": all_visible,
+            "tagged": all_matched,
+            "coverage": round(all_matched / all_visible, 5) if all_visible else 0.0,
+            "exact_price_twins": exact_twins,
+            "exact_price_twins_tagged": exact_twin_quotes,
         },
         "negative_frames": {
             "total": neg_frames_total,
@@ -768,6 +818,10 @@ def compare_reports(
     cp = candidate["primary"]
     reasons: list[str] = []
 
+    if candidate.get("reference_commit"):
+        reasons.append("A reference recording cannot be used as a release candidate")
+    if candidate.get("all_visible", {}).get("exact_price_twins_tagged", 0):
+        reasons.append("Candidate quoted visually identical keys with conflicting prices")
     for label, report in (("Baseline", baseline), ("Candidate", candidate)):
         if report.get("run_kind") == "local_trial":
             reasons.append(f"{label} is a local trial, not regression evidence")
@@ -809,6 +863,9 @@ def compare_reports(
             reasons.append(
                 f"GT evaluable count mismatch: baseline={bp.get('gt_evaluable')} vs candidate={cp.get('gt_evaluable')}"
             )
+        for field in ("total", "exact_price_twins"):
+            if baseline.get("all_visible", {}).get(field) != candidate.get("all_visible", {}).get(field):
+                reasons.append(f"All-visible {field} mismatch")
 
     if cp["p0_error_count"] > max(0, int(bp["p0_error_count"])):
         reasons.append(f"P0 errors regressed: {bp['p0_error_count']} -> {cp['p0_error_count']}")
@@ -891,7 +948,7 @@ def format_scorecard(score: dict[str, Any]) -> str:
     lines = [
         f"=== AUTO-GT PRICE SCORECARD ({score['eval_mode']}) ===",
         (
-            f"  Displayed Price Error : {p['displayed_price_error_rate'] * 100:.2f}% "
+            f"  Displayed Price Error (positive frames): {p['displayed_price_error_rate'] * 100:.2f}% "
             f"(95% CI [{ci[0] * 100:.2f}%, {ci[1] * 100:.2f}%], {p['price_errors']}/{p['displayed_tags']})"
         ),
         (
@@ -917,6 +974,21 @@ def format_scorecard(score: dict[str, Any]) -> str:
             f"Stages={lat['mean_stage_ms']}"
         ),
     ]
+    if visible := score.get("all_visible"):
+        lines.append(
+            f"  All visible (incl. twins): {visible['tagged']}/{visible['total']} "
+            f"({visible['coverage'] * 100:.2f}%) | Quotes on identical, price-conflicting keys: "
+            f"{visible['exact_price_twins_tagged']}/{visible['exact_price_twins']}"
+        )
+    accuracy = score.get("recognition_accuracy")
+    if accuracy is not None:
+        lines.extend([
+            f"  Matched exact UID / quantity: {accuracy['uid_correct']}/{accuracy['uid_evaluable']} / "
+            f"{accuracy['quantity_correct']}/{accuracy['quantity_evaluable']}",
+            f"  True-stack quantity / same-UID exact text: "
+            f"{accuracy['stacked_quantity_correct']}/{accuracy['stacked_quantity_evaluable']} / "
+            f"{accuracy['same_uid_text_correct']}/{accuracy['same_uid_text_evaluable']}",
+        ])
     for group, timing in lat["by_resolution"].items():
         lines.append(
             f"  {group:<24} n={timing['samples']} P50={timing['p50_ms']:.1f} "

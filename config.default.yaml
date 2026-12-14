@@ -154,8 +154,8 @@ maps:
   auto_track_screenshots: true
   # 是否通过只读监听游戏官方纯文本日志实现「进局自动切换地图」（零读内存、零注入）
   auto_switch_from_logs: true
-  # 收到新增进局日志且游戏在前台时，自动显示穿透式小地图
-  auto_show_hud: true
+  # 默认关闭小地图，按地图快捷键开启；可明确选用进局自动显示
+  auto_show_hud: false
   # 按官方截屏坐标的高度自动切换战术地图楼层
   auto_floor: true
   # 小地图停靠位置: top_left | top_right | bottom_left | bottom_right
