@@ -464,6 +464,43 @@ def test_unidentified_root_rotation_does_not_preserve_live_or_replay_prefix(tmp_
     assert event is not None and event.spec.key == "woods" and watcher.live_raid
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_rotation_when_directory_timestamps_are_unchanged(tmp_path, monkeypatch, nested):
+    from tkf_price.overlay import eft_log_watcher
+
+    monkeypatch.setattr(eft_log_watcher, "monotonic", lambda: 100.0)
+    folder = tmp_path / "log_2026.12.14_11-00-00" if nested else tmp_path
+    folder.mkdir(exist_ok=True)
+    first = folder / "application_000.log"
+    first.touch()
+    watcher = EftLogMapWatcher(str(tmp_path))
+    watcher.poll()
+    start = "application|Location: bigmap\napplication|GameStarted\n"
+    first.write_text(start)
+    watcher.poll()
+    assert watcher.live_raid and watcher.raid_serial == 1
+    before = folder.stat()
+    rotated = folder / "application_001.log"
+    rotated.write_text(start)
+    # 文件系统可能在同一个时钟刻度内创建多个文件，目录修改时间相同。
+    os.utime(rotated, ns=(first.stat().st_atime_ns, first.stat().st_mtime_ns))
+    os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert folder.stat().st_mtime_ns == before.st_mtime_ns
+    event = watcher.poll()
+    # 有明确会话的正常分卷可以继续本局，根目录来源不明时必须停止。
+    assert watcher.live_raid is nested
+    if nested:
+        assert event is None and watcher.raid_serial == 1
+    with rotated.open("a") as stream:
+        stream.write("application|GameStopped\n")
+    watcher.poll()
+    assert not watcher.in_raid and not watcher.live_raid
+    with rotated.open("a") as stream:
+        stream.write("application|Location: Woods\napplication|GameStarted\n")
+    event = watcher.poll()
+    assert event and event.spec.key == "woods" and watcher.live_raid
+
+
 @pytest.mark.parametrize("query,matched", [("Graphics card", True), ("不存在的目标", False)])
 @pytest.mark.parametrize("mode", ["tactical", "local"])
 def test_show_target_pois_opens_full_map_and_preserves_default_targets(map_scene, query, matched, mode):

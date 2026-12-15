@@ -144,6 +144,11 @@ def _application_log_order(path: Path) -> tuple[int, int, int, int, str]:
     return session_time, file_time, int(rotation.group(1)) if rotation else 0, stat.st_mtime_ns, str(path)
 
 
+def _is_application_log(entry: os.DirEntry[str]) -> bool:
+    name = entry.name.lower()
+    return "application" in name and name.endswith(".log") and entry.is_file()
+
+
 def _find_latest_application_log(logs_root: Path) -> Path | None:
     """兼容根目录与一层会话目录中的 application.log / application_*.log。"""
     if not logs_root.is_dir():
@@ -158,7 +163,7 @@ def _find_latest_application_log(logs_root: Path) -> Path | None:
                     stamp = _LOG_TIMESTAMP_PATTERN.search(entry.name)
                     order = int("".join(stamp.groups())) if stamp else int(datetime.fromtimestamp(entry.stat().st_mtime).strftime("%Y%m%d%H%M%S"))
                     subdirs.append((order, Path(entry.path)))
-                elif entry.is_file() and "application" in entry.name.lower() and entry.name.lower().endswith(".log"):
+                elif _is_application_log(entry):
                     path = Path(entry.path)
                     order = _application_log_order(path)
                     if best_order is None or order > best_order:
@@ -170,7 +175,7 @@ def _find_latest_application_log(logs_root: Path) -> Path | None:
                 break
             try:
                 for sub_e in os.scandir(sd):
-                    if sub_e.is_file() and "application" in sub_e.name.lower() and sub_e.name.lower().endswith(".log"):
+                    if _is_application_log(sub_e):
                         path = Path(sub_e.path)
                         order = _application_log_order(path)
                         if best_order is None or order > best_order:
@@ -204,7 +209,7 @@ class EftLogMapWatcher:
         self._raid_map_key = ""
         self._last_map: TacticalMapSpec | None = None
         self._pending_event: RaidMapEvent | None = None
-        self._directory_signature: tuple[int, int] | None = None
+        self._directory_signature: tuple[int, frozenset[str]] | None = None
         self._next_discovery = 0.0
         self._aux_directory: Path | None = None
         self._aux_tails: dict[Path, tuple[tuple[int, int], int, bytes]] = {}
@@ -271,13 +276,16 @@ class EftLogMapWatcher:
         return self._logs_root
 
     def _latest_log(self, root: Path) -> Path | None:
-        # 追加内容不会改目录时间；新会话/轮转会。低频兜底处理预先创建的空会话目录。
-        root_mtime = root.stat().st_mtime_ns
+        # 短时间内轮转时，目录时间可能不变。每次只核对当前目录的日志名，
+        # 目录变动或兜底时间到达时再搜索其他会话，避免沿用旧卷的局内状态。
+        directory = self._current_file.parent if self._current_file is not None else root
         try:
-            session_mtime = self._current_file.parent.stat().st_mtime_ns if self._current_file is not None else 0
-        except OSError:
-            session_mtime = -1
-        signature = root_mtime, session_mtime
+            with os.scandir(directory) as entries:
+                names = frozenset(entry.name for entry in entries if _is_application_log(entry))
+        except FileNotFoundError:
+            self._directory_signature = None
+            return _find_latest_application_log(root)
+        signature = root.stat().st_mtime_ns, names
         now = monotonic()
         if self._current_file is None or signature != self._directory_signature or now >= self._next_discovery:
             latest = _find_latest_application_log(root)
