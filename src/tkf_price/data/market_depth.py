@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -62,7 +62,7 @@ def band_mean(levels: list, count: int) -> int:
 
 
 def summarize_supply(rows: object, observed_at: datetime) -> SupplyHistory:
-    """同一时刻只算一次，冲突样本剔除。金额仅用于识别反复波动。"""
+    """排除当前、未来及冲突记录。历史均价只供少单估算，不充当逐笔分布。"""
     if not isinstance(rows, list):
         return NO_SUPPLY
     samples: dict[float, tuple[int, int] | None] = {}
@@ -74,7 +74,8 @@ def summarize_supply(rows: object, observed_at: datetime) -> SupplyHistory:
         if not (0 < age <= 30 * DAY and type(count) is int and 0 <= count <= 10**9):
             continue
         avg = row.get("avgPrice")
-        point = (count, avg if type(avg) is int and 0 < avg < 10**12 else 0)
+        reliable = row.get("isLowConfidence", False) is False and row.get("isStale", False) is False
+        point = (count, avg if reliable and type(avg) is int and 0 < avg < 10**12 else 0)
         samples[age] = point if samples.get(age, point) == point else None
     month = {age: point[0] for age, point in samples.items() if point is not None}
     if not month:
@@ -104,7 +105,22 @@ def summarize_supply(rows: object, observed_at: datetime) -> SupplyHistory:
         and ordered[-2] >= ordered[1] * 2
     )
     thin_48h = len(recent) >= 8 and max(recent) >= DAY and max(recent.values()) < MIN_OFFERS
-    return SupplyHistory(len(week), full7, len(month), full30, pattern, volatile, thin_48h)
+    # 按不同采样时刻等权，避免把持续挂牌的同一批物品按库存件数反复加权。
+    eligible = {age: price for age, price in prices.items() if age <= 2 * DAY}
+    estimate = sample_count = 0
+    as_of = ""
+    if (
+        not volatile and len(eligible) >= 3 and min(eligible) <= DAY
+        and max(eligible) - min(eligible) >= 3600
+        and max(eligible.values()) * 2 <= min(eligible.values()) * 3
+    ):
+        sample_count = len(eligible)
+        estimate = (2 * sum(eligible.values()) + sample_count) // (2 * sample_count)
+        as_of = (observed_at - timedelta(seconds=min(eligible))).astimezone(UTC).isoformat()
+    return SupplyHistory(
+        len(week), full7, len(month), full30, pattern, volatile, thin_48h,
+        estimate, sample_count, as_of,
+    )
 
 
 @dataclass(frozen=True, slots=True)

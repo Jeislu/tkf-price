@@ -89,8 +89,10 @@ def compute_best_price(
     base_price: int = 0,
     deduct_fee: bool = False,
     intel_center_level: int = 0,
+    history_price: int = 0,
+    history_source: PriceSource = PriceSource.NONE,
 ) -> tuple[int, int, PriceSource]:
-    """统一市价、展示金额与渠道。只有经验证的订单分布可以产生市价。"""
+    """返回当前市场毛价、选定金额和来源。历史只参与少单估值，绝不写成当前市价。"""
     trader = max(0, int(trader_price_rub or 0))
     gross = band_price if last_offer_count >= MIN_OFFERS and band_price > 0 else 0
     if gross:
@@ -98,6 +100,11 @@ def compute_best_price(
         # 已知手续费吃掉全部报价时，不把虚高挂单标成可实现价值。
         if fee < gross:
             return gross, gross - fee if deduct_fee else gross, PriceSource.FLEA
+    if 0 <= last_offer_count < MIN_OFFERS and history_price > 0 and history_source.historical_badge:
+        fee = estimate_flea_fee(history_price, base_price, intel_center_level=intel_center_level)
+        value = history_price - fee if deduct_fee else history_price
+        if fee < history_price and value >= trader:
+            return 0, value, history_source
     return 0, trader, PriceSource.TRADER if trader else PriceSource.NONE
 
 
@@ -180,12 +187,12 @@ def item_tier(item: ItemRecord, cfg: DisplayConfig, *, amount: int | None = None
     return tier
 
 
-def badge_for_source(source: PriceSource, display_cfg: DisplayConfig) -> str:
+def badge_for_source(source: PriceSource, display_cfg: DisplayConfig, *, net: bool = False) -> str:
     if source == PriceSource.FLEA:
-        return display_cfg.badges.flea
+        return "净" if net else display_cfg.badges.flea
     if source == PriceSource.TRADER:
         return display_cfg.badges.trader
-    return ""
+    return source.historical_badge + ("净" if net and source.historical_badge else "")
 
 
 def build_overlay_tag(
@@ -346,15 +353,12 @@ def build_overlay_tag(
         price_text=price_text,
         tier=item_tier(item, display_cfg, amount=tier_basis),
         source=item.best_source,
-        badge_text=(
-            "净" if item.fee_deducted and item.best_source == PriceSource.FLEA
-            else badge_for_source(item.best_source, display_cfg)
-        ),
+        badge_text=badge_for_source(item.best_source, display_cfg, net=item.fee_deducted),
         attention=attention or ("旧快照" if not result.is_low_confidence and "旧快照" in item.market_warning else ""),
         goal_remaining=remaining,
         goal_fir=bool(remaining and goal.fir),
         pickup=pickup,
-        fee_deducted=item.fee_deducted and item.best_source == PriceSource.FLEA,
+        fee_deducted=item.fee_deducted,
         is_low_confidence=result.is_low_confidence,
         confidence=result.confidence,
         item_name=item.name,
@@ -441,6 +445,8 @@ def compute_price_breakdown(
         deduct_fee=item.fee_deducted,
         intel_center_level=intel_center_level,
     )
+    if item.best_source.historical_badge:
+        best_net, rec_src = item.best_price, item.best_source
     flea_fee = (
         estimate_flea_fee(
             flea_gross,
@@ -559,7 +565,10 @@ def format_scan_history_clipboard(entry: ScanHistoryEntry, *, top_n: int = 12) -
         f"[tkf-price PvE] {entry.timestamp} · {entry.scope} {kind} {format_price_zh(entry.total_price) or '暂无报价'}"
         f"（{entry.item_count}件 / {entry.total_slots}格 · 均{format_price_zh(avg_slot)}/格）"
     )
-    lines = [header if entry.item_count else header.split("（")[0], "市 = 挂单 5%–10% 均价 · 净 = 估算扣费后 · 商 = 商人价 · 仅供扫描时参考"]
+    lines = [
+        header if entry.item_count else header.split("（")[0],
+        "市 = 挂单 5%–10% 均价 · 历 = 本机历史区间价 · 估 = 公开历史估价 · 净 = 估算扣费后 · 商 = 商人价 · 仅供扫描时参考",
+    ]
     if entry.region_labels:
         lines.append("分区汇总：" + " | ".join(entry.region_labels))
     for idx, it in enumerate(entry.items[: max(1, top_n)], 1):

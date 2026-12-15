@@ -8,8 +8,16 @@ from enum import StrEnum
 
 class PriceSource(StrEnum):
     FLEA = "flea"
+    HISTORY = "history"
+    ESTIMATE = "estimate"
     TRADER = "trader"
     NONE = "none"
+
+    @property
+    def historical_badge(self) -> str:
+        if self == PriceSource.HISTORY:
+            return "历"
+        return "估" if self == PriceSource.ESTIMATE else ""
 
 
 class ValueTier(StrEnum):
@@ -22,7 +30,7 @@ class ValueTier(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class SupplyHistory:
-    """以来源快照为截止点的供给观测。只保留统计，不存上游的历史金额。"""
+    """以来源快照为截止点。公开估算和本机逐笔区间价分开保存。"""
 
     samples_7d: int = 0
     full_7d: int = 0
@@ -31,6 +39,9 @@ class SupplyHistory:
     pattern: str = ""
     volatile: bool = False
     thin_48h: bool = False
+    estimate: int = 0
+    estimate_samples: int = 0
+    estimate_as_of: str = ""
 
 
 NO_SUPPLY = SupplyHistory()
@@ -75,6 +86,8 @@ class ItemRecord:
     hideout_fir_count: int = 0
     hideout_total_count: int = 0
     supply: SupplyHistory = NO_SUPPLY
+    # 仅少单时载入，按时间倒序。渲染及识别不逐格访问 SQLite。
+    local_bands: tuple[tuple[str, int], ...] = field(default=(), repr=False)
 
 
 @dataclass(slots=True)
@@ -212,6 +225,8 @@ class ScanHistoryItem:
 
     @property
     def source_label(self) -> str:
+        if self.source.historical_badge:
+            return self.source.historical_badge + ("净" if self.fee_deducted else "")
         if self.source == PriceSource.FLEA:
             return "净" if self.fee_deducted else "市"
         return "商" if self.source == PriceSource.TRADER else "-"

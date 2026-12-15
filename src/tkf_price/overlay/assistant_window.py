@@ -822,8 +822,8 @@ class BattleAssistantWindow(QWidget):
         card.setToolTip(
             "以挂单源时间为准，排除当前快照。同一时刻只计一次，缺失样本不补零。"
             "条形越长，历史采样中至少有 20 单的比例越高。挂单不代表成交。\n"
-            "历史金额只取本机近 7 天内的可靠税前区间价，至少两次、相隔至少一小时，"
-            "且最高不超过最低的 1.5 倍。行情明显波动时隐藏金额。"
+            "历取本机近 7 天的可靠区间价。估取快照前 48 小时内至少 3 次足量挂单的公开均价。"
+            "行情明显波动时停用历史估值。"
         )
         card.hide()
         return card
@@ -838,7 +838,7 @@ class BattleAssistantWindow(QWidget):
             return
         supply = item.supply
         sparse = item.market_state in ("thin", "empty")
-        history = self._db.band_history(item) if sparse and item.market_as_of else None
+        history = self._db.band_history(item) if sparse else None
         if not supply.samples_30d and not (history and history.samples_30d):
             self._supply_card.hide()
             return
@@ -854,19 +854,26 @@ class BattleAssistantWindow(QWidget):
             bar.setRange(0, max(1, total))
             bar.setValue(full)
             bar.setAccessibleDescription(text.text())
-        if not history or not history.samples_30d:
+        if not history:
             return
-        if self.isVisible():
+        if history.samples_30d and self.isVisible():
             self._history_timer.start()
         if history.reference:
             text = (
-                f"历史 5%–10% 税前 {history.reference:,} ₽   ·   {format_local_time(history.observed)}\n"
-                f"本机近 7 天有 {history.samples_7d} 次可靠记录，取最近一次，不计入估值。"
+                f"历 · 本机 5%–10% 税前 {history.reference:,} ₽   ·   {format_local_time(history.observed)}\n"
+                f"近 7 天有 {history.samples_7d} 次可靠记录，取最近一次。"
             )
         elif history.volatile:
             text = "历史挂牌波动较大，暂不提供参考价。"
+        elif supply.estimate:
+            text = (
+                f"估 · 公开历史税前 {supply.estimate:,} ₽   ·   最近 {format_local_time(supply.estimate_as_of)}\n"
+                f"本机记录不足，取此前 48 小时内 {supply.estimate_samples} 次足量挂单的均价。"
+            )
         else:
-            text = f"本机 30 天有 {history.samples_30d} 次记录，近 7 天的可比样本不足。"
+            text = "可靠历史记录不足，暂不估算。"
+        if item.best_source == PriceSource.TRADER and (history.reference or supply.estimate) and not history.volatile:
+            text += " 商人回收更划算。"
         self._historical_price.setText(text)
         self._historical_price.show()
 
@@ -1169,9 +1176,14 @@ class BattleAssistantWindow(QWidget):
             price = format_price_zh(amount) or "暂无报价"
             if amount and cfg.price_display_mode == "per_slot" and it.slots > 1:
                 price += "/格"
-            channel = ("市 · 净" if it.fee_deducted else "市 · 5–10%") if it.best_source == PriceSource.FLEA else (
-                "商人" if it.best_source == PriceSource.TRADER else "待核"
-            )
+            if it.best_source.historical_badge:
+                channel = "历 · 本机" if it.best_source == PriceSource.HISTORY else "估 · 公开"
+                if it.fee_deducted:
+                    channel += "净额"
+            elif it.best_source == PriceSource.FLEA:
+                channel = "市 · 净" if it.fee_deducted else "市 · 5–10%"
+            else:
+                channel = "商人" if it.best_source == PriceSource.TRADER else "待核"
             name = ("★ " if wish else "") + it.name
             row = self._item_list.item(index) if reuse else QListWidgetItem()
             row.setText(f"{name}  {price}  {channel}  {subtitle}")
@@ -1316,9 +1328,14 @@ class BattleAssistantWindow(QWidget):
             f"★ {goal.origin}    已确认 {goal.owned} / {goal.target}"
             + ("   需战局带出" if goal.fir else "") if goal else ""
         )
-        channel = "商人收购" if item.best_source == PriceSource.TRADER else (
-            "市场净额" if item.fee_deducted else "市场 5%–10%"
-        )
+        if item.best_source.historical_badge:
+            channel = "本机历史 5%–10%" if item.best_source == PriceSource.HISTORY else "公开历史估算"
+            if item.fee_deducted:
+                channel += " · 净额"
+        elif item.best_source == PriceSource.TRADER:
+            channel = "商人收购"
+        else:
+            channel = "市场净额" if item.fee_deducted else "市场 5%–10%"
         goal_note = (f"还缺 {goal.remaining} 件   ·   " if goal.remaining else "已达标   ·   ") if goal else ""
         summary = f"{channel}    {item.best_price:,} ₽" if item.best_price else "暂无可靠报价"
         self._detail_recommend.setText(goal_note + summary)
@@ -1362,7 +1379,9 @@ class BattleAssistantWindow(QWidget):
             else:
                 lines.append("缺少计费基准，未扣手续费")
         trader = f"{escape(bd.trader_name)}　{bd.trader_price:,} ₽" if bd.trader_price else "暂无收购价"
-        if not bd.flea_gross and item.last_offer_count >= 0 and item.market_state != "unavailable":
+        if item.best_source.historical_badge:
+            lines.append(f"当前 {item.last_offer_count} 单 · 历史参考已计入估值，实际成交价可能不同")
+        elif not bd.flea_gross and item.last_offer_count >= 0 and item.market_state != "unavailable":
             lines.append(f"快照共 {item.last_offer_count} 单 · 市场价待核　｜　{trader}")
         else:
             lines.append(f"商人收购　{trader}")

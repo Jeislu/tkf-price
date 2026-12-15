@@ -20,7 +20,7 @@ from rapidfuzz import fuzz, process
 from tkf_price.data.market_depth import MAX_AGE, MIN_OFFERS, MarketQuote, age_seconds
 from tkf_price.data.pricing import compute_best_price
 from tkf_price.data.tarkov_api import SyncPayload
-from tkf_price.models import NO_SUPPLY, ItemRecord, SupplyHistory
+from tkf_price.models import NO_SUPPLY, ItemRecord, PriceSource, SupplyHistory
 
 _NORM_RE = re.compile(r"[\s\-_·•/\\()（）【】\[\]\"'‘’“”.,，。:：]+")
 # 俄文西里尔同形字母统一映射为拉丁字母（修复 tarkov.dev 中 '9х19 M9A3' / 'МP-155 Ultima' 导致 2K 简称前缀失配！）
@@ -60,7 +60,7 @@ def _catalog_names(name: str, en_name: str, short: str, en_short: str):
     return tuple((sn, sn.translate(_OCR_CONFUSABLE_TRANS)) for sn in forms), full
 
 
-def _read_supply(raw: str | None) -> SupplyHistory:
+def _read_supply(raw: str | None, as_of: str) -> SupplyHistory:
     if raw:
         try:
             data = SupplyHistory(**json.loads(raw))
@@ -72,6 +72,15 @@ def _read_supply(raw: str | None) -> SupplyHistory:
                 and data.full_30d - data.full_7d <= data.samples_30d - data.samples_7d
                 and data.pattern in ("", "短时少单", "长期少单", "供应不稳")
                 and type(data.volatile) is bool and type(data.thin_48h) is bool
+                and type(data.estimate) is int and type(data.estimate_samples) is int
+                and (
+                    (data.estimate, data.estimate_samples, data.estimate_as_of) == (0, 0, "")
+                    or (
+                        not data.volatile and 0 < data.estimate < 10**12
+                        and 3 <= data.estimate_samples <= data.full_7d
+                        and 0 < age_seconds(data.estimate_as_of, datetime.fromisoformat(as_of)) <= 86400
+                    )
+                )
             ):
                 return data
         except (ValueError, TypeError):
@@ -167,7 +176,7 @@ CREATE INDEX IF NOT EXISTS idx_item_reqs_mode ON item_requirements(mode);
 
 @dataclass(frozen=True, slots=True)
 class BandHistory:
-    """只供详情页查看的税前区间价，绝不传给当前估价函数。"""
+    """本机采集的可靠税前区间价，不含公开历史估算。"""
 
     samples_7d: int = 0
     samples_30d: int = 0
@@ -501,8 +510,9 @@ class PriceDatabase:
                    LEFT JOIN pve_market_supply s ON s.uid = d.uid AND s.as_of = d.as_of"""
             ):
                 raw = dict(row)
-                supply = _read_supply(raw.pop("summary"))
+                supply = _read_supply(raw.pop("summary"), row["as_of"])
                 quotes[row["uid"]] = MarketQuote(**raw, supply=supply)
+            bands = self._load_bands(conn, now)
             mod_graph_rows = conn.execute(
                 "SELECT weapon_uid, legal_mods_json, default_mods_json FROM weapon_legal_mods"
             ).fetchall()
@@ -559,7 +569,7 @@ class PriceDatabase:
                 hideout_total_count=ht_cnt,
             )
             # 不读旧版 items.flea_price / best_price。只有独立的分布缓存可产生市价。
-            item = self._price_item(item, quotes.get(item.uid), now)
+            item = self._price_item(item, quotes.get(item.uid), now, bands.get(item.uid, ()))
             by_uid[item.uid] = item
             by_slots[item.slots].append(item)
             if item.width > 0 and item.height > 0:
@@ -705,9 +715,13 @@ class PriceDatabase:
         self._all_norm_names = snap.all_norm_names
         self._all_norm_shorts = snap.all_norm_shorts
 
-    def _price_item(self, item: ItemRecord, quote: MarketQuote | None, now: datetime) -> ItemRecord:
+    def _price_item(
+        self, item: ItemRecord, quote: MarketQuote | None, now: datetime,
+        local_bands: tuple[tuple[str, int], ...] = (),
+    ) -> ItemRecord:
         band = 0
         item.supply = NO_SUPPLY
+        item.local_bands = ()
         # 来源先按时间判定，再处理时效。两者过期后也不能把较新的少单证据换回旧分布。
         catalog_age = age_seconds(item.updated_at, now)
         sparse_catalog = 0 <= item.catalog_offer_count < MIN_OFFERS
@@ -735,6 +749,10 @@ class PriceDatabase:
             item.market_warning = "两份快照不一致，已停用较早的分布" if conflict else ""
             if sparse_catalog:
                 item.market_state = "thin" if item.last_offer_count else "empty"
+        if item.market_state in ("thin", "empty"):
+            item.local_bands = local_bands
+            self._price_sparse(item, now)
+            return self._age_quote(item, now)
         item.flea_price, item.best_price, item.best_source = compute_best_price(
             band, item.trader_price_rub, last_offer_count=item.last_offer_count,
             base_price=item.base_price, deduct_fee=self.flea_deduct_fee,
@@ -744,6 +762,18 @@ class PriceDatabase:
         if band and not item.flea_price:
             item.market_state = "cost"
         return self._age_quote(item, now)
+
+    def _price_sparse(self, item: ItemRecord, now: datetime) -> None:
+        history = self.band_history(item, now)
+        amount, source = history.reference, PriceSource.HISTORY
+        if not amount and not history.volatile and item.market_as_of:
+            amount, source = item.supply.estimate, PriceSource.ESTIMATE
+        item.flea_price, item.best_price, item.best_source = compute_best_price(
+            0, item.trader_price_rub, last_offer_count=item.last_offer_count,
+            base_price=item.base_price, deduct_fee=self.flea_deduct_fee,
+            intel_center_level=self.intel_center_level, history_price=amount, history_source=source,
+        )
+        item.fee_deducted = item.best_source == source and item.best_price < amount
 
     @staticmethod
     def _age_quote(item: ItemRecord, now: datetime) -> ItemRecord:
@@ -764,6 +794,7 @@ class PriceDatabase:
         if expire:
             item.market_state = "expired"
             item.supply = NO_SUPPLY
+            item.local_bands = ()
             item.flea_price, item.best_price, item.best_source = compute_best_price(0, item.trader_price_rub)
             item.fee_deducted = False
         return item
@@ -775,7 +806,11 @@ class PriceDatabase:
             updates = {}
             for uid, old in self._published.by_uid.items():
                 item = self._age_quote(old, now)
-                if item is not old:
+                if item.local_bands:
+                    # 离线跨过七天边界时，撤下过期的本机参考，保留已记录的扫描快照。
+                    item = replace(item)
+                    self._price_sparse(item, now)
+                if item is not old and item != old:
                     updates[uid] = item
             return self._publish_market_updates(updates)
 
@@ -791,38 +826,51 @@ class PriceDatabase:
             conn.execute("INSERT INTO pve_market_supply VALUES (?, ?, ?)",
                          (item.uid, quote.as_of, json.dumps(asdict(item.supply))))
         observed = datetime.fromisoformat(quote.as_of).astimezone(UTC).isoformat()
-        # 上游同一时刻修订为少单、缺档或低置信时必须撤回原有记录。
-        conn.execute("DELETE FROM pve_band_history WHERE uid = ? AND observed = ?", (item.uid, observed))
         if (quote.history_ok and item.market_state == "band" and item.flea_price > 0
                 and "低置信" not in item.market_warning and not item.supply.volatile):
             conn.execute("INSERT INTO pve_band_history VALUES (?, ?, ?)", (item.uid, observed, item.flea_price))
 
-    def band_history(self, item: ItemRecord) -> BandHistory:
-        """只在选中少单物品时按 UID 查询，避免扫描或重建词表时读全量历史。"""
-        now = datetime.now(UTC)
+    @staticmethod
+    def _load_bands(
+        conn: sqlite3.Connection, now: datetime, uid: str | None = None,
+    ) -> dict[str, tuple[tuple[str, int], ...]]:
+        """启动时批量取少单物品的可靠记录，增量更新时只取当件。"""
+        sql = """SELECT uid, observed, band FROM pve_band_history
+                 WHERE observed >= ? AND typeof(band) = 'integer' AND band BETWEEN 1 AND 999999999999"""
+        params: list[str | int] = [(now - timedelta(days=30)).isoformat()]
+        if uid is not None:
+            sql += " AND uid = ?"
+            params.append(uid)
+        else:
+            sql += """ AND uid IN (
+                SELECT uid FROM pve_market_depth WHERE state IN ('thin', 'empty')
+                UNION SELECT uid FROM items WHERE mode='pve' AND last_offer_count >= 0 AND last_offer_count < ?
+            )"""
+            params.append(MIN_OFFERS)
+        groups = defaultdict(list)
+        for row in conn.execute(sql + " ORDER BY uid, observed DESC", params):
+            groups[row["uid"]].append((row["observed"], row["band"]))
+        return {key: tuple(rows) for key, rows in groups.items()}
+
+    @staticmethod
+    def band_history(item: ItemRecord, now: datetime | None = None) -> BandHistory:
+        """按当前时间筛选本机记录。不能把同一时刻的现价算作历史。"""
+        now = now or datetime.now(UTC)
+        stamp = item.market_as_of or item.updated_at
         if ("noFlea" in item.tags or item.market_state not in ("thin", "empty")
-                or not -300 <= age_seconds(item.market_as_of, now) < MAX_AGE):
+                or not -300 <= age_seconds(stamp, now) < MAX_AGE):
             return BandHistory()
-        end = datetime.fromisoformat(item.market_as_of).astimezone(UTC)
-        start = (now - timedelta(days=30)).isoformat()
-        cutoff = (now - timedelta(days=7)).isoformat()
-        with self._connect() as conn:
-            rows = conn.execute(
-                """SELECT observed, band FROM pve_band_history
-                   WHERE uid = ? AND observed >= ? AND observed < ? AND observed <= ?
-                   AND typeof(band) = 'integer' AND band BETWEEN 1 AND 999999999999
-                   ORDER BY observed DESC""",
-                (item.uid, start, end.isoformat(), now.isoformat()),
-            ).fetchall()
-        rows = [r for r in rows if 0 <= age_seconds(r["observed"], now) <= 30 * 86400]
-        week = [r for r in rows if r["observed"] >= cutoff]
-        values = [r["band"] for r in week]
+        end = datetime.fromisoformat(stamp).astimezone(UTC)
+        rows = [(t, p) for t, p in item.local_bands if 0 <= age_seconds(t, now) <= 30 * 86400
+                and age_seconds(t, end) > 0]
+        week = [(t, p) for t, p in rows if age_seconds(t, now) <= 7 * 86400]
+        values = [p for _, p in week]
         volatile = item.supply.volatile or (bool(values) and max(values) * 2 > min(values) * 3)
         if len(week) >= 2 and not volatile:
-            latest = week[0]["observed"]
-            span = age_seconds(week[-1]["observed"], datetime.fromisoformat(latest))
+            latest, price = week[0]
+            span = age_seconds(week[-1][0], datetime.fromisoformat(latest))
             if span >= 3600:
-                return BandHistory(len(week), len(rows), week[0]["band"], latest)
+                return BandHistory(len(week), len(rows), price, latest)
         return BandHistory(len(week), len(rows), volatile=volatile)
 
     def save_market_quotes(self, quotes: list[MarketQuote]) -> int:
@@ -849,7 +897,13 @@ class PriceDatabase:
                         (quote.uid, quote.count, quote.band, quote.state, quote.as_of,
                          quote.checked_at, quote.warning),
                     )
-                    item = self._price_item(replace(old), quote, now)
+                    # 同一时刻的更正先撤回旧金额，避免先读后删导致本轮估值与重启后不一致。
+                    observed = datetime.fromisoformat(quote.as_of).astimezone(UTC).isoformat()
+                    conn.execute("DELETE FROM pve_band_history WHERE uid = ? AND observed = ?", (old.uid, observed))
+                    bands = ()
+                    if quote.state in ("thin", "empty") or 0 <= old.catalog_offer_count < MIN_OFFERS:
+                        bands = self._load_bands(conn, now, old.uid).get(old.uid, ())
+                    item = self._price_item(replace(old), quote, now, bands)
                     self._record_history(conn, item, quote)
                     updates[item.uid] = item
             return self._publish_market_updates(updates)

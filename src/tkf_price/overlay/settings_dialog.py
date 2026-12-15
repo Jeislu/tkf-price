@@ -488,8 +488,8 @@ class SettingsDialog(QDialog):
         self._depth_cb = _SettingCheckBox("按需查询公开 PvE 挂单", price_box)
         price_form.addRow("跳蚤市场", self._depth_cb)
         price_form.addRow(self._hint(
-            "按价格升序取第 5%–10% 的挂单均价，少于 20 单或无完整分布时只标商人价。"
-            "少单会单独提醒。查询只向 Tarkovstammtisch 发送公开物品 ID 和 PvE 模式。关闭后使用有效缓存。",
+            "「市」取挂单第 5%–10% 的均价。少于 20 单优先用本机历史「历」，其次用公开历史「估」。"
+            "商人价更高或缺少可靠历史时标「商」。仅向 Tarkovstammtisch 发送公开物品 ID 和 PvE 模式，关闭后使用有效缓存。",
             price_box,
         ))
         self._deduct_fee_cb = _SettingCheckBox("市价显示扣除预估手续费后的金额", price_box)

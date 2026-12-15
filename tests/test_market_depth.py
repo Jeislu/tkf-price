@@ -110,7 +110,7 @@ def test_freshness_thin_and_unavailable(count, state):
     assert parse_depth(data, UID, NOW).state == "unavailable"
 
 
-def test_supply_history_is_only_a_warning_not_a_sale_or_price():
+def test_sparse_history_without_any_well_supplied_means_only_warns():
     data = _snapshot(2)
     data["price"]["isLowConfidence"] = True
     data["priceHistory"] = [

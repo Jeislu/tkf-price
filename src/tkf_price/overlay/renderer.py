@@ -65,6 +65,7 @@ def paint_overlay_tags(
     flea_fg = _parse_color(display_cfg.colors.badge_flea_fg)
     trader_bg = _parse_color(display_cfg.colors.badge_trader_bg)
     trader_fg = _parse_color(display_cfg.colors.badge_trader_fg)
+    history_bg, history_fg = _parse_color("#4C3783"), _parse_color("#F0E9FF")
     quest_bg = _parse_color(display_cfg.colors.badge_quest_bg)
     quest_fg = _parse_color(display_cfg.colors.badge_quest_fg)
     hideout_bg = _parse_color(display_cfg.colors.badge_hideout_bg)
@@ -169,6 +170,14 @@ def paint_overlay_tags(
             if py < tag.y + 1:
                 py = float(tag.y + 1)
 
+        # 小格里的双字来源缩到最小字号后仍可能过宽，给右下角数量留出空间。
+        max_width = max(1.0, tag.w * 0.85 - 2)
+        compact = not is_inspect_card and pill_w > max_width
+        if compact:
+            painter.save()
+            painter.translate(px, py)
+            painter.scale(max_width / pill_w, 1.0)
+            painter.translate(-px, -py)
         pill_rect = QRectF(px, py, pill_w, pill_h)
         path = QPainterPath()
         path.addRoundedRect(pill_rect, 3.0 * scale, 3.0 * scale)
@@ -202,6 +211,8 @@ def paint_overlay_tags(
             badge_rect = QRectF(cur_x, badge_y0, badge_w, badge_h)
             b_bg = flea_bg if tag.source == PriceSource.FLEA else trader_bg
             b_fg = flea_fg if tag.source == PriceSource.FLEA else trader_fg
+            if tag.source.historical_badge:
+                b_bg, b_fg = history_bg, history_fg
             if tag.is_low_confidence:
                 b_bg = QColor(b_bg.red(), b_bg.green(), b_bg.blue(), 145)
 
@@ -226,6 +237,8 @@ def paint_overlay_tags(
             else py + (pill_h - fm_price.height()) / 2.0 + fm_price.ascent()
         )
         painter.drawText(QPointF(cur_x, baseline_y), tag.price_text)
+        if compact:
+            painter.restore()
 
         if is_inspect_card and detail_font is not None and fm_detail is not None:
             painter.setFont(detail_font)

@@ -1,4 +1,4 @@
-"""PvE 历史证据、时间轴及估值隔离。合成输入，不依赖在线市场或本机数据。"""
+"""PvE 历史估值、来源及时间边界。合成输入，不依赖在线市场或本机数据。"""
 
 import sqlite3
 from dataclasses import replace
@@ -108,11 +108,40 @@ def test_recent_supply_recovery_outweighs_older_shortage():
     ([100, 100, 100, 100, 200, 200], 19, False),
     ([100, 100, True, None, "2", 200, 200], 50, False),
 ])
-def test_aggregate_amounts_can_only_warn_about_repeated_volatility(averages, count, volatile):
+def test_aggregate_amounts_never_become_a_live_band(averages, count, volatile):
     rows = [point(1 + 5 * j, count, n) for j, n in enumerate(averages)]
     sparse, full = quote(count=2, history=rows), quote(history=rows)
     assert sparse.supply.volatile is volatile and full.supply.volatile is volatile
     assert sparse.band == 0 and full.band == 75_000
+
+
+def test_public_history_averages_distinct_well_supplied_snapshots_not_offers_or_current_price():
+    # 三次足量记录等权，跨度 47 小时。同一时间的不一致记录整组排除。
+    rows = [
+        point(1, 20, 60_000), point(2, 250, 75_000), point(48, 23, 90_000),
+        point(1, 20, 60_000), point(3, 19, 680_000), point(0, 25, 100_000), point(-1, 55, 5),
+        point(4, 20, 5), point(4, 20, 7), point(4, 20, 5), point(48.001, 80, 100),
+        point(8, 42, True), point(9, 42, "70000"), point(10, 42, 0), point(11, 42, 10**12),
+        {**point(6, 42, 99_000), "isLowConfidence": True}, {**point(7, 42, 1), "isStale": True},
+    ]
+    for seq in (rows, rows[::-1]):
+        supply = quote(count=4, low=True, history=seq).supply
+        assert (supply.estimate_samples, supply.estimate) == (3, 75_000)
+        assert supply.estimate_as_of == (T - timedelta(hours=1)).isoformat()
+
+
+@pytest.mark.parametrize(("ages", "prices", "expected"), [
+    ([1, 2], [75_000] * 2, 0),
+    ([1, 1.25, 1.99], [75_000] * 3, 0),
+    ([1, 1.25, 2], [75_000] * 3, 75_000),
+    ([24, 25, 48], [60_000, 75_000, 90_000], 75_000),
+    ([24.001, 25, 48], [75_000] * 3, 0),
+    ([1, 2, 48], [60_000, 75_000, 90_001], 0),
+    ([1, 2, 3, 4], [75_000, 75_000, 75_001, 75_001], 75_001),
+])
+def test_public_estimate_requires_stability_span_count_and_recent_sample(ages, prices, expected):
+    rows = [point(age, 20, price) for age, price in zip(ages, prices, strict=True)]
+    assert summarize_supply(rows, T).estimate == expected
 
 
 @pytest.fixture
@@ -146,45 +175,184 @@ def tag_for(item, x=0, cfg=None, *, qty=1, cols=1, low=False, override=0):
     return build_overlay_tag(result, cfg or DisplayConfig())
 
 
-def test_valid_bands_are_separate_from_current_trader_prices_and_scan_totals_even_after_restart(market):
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize(("trader", "net", "expected", "use_trader"), [
+    (0, False, 75_000, False),
+    (74_999, False, 75_000, False),
+    (75_000, False, 75_000, False),
+    (75_001, False, 75_001, True),
+    (70_500, True, 70_500, False),  # 基价相同，手续费为 2 × 3%
+    (70_501, True, 70_501, True),
+])
+def test_one_f2_amount_trader_must_strictly_beat_the_selected_history(market, local, trader, net, expected, use_trader):
     db, clock = market
-    db.configure_pricing(flea_deduct_fee=True, intel_center_level=0)
+    db.configure_pricing(flea_deduct_fee=net)
+    item = replace(db.get(ID), trader_price_rub=trader, stack_max_size=10, width=2, slots=2)
+    db.save_sync_payload(SyncPayload([item], "test", 1, 1, T.isoformat()))
+    if local:
+        record(db, clock, T - timedelta(hours=5), price=72_000)
+        record(db, clock, T - timedelta(hours=1), price=75_000)
+    rows = [point(h, 40, 110_000 if local else 75_000) for h in (1, 2, 3)]
+    record(db, clock, T, count=0 if local else 19, low=True, history=rows)
+    source = PriceSource.TRADER if use_trader else PriceSource.HISTORY if local else PriceSource.ESTIMATE
+    badge = "商" if use_trader else ("历" if local else "估") + ("净" if net else "")
+    for reader in (db, PriceDatabase(db.db_path, flea_deduct_fee=net)):
+        priced = reader.get(ID)
+        assert (priced.flea_price, priced.best_price, priced.best_source) == (0, expected, source)
+        tag = tag_for(priced, qty=4, cols=2)
+        assert (tag.source, tag.badge_text, tag.unit_price) == (source, badge, expected)
+        assert (tag.price, tag.per_slot_price) == (expected * 4, expected * 2)
+        assert tag.tier == ValueTier.PURPLE and tag.attention
+        detail = compute_price_breakdown(priced)
+        assert (detail.recommended_source, detail.best_net_price, detail.per_slot_best) == (
+            source, expected, round(expected / 2),
+        )
+        assert detail.flea_gross == detail.flea_net == 0
+        entry = build_scan_history_entry([tag], [], elapsed_ms=1)
+        assert entry.total_price == expected * 4 and entry.items[0].source_label == badge
+        copied = format_scan_history_clipboard(entry)
+        assert f"[{badge}]" in copied
+        assert "历 = 本机历史区间价" in copied and "估 = 公开历史估价" in copied
+
+
+def test_public_estimate_does_not_seed_local_history_and_expires_with_the_current_snapshot(market):
+    db, clock = market
+    for at in (T - timedelta(hours=4), T):
+        rows = [point((T - at).total_seconds() / 3600 + h, 20) for h in (1, 2, 3)]
+        record(db, clock, at, count=0, history=rows)
+    assert tag_for(db.get(ID)).badge_text == "估" and db.band_history(db.get(ID)) == BandHistory()
+    with sqlite3.connect(db.db_path) as conn:
+        assert conn.execute("SELECT count(*) FROM pve_band_history").fetchone()[0] == 0
+    clock.current = T + timedelta(hours=24)
+    assert db.refresh_market_age() == 1
+    for reader in (db, PriceDatabase(db.db_path)):
+        tag = tag_for(reader.get(ID))
+        assert (tag.price, tag.badge_text, tag.attention) == (1234, "商", "少单过期")
+
+
+def test_real_band_replaces_estimate_and_non_sparse_failures_do_not_use_history(market):
+    db, clock = market
+    rows = [point(h, 40) for h in (2, 3, 4)]
+    record(db, clock, T, count=4, history=rows)
+    assert db.get(ID).best_source == PriceSource.ESTIMATE
+    record(db, clock, T, count=20, price=52_000, history=rows)
+    assert (db.get(ID).best_price, tag_for(db.get(ID)).badge_text) == (52_000, "市")
+    for reason in ("missing", "stale", "blocked"):
+        raw = payload(count=20 if reason == "missing" else 4, history=rows)
+        raw["supplyPressure"] = []
+        raw["price"]["isStale"] = reason == "stale"
+        raw["sellable"] = reason != "blocked"
+        db.save_market_quotes([parse_depth(raw, ID, T)])
+        assert db.get(ID).best_source == PriceSource.TRADER
+        assert tag_for(db.get(ID)).price == 1234
+
+
+def test_ageing_local_evidence_falls_back_to_public_without_rewriting_the_old_snapshot(market):
+    db, clock = market
+    record(db, clock, T - timedelta(days=7), price=80_000)
+    record(db, clock, T - timedelta(hours=4), price=82_000)
+    record(db, clock, T, count=3, history=[point(h, 50, 60_000) for h in (1, 2, 4)])
+    old = db.get(ID)
+    clock.current += timedelta(seconds=1)
+    assert db.refresh_market_age() == 1
+    assert (tag_for(old).price, tag_for(old).badge_text) == (82_000, "历")
+    assert (tag_for(db.get(ID)).price, tag_for(db.get(ID)).badge_text) == (60_000, "估")
+    assert db.refresh_market_age() == 0
+
+
+def test_unstable_local_evidence_suppresses_public_fallback(market):
+    db, clock = market
+    record(db, clock, T - timedelta(hours=4), price=75_000)
+    record(db, clock, T - timedelta(hours=1), price=180_000)
+    record(db, clock, T, count=3, history=[point(h, 70, 80_000) for h in (1, 2, 4)])
+    assert db.band_history(db.get(ID)).volatile
+    assert (db.get(ID).best_price, tag_for(db.get(ID)).badge_text) == (1234, "商")
+
+
+def test_single_local_observation_uses_public_then_clears_on_same_time_correction(market):
+    db, clock = market
+    record(db, clock, T - timedelta(hours=2), price=65_000)
+    rows = [point(h, 20, 72_000) for h in (1, 3, 5)]
+    record(db, clock, T, count=2, history=rows)
+    assert (db.get(ID).best_price, tag_for(db.get(ID)).badge_text) == (72_000, "估")
+    record(db, clock, T, count=2, history=rows[:2])
+    assert (db.get(ID).best_price, tag_for(db.get(ID)).badge_text) == (1234, "商")
+    db.reload()
+    assert not db.get(ID).supply.estimate and tag_for(db.get(ID)).price == 1234
+
+
+def test_catalog_sparse_can_use_prior_verified_bands_but_never_catalog_aggregates(market):
+    db, clock = market
+    record(db, clock, T - timedelta(hours=5), price=71_000)
+    last = record(db, clock, T - timedelta(hours=2), price=72_000)
+    clock.current = T
+    item = replace(db.get(ID), last_offer_count=2, updated_at=T.isoformat(), flea_avg24h=1_000_000)
+    db.save_sync_payload(SyncPayload([item], "offline", 1, 1, T.isoformat()))
+    assert not db.get(ID).market_as_of and db.get(ID).market_state == "thin"
+    assert (tag_for(db.get(ID)).price, tag_for(db.get(ID)).badge_text) == (72_000, "历")
+    # 上游撤销了先前那条完整分布，即使目录时间更晚也要撤下其历史记录。
+    correction = replace(last, checked_at=T.isoformat(), history_ok=False, warning="来源标记低置信")
+    assert db.save_market_quotes([correction]) == 1
+    for reader in (db, PriceDatabase(db.db_path)):
+        assert reader.band_history(reader.get(ID)).samples_7d == 1
+        assert tag_for(reader.get(ID)).price == 1234
+
+
+def test_history_valuation_and_expiry_never_open_sqlite_per_cell(market, monkeypatch):
+    db, clock = market
+    record(db, clock, T - timedelta(hours=6), price=80_000)
+    record(db, clock, T - timedelta(hours=1), price=70_000)
+    record(db, clock, T, count=1)
+    monkeypatch.setattr(db, "_connect", lambda: pytest.fail("unexpected read on display path"))
+    with db.read_snapshot():
+        assert all(tag_for(db.get(ID)).price == 70_000 for _ in range(100))
+    assert db.refresh_market_age() == 0
+    clock.current += timedelta(days=1)
+    assert db.refresh_market_age() == 1
+    assert tag_for(db.get(ID)).price == 1234
+
+
+def test_verified_local_price_beats_public_estimate_and_is_counted_once_even_after_restart(market):
+    db, clock = market
     first = record(db, clock, T - timedelta(days=8), price=300_000)
     record(db, clock, T - timedelta(days=2), price=80_000)
     last = record(db, clock, T - timedelta(hours=2), price=98_765)
-    assert db.get(ID).best_price < 98_765 and db.get(ID).flea_price == 98_765
+    assert db.get(ID).best_price == db.get(ID).flea_price == 98_765
     assert db.band_history(db.get(ID)).reference == 0
     old_item = db.get(ID)
-    record(db, clock, T, count=2, history=[point(1 + i * 7, 70) for i in range(8)])
+    record(db, clock, T, count=2, history=[point(1 + i * 7, 70, 120_000) for i in range(8)])
     record(db, clock, T, count=0, uid=OTHER)
     assert db.save_market_quotes([first]) == 0
     assert old_item.flea_price == last.band
     for reader in (db, PriceDatabase(db.db_path)):
         item = reader.get(ID)
-        assert item.supply == SupplyHistory(8, 8, 8, 8, "短时少单")
+        assert item.supply == SupplyHistory(8, 8, 8, 8, "短时少单", estimate=120_000,
+                                           estimate_samples=7, estimate_as_of=(T - timedelta(hours=1)).isoformat())
         assert market_attention(item) == "短时少单"
         assert reader.band_history(item) == BandHistory(2, 3, 98_765, last.as_of)
         assert reader.band_history(reader.get(OTHER)) == BandHistory()
-        assert item.best_source == PriceSource.TRADER
+        assert item.best_source == PriceSource.HISTORY
         assert item.flea_price == compute_price_breakdown(item).flea_gross == 0
-        assert not item.fee_deducted and item.best_price == 1234
+        assert not item.fee_deducted and item.best_price == 98_765
+        assert compute_price_breakdown(item).per_slot_best == 98_765
         cfg = DisplayConfig(min_display_price=999_999)
         a, b = tag_for(item, cfg=cfg), tag_for(reader.get(OTHER), x=64, cfg=cfg)
         assert a.tier == b.tier == ValueTier.WATCH and tag_reminder(a) == "短时少单"
         assert b.price == 0 and b.price_text == "待核"
-        assert a.price == a.per_slot_price == 1234
+        assert a.price == a.per_slot_price == 98_765
+        assert a.badge_text == "历" and a.price_text == "9.9万"
         region = compute_region_summaries([a, b], [(0, 0, 128, 64, 1, 2)], cfg, min_items=1)
-        assert len(region) == 1 and region[0].total_price == 1234
+        assert len(region) == 1 and region[0].total_price == 98_765
         entry = build_scan_history_entry([a, b], region, elapsed_ms=1)
-        assert (entry.item_count, entry.total_slots, entry.total_price) == (1, 1, 1234)
+        assert (entry.item_count, entry.total_slots, entry.total_price) == (1, 1, 98_765)
         text = format_scan_history_clipboard(entry)
-        assert "门卡 — 1234 [商]" in text and "短时少单" in text and "工具 — 暂无报价 [-]" in text
-        assert all(value not in text for value in ("98,765", "98765", "9.9万", "888888", "222222"))
+        assert "门卡 — 9.9万 [历]" in text and "短时少单" in text and "工具 — 暂无报价 [-]" in text
+        assert all(value not in text for value in ("1234", "[商]", "12万", "88.9万", "22.2万"))
     # 一次新的完整分布结束少单状态，旧标记不得残留。
     record(db, clock, T + timedelta(minutes=1), price=85_000)
     assert db.get(ID).best_source == PriceSource.FLEA and not market_attention(db.get(ID))
     assert db.get(ID).supply == SupplyHistory() and not db.band_history(db.get(ID)).reference
-    assert entry.total_price == 1234
+    assert entry.total_price == 98_765 and entry.items[0].source_label == "历"
 
 
 @pytest.mark.parametrize(("gap", "amount", "expected", "volatile"), [
@@ -201,7 +369,8 @@ def test_reference_uses_latest_exact_band_only_when_supported(market, gap, amoun
     record(db, clock, T, count=0)
     past = db.band_history(db.get(ID))
     assert past.samples_7d == 2 and past.reference == expected and past.volatile is volatile
-    assert db.get(ID).best_price == 1234
+    assert db.get(ID).best_price == (expected or 1234)
+    assert tag_for(db.get(ID)).badge_text == ("历" if expected else "商")
 
 
 def test_strict_source_order_including_submillisecond_and_duplicate_timezones(market):
@@ -214,6 +383,18 @@ def test_strict_source_order_including_submillisecond_and_duplicate_timezones(ma
     assert db.get(ID).flea_price == 72_000
     record(db, clock, T, count=2)
     assert db.band_history(db.get(ID)) == BandHistory(1, 1)
+
+
+def test_valid_revision_replaces_earlier_price_at_the_same_instant(market):
+    db, clock = market
+    record(db, clock, T - timedelta(hours=3), price=70_000)
+    revised = T - timedelta(hours=1)
+    record(db, clock, revised, price=140_000)
+    record(db, clock, revised.astimezone(timezone(timedelta(hours=8))), price=72_000)
+    record(db, clock, T, count=1)
+    item = db.get(ID)
+    assert db.band_history(item).samples_7d == 2
+    assert (item.best_source, item.best_price) == (PriceSource.HISTORY, 72_000)
 
 
 @pytest.mark.parametrize("problem", ["low", "unknown_confidence", "missing_level", "retracted", "expired",
@@ -267,8 +448,11 @@ def test_aging_out_of_7d_30d_and_live_quote_lifetime(market):
     assert db.band_history(db.get(ID)).reference == 75_000
     assert db.band_history(db.get(ID)).samples_30d == 3
     assert market_attention(db.get(ID)) == "长期少单"
+    assert tag_for(db.get(ID)).price == 75_000
     clock.current = T + timedelta(seconds=1)
+    assert db.refresh_market_age() == 1
     assert db.band_history(db.get(ID)) == BandHistory(1, 2)
+    assert tag_for(db.get(ID)).price == 1234
     db = PriceDatabase(db.db_path)
     with sqlite3.connect(db.db_path) as conn:
         assert conn.execute("SELECT count(*) FROM pve_band_history").fetchone()[0] == 2

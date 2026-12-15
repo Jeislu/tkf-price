@@ -36,7 +36,7 @@ from tkf_price.data.pricing import (
     tag_reminder,
 )
 from tkf_price.data.tarkov_api import SyncPayload
-from tkf_price.main import TarkovPriceApp
+from tkf_price.main import TarkovPriceApp, refresh_frame_prices, scan_complete_status
 from tkf_price.models import GridCellBox, ItemRecord, PriceSource, RecognitionResult, ValueTier
 from tkf_price.overlay import assistant_window
 from tkf_price.overlay.annotator import render_tags_on_bgr
@@ -101,7 +101,7 @@ def tag_for(s, uid=A, via="icon", x=0):
     return build_overlay_tag(RecognitionResult(cell, item, .99, False, via), s.cfg.display)
 
 
-def test_supply_card_is_separate_from_the_current_price_and_clears_with_selection(scene, monkeypatch):
+def test_supply_card_matches_f2_and_clears_with_selection(scene, monkeypatch):
     from tkf_price.data import price_db
 
     s, w = scene, scene.win
@@ -134,9 +134,11 @@ def test_supply_card_is_separate_from_the_current_price_and_clears_with_selectio
     assert w._current_item.uid == A
     assert w._supply_card.isVisible() and w._history_timer.isActive()
     assert "短时少单" in w._supply_title.text() and "先留核价" in w._pickup_hint.text()
-    assert "商人" in w._detail_recommend.text() and "32,000" in w._detail_recommend.text()
-    assert "102,030" not in w._detail_recommend.text() + w._detail_prices.text()
-    assert "102,030" in w._historical_price.text() and "不计入估值" in w._historical_price.text()
+    assert "本机历史" in w._detail_recommend.text() and "102,030" in w._detail_recommend.text()
+    assert "32,000" not in w._detail_recommend.text() + w._detail_prices.text()
+    assert "102,030" in w._historical_price.text() and "已计入估值" in w._detail_prices.text()
+    assert "25,508" in w._detail_prices.text() and "历" in w._item_list.item(0).text()
+    assert tag_for(s).price == 102_030 and tag_for(s).badge_text == "历"
     for text, bar in w._supply_bars:
         assert "6/8" in text.text() and "75.0%" in text.text()
         assert bar.value() == 6 and bar.maximum() == 8 and bar.isVisible()
@@ -145,7 +147,10 @@ def test_supply_card_is_separate_from_the_current_price_and_clears_with_selectio
     w.show()
     assert w._history_timer.isActive()
     Clock.offset = timedelta(seconds=1)
+    assert s.db.refresh_market_age() == 1
+    w.refresh_data()
     w._history_timer.timeout.emit()
+    assert "32,000" in w._detail_recommend.text() and tag_for(s).badge_text == "商"
     assert "102,030" not in w._historical_price.text() and "不足" in w._historical_price.text()
     w._item_list.setCurrentRow(1)
     assert w._current_item.uid == B and not w._supply_card.isVisible()
@@ -156,6 +161,50 @@ def test_supply_card_is_separate_from_the_current_price_and_clears_with_selectio
     w._run_search()
     assert not w._pickup_hint.isVisible() and not w._supply_card.isVisible()
     assert not w._historical_price.text() and not w._history_timer.isActive()
+
+
+def test_f2_refresh_f5_and_copy_use_the_same_single_public_estimate_on_cold_start(scene):
+    s, w = scene, scene.win
+    old_item = s.db.get(A)
+    results = [
+        RecognitionResult(GridCellBox(x, 0, 120, 120, 2, 2), old_item, .99, False, "icon")
+        for x in (0, 120)
+    ]
+    original = FrameOutput(True, 60, [tag_for(s), tag_for(s, x=120)], results, 200,
+                           grid_regions=[(0, 0, 300, 200, 5, 4)])
+    prices = [71_391, 63_322, 60_100, 64_698, 65_652, 66_969, 72_680, 73_852, 71_281]
+    raw = {
+        "tarkovId": A, "sellable": True, "meta": {"game": "pve"},
+        "price": {"listingCount": 4, "updatedAt": s.now.isoformat(), "isLowConfidence": True,
+                  "avgPrice": 75_090, "minPrice": 68_888, "isStale": False},
+        "priceHistory": [
+            {"listingCount": 20 + h, "timestamp": (s.now - timedelta(hours=h)).isoformat(),
+             "avgPrice": price}
+            for h, price in zip([4, 33, 35, 37, 39, 41, 43, 45, 47], prices, strict=True)
+        ],
+    }
+    assert s.db.save_market_quotes([parse_depth(raw, A, s.now)]) == 1
+    shown = refresh_frame_prices(original, s.db, s.cfg)
+    assert [t.price for t in original.tags] == [32_000, 32_000]
+    assert all((t.price, t.price_text, t.badge_text, t.per_slot_price) == (67_772, "6.8万", "估", 16_943)
+               and t.attention for t in shown.tags)
+    assert len(shown.tags) == 2 and shown.region_summaries[0].total_price == 135_544
+    assert "13.6万" in scan_complete_status(shown, "F2", "F3")
+    entry = build_scan_history_entry(shown.tags, shown.region_summaries, elapsed_ms=200)
+    copied = format_scan_history_clipboard(entry)
+    assert entry.total_price == 135_544 and copied.count("6.8万 [估]") == 2 and "[商]" not in copied
+    w.quote_result(A, "")
+    assert "公开历史估算" in w._detail_recommend.text() and "67,772" in w._detail_recommend.text()
+    assert "9 次" in w._historical_price.text() and "16,943" in w._detail_prices.text()
+    assert "32,000" not in w._detail_recommend.text() + w._detail_prices.text()
+    assert "估" in w._item_list.item(0).text() and "6.8万" in w._item_list.item(0).text()
+    add_quote(s, amount=96_000, offset=1)
+    w.quote_result(A, "")
+    updated = refresh_frame_prices(shown, s.db, s.cfg)
+    assert [t.badge_text for t in updated.tags] == ["市", "市"]
+    assert updated.region_summaries[0].total_price == 192_000
+    assert "96,000" in w._detail_recommend.text() and not w._historical_price.text()
+    assert format_scan_history_clipboard(entry) == copied
 
 
 def test_pickup_toggle_is_persistent_and_does_not_hide_scarcity_or_personal_goals(scene):
@@ -221,7 +270,13 @@ def test_priority_and_scarcity_badges_render_in_separate_colors_inside_cells(sce
     first = replace(scene.items[0], best_price=120_000, best_source=PriceSource.FLEA,
                     market_state="band", stack_max_size=20, width=1, height=1, slots=1)
     second = replace(scene.db.get(B), supply=replace(first.supply, pattern="长期少单"))
-    for item, qty, reminder in [(first, 1, "优先"), (first, 4, "优×4"), (second, 1, "长期少单")]:
+    local = replace(second, best_price=67_772, best_source=PriceSource.HISTORY)
+    public = replace(local, best_source=PriceSource.ESTIMATE)
+    for item, qty, reminder in [(first, 1, "优先"), (first, 4, "优×4"), (second, 1, "长期少单"),
+                                (local, 1, "长期少单"), (public, 1, "长期少单"),
+                                (replace(local, fee_deducted=True), 1, "长期少单"),
+                                (replace(public, fee_deducted=True), 1, "长期少单"),
+                                (replace(public, fee_deducted=True, best_price=765_432), 1, "长期少单")]:
         cell = GridCellBox(8, 8, size, size, 1, 1)
         tag = build_overlay_tag(RecognitionResult(cell, item, .99, False, "icon", stack_count=qty), cfg)
         assert tag_reminder(tag) == reminder
@@ -242,6 +297,11 @@ def test_priority_and_scarcity_badges_render_in_separate_colors_inside_cells(sce
             body = rgb[8:8 + size, 8:8 + size].astype(int)
             assert body[-size // 3:, :size // 2].any()  # 金额仍然在左下角
             assert not body[-size // 4:, size * 9 // 10:].any()
+            if item.best_source in (PriceSource.HISTORY, PriceSource.ESTIMATE):
+                source = body[-size // 3:, :size // 3]
+                assert (source[:, :, 2] > source[:, :, 1] + 40).sum() > 4
+                expected = "历" if item.best_source == PriceSource.HISTORY else "估"
+                assert tag.badge_text == expected + ("净" if item.fee_deducted else "")
             badge = body[:size // 2]
             if item is first:
                 assert (badge[:, :, 1] > badge[:, :, 0] + 35).sum() > 20

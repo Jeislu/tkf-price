@@ -73,6 +73,7 @@ def render_tags_on_bgr(
     flea_fg = _hex_to_rgba(display_cfg.colors.badge_flea_fg, 255)
     trader_bg = _hex_to_rgba(display_cfg.colors.badge_trader_bg, 235)
     trader_fg = _hex_to_rgba(display_cfg.colors.badge_trader_fg, 255)
+    history_bg, history_fg = _hex_to_rgba("#4C3783", 235), _hex_to_rgba("#F0E9FF", 255)
     quest_bg = _hex_to_rgba(display_cfg.colors.badge_quest_bg, 235)
     quest_fg = _hex_to_rgba(display_cfg.colors.badge_quest_fg, 255)
     hideout_bg = _hex_to_rgba(display_cfg.colors.badge_hideout_bg, 235)
@@ -166,6 +167,14 @@ def render_tags_on_bgr(
             px = tag.x + 2
             py = max(tag.y + 1, tag.y + tag.h - pill_h - 2)
 
+        # 与实时价签一样，超宽时仅横向压缩该价签，保留角标和完整金额。
+        max_width = max(1, int(tag.w * 0.85) - 2)
+        compact = not is_inspect_card and pill_w + 1 > max_width
+        if compact:
+            target = (px, py)
+            px = py = 0
+            pill = Image.new("RGBA", (pill_w + 1, pill_h + 1))
+            draw = ImageDraw.Draw(pill)
         outline = (255, 255, 255, 42)
         if tag.is_wishlist and not tag.is_low_confidence:
             outline = wishlist_rgba
@@ -187,6 +196,8 @@ def render_tags_on_bgr(
         if has_badge:
             b_bg = flea_bg if tag.source == PriceSource.FLEA else trader_bg
             b_fg = flea_fg if tag.source == PriceSource.FLEA else trader_fg
+            if tag.source.historical_badge:
+                b_bg, b_fg = history_bg, history_fg
             by0 = line1_y + (line1_h - badge_h) // 2 if is_inspect_card else py + (pill_h - badge_h) // 2
             draw.rounded_rectangle(
                 [cur_x, by0, cur_x + badge_w, by0 + badge_h],
@@ -216,6 +227,10 @@ def render_tags_on_bgr(
             font=price_font,
             fill=p_col,
         )
+        if compact:
+            layer.alpha_composite(pill.resize((max_width, pill.height), Image.Resampling.LANCZOS), target)
+            draw = ImageDraw.Draw(layer)
+            px, py = target
         if is_inspect_card and detail_font is not None:
             sb = draw.textbbox((0, 0), title_suffix, font=detail_font)
             draw.text(
