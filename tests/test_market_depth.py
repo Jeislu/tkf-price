@@ -267,7 +267,7 @@ def test_required_grid_item_stays_visible_below_minimum(purpose, amount):
 
 
 @pytest.mark.parametrize("deduct,base,price,badge", [
-    (False, 10_000, 10_000, "市"), (True, 10_000, 9_400, "净"), (True, 0, 10_000, "市"),
+    (False, 10_000, 10_000, "市"), (True, 10_000, 9_000, "净"), (True, 0, 10_000, "市"),
 ])
 def test_consistent_channel_on_scan_history_and_copy(tmp_path, deduct, base, price, badge):
     db = PriceDatabase(tmp_path / "db", flea_deduct_fee=deduct)

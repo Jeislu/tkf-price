@@ -104,7 +104,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg = load_config(args.config)
     data_dir = cfg.data.resolved_data_dir()
-    db = PriceDatabase(data_dir / "tarkov_prices.db")
+    db = PriceDatabase(
+        data_dir / "tarkov_prices.db",
+        flea_deduct_fee=cfg.data.flea_deduct_fee,
+        intel_center_level=cfg.data.intel_center_level,
+        hideout_management_level=cfg.data.hideout_management_level,
+    )
     icon_index = IconIndex.load(data_dir / "icon_index.npz")
     deep_index = DeepVisualIndex.load(
         data_dir / "deep_index.npz",

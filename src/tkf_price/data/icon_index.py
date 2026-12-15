@@ -38,6 +38,8 @@ TARKOV_BASE_CELL_PX = 63.0
 TARKOV_CELL_BG_BGR = np.array([36.0, 39.0, 42.0], dtype=np.float32)
 # 同视觉外观家族判定阈值（仅标记外观几乎一模一样的真孪生体如钥匙/弹药/同模针剂）
 VISUAL_TWIN_THRESHOLD = 0.935
+VISIBLE_MIN_SCORE = 0.83
+VISIBLE_MIN_MARGIN = 0.12
 
 
 def infer_grid_dims_from_image(img_w: int, img_h: int, slots_hint: int = 0) -> tuple[int, int]:
@@ -260,6 +262,24 @@ class BucketData:
     has_twin: np.ndarray  # (N,) bool
     twin_map: dict[str, list[str]]
     fg_stats: np.ndarray | None = None  # 可选预计算前景绝对色度统计 (N, 2, 6) float32，向下兼容旧 .npz
+
+
+def _visible_correlation(
+    a: np.ndarray, p: np.ndarray, q: np.ndarray, pixels: np.ndarray,
+) -> np.ndarray:
+    """按可见区域重新计算模板和查询的加权零均值相关系数。"""
+    weights = p[:, pixels]
+    t = a[:, pixels] / np.maximum(weights, 1e-12)
+    total = weights.sum(axis=1, keepdims=True)
+    weights = weights / np.maximum(total, 1e-12)
+    t -= (weights * t).sum(axis=1, keepdims=True)
+    x = q[pixels] - (weights * q[pixels]).sum(axis=1, keepdims=True)
+    vt = (weights * t * t).sum(axis=1)
+    vx = (weights * x * x).sum(axis=1)
+    cov = (weights * t * x).sum(axis=1)
+    # 模板已按全图标准差缩放，只排除数值退化；可见纹理强度以原尺度的截图为准。
+    valid = (vt > 1e-7) & (vx >= 0.0007)
+    return np.where(valid, np.clip(cov / np.sqrt(np.maximum(vt * vx, 1e-12)), -1, 1), 0.0)
 
 
 class IconIndex:
@@ -532,6 +552,67 @@ class IconIndex:
             top_k=top_k,
             check_rotation=check_rotation,
         )[0]
+
+    def match_visible(
+        self, visible: np.ndarray, cols: int, rows: int, full_height: int, *, clipped_top: bool,
+    ) -> list[VisualCandidate]:
+        """把可见部分放回原占格，按可见像素重新归一化模板与观测，避免将半格拉伸到整格。"""
+        h, w = visible.shape[:2]
+        if min(w, h) < 16 or not h < full_height <= 3 * w or cols < 1 or rows < 1:
+            return []
+        canvas = np.empty((full_height, w, 3), dtype=np.uint8)
+        canvas[:] = TARKOV_CELL_BG_BGR
+        start = full_height - h if clipped_top else 0
+        canvas[start:start + h] = visible
+        ranked: list[tuple[VisualCandidate, bool]] = []
+        for rotated in (False, True):
+            if rotated and rows == cols:
+                continue
+            bucket = self.buckets.get((rows, cols) if rotated else (cols, rows))
+            if bucket is None or not bucket.uids:
+                continue
+            obs = cv2.rotate(canvas, cv2.ROTATE_90_COUNTERCLOCKWISE) if rotated else canvas
+            luma, chroma, gradient = extract_query_features(obs, bucket.tw, bucket.th)
+            # 避开截口两侧的缩放混色和 Sobel 边缘；旋转还原后，纵轴变为横轴。
+            extent = bucket.tw if rotated else bucket.th
+            axis = np.arange(extent)
+            band = (axis >= int(np.ceil(start * extent / full_height)) + 1) & (
+                axis < int((start + h) * extent / full_height) - 1
+            )
+            pixels = np.flatnonzero(np.broadcast_to(band if rotated else band[:, None], (bucket.th, bucket.tw)))
+            if pixels.size < 64:
+                continue
+            # 索引中 a = p * (模板 - 全图均值) / 全图标准差。去权重后再求局部相关，
+            # 全局仿射变换抵消，既不用重建索引，也不用在 F2 逐格读图标文件。
+            l_score = _visible_correlation(bucket.a_l, bucket.p_l, luma, pixels)
+            # 用所有可见亮度计算上界。即使轮廓和色度都是满分仍不能影响拒识的，
+            # 才省去这两项；不按初筛名次截断，所有可能造成歧义的候选均参与复核。
+            perfect = np.ones_like(l_score)
+            upper = self._combine_scores(l_score, perfect, perfect)
+            idx = np.flatnonzero(upper >= VISIBLE_MIN_SCORE - VISIBLE_MIN_MARGIN)
+            if idx.size < 2:
+                idx = np.argsort(upper)[-2:]
+            g_score = _visible_correlation(bucket.a_g[idx], bucket.p_g[idx], gradient, pixels)
+            p = bucket.p_l[idx][:, pixels, None]
+            ab = bucket.w_ab[idx].reshape(len(idx), -1, 2)[:, pixels]
+            diff = ab / np.maximum(p, 1e-12) - chroma.reshape(-1, 2)[pixels]
+            support = p.sum(axis=(1, 2))
+            dist = (diff * diff * p).sum(axis=(1, 2)) / np.maximum(support, 1e-12)
+            color = np.exp(-32.0 * dist)
+            scores = self._combine_scores(l_score[idx], g_score, color)
+            # 最后保留每个方向的前两名。
+            # 可见前景不足可以阻止第一名贴价，不能借此压低竞争者的分数、制造假领先。
+            for j in np.argsort(scores)[-2:]:
+                row = int(idx[j])
+                uid = bucket.uids[row]
+                candidate = VisualCandidate(
+                    uid, float(scores[j]), float(color[j]), float(g_score[j]),
+                    rotated, bool(bucket.has_twin[row]), bucket.twin_map.get(uid, [uid]),
+                )
+                enough = support[j] >= 0.30 and bucket.p_g[row, pixels].sum() >= 0.30
+                ranked.append((candidate, bool(enough)))
+        ranked.sort(key=lambda pair: pair[0].score, reverse=True)
+        return [c for c, _ in ranked] if ranked and ranked[0][1] else []
 
     def score_specific_uids(
         self,

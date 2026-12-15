@@ -81,6 +81,48 @@ _AMMO_BASE_CODES: frozenset[str] = frozenset(
 )
 
 
+def partial_key_prefix(title: str, text: str) -> str:
+    """同一图标需要复核的编号前缀。输入为已归一化的标题和读数。"""
+    if len(text) < 2 or text == title:
+        return ""
+    if title.startswith(text):
+        suffix = title[len(text):]
+        return text if len(suffix) >= 2 and suffix.isdigit() else ""
+    # 房号前的区域名漏读时，另一个以相同数字开头的物品也可能成立。
+    number = re.search(r"\d{2,}$", title)
+    if number and number.start() > 0 and text.startswith(number.group()):
+        return number.group()
+    return ""
+
+
+def key_number_evidence(item: ItemRecord, text: str) -> int | None:
+    """返回同一名称中读到的编号位数。形近字只提示补读，不能当成具体数字。"""
+    if not {"key", "keys"}.intersection(item.tags):
+        return None
+    observed = normalize_text(text)
+    for short in (item.short_name, item.en_short_name):
+        name = normalize_text(short)
+        if not observed or not name:
+            continue
+        m = re.fullmatch(r"(\D+)(\d+)(\D*)", name)
+        if not m:
+            continue
+        prefix, digits, suffix = m.groups()
+        if not observed.startswith(prefix) or not observed.endswith(suffix):
+            continue
+        part = observed[len(prefix):len(observed) - len(suffix)]
+        if not part or len(part) > len(digits) or not all(ch.isdigit() or ch in "ilosbz" for ch in part):
+            continue
+        count = sum(ch.isdigit() for ch in part)
+        if not count:
+            return 0
+        # 编号不完整时无法判定缺字位置，保留旧结果。形近字不能掩盖明确的相反读数。
+        if len(part) != len(digits) or any(ch.isdigit() and ch != d for ch, d in zip(part, digits, strict=True)):
+            continue
+        return count
+    return None
+
+
 def is_dogtag_item(item: ItemRecord | None) -> bool:
     """判断物品是否为 PMC 狗牌。"""
     if item is None:

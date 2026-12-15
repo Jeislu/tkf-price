@@ -1,5 +1,6 @@
 """扫描生命周期回归：受控截图和时钟，验证显示、隐藏与源帧关联。"""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,6 +17,7 @@ from tkf_price.main import (
     VisionWorker,
     build_locked_snapshot,
     has_locked_frame_changed,
+    scan_complete_status,
 )
 from tkf_price.models import (
     GridCellBox,
@@ -153,6 +155,54 @@ def test_snapshot_stationary_source_is_published_and_recorded_together(monkeypat
     assert nonempty[0][0] is history[0]
     assert nonempty[0][0].source_frame_id == nonempty[0][1]
     assert any("扫描完成" in text for text in banners)
+
+
+@pytest.mark.parametrize("cut,missed,notice", [
+    ("w1_ocr_cut", True, "时间不足"),
+    ("post_deep_cut", True, "时间不足"),
+    ("w2_budget_cut", True, "时间不足"),
+    ("w3_budget_cut", True, "时间不足"),
+    ("stack_budget_cut", False, "数量待核"),
+    ("stack_budget_cut", True, "数量待核"),
+    ("w1_inv_cut", True, ""),
+    ("deep_capped", True, ""),
+    ("w1_ocr_cut", False, ""),
+    ("post_deep_cut", False, ""),
+    ("w2_budget_cut", False, ""),
+    ("w3_budget_cut", False, ""),
+])
+def test_snapshot_warns_about_partial_values_only_when_relevant(cut, missed, notice):
+    _, out = _scene()
+    if missed:
+        out.results.append(RecognitionResult(GridCellBox(8, 8, 63, 63, 1, 1), None, 0, True, "unknown"))
+    out.circuit_breakers = {cut: 1}
+    banner = scan_complete_status(out, "F8", "F9")
+    assert banner.startswith("扫描完成 ·") and "F8重扫 / F9隐藏" in banner
+    assert ("1/2格" if missed else "1/1格") in banner
+    if notice:
+        assert notice in banner and "已标合计 10万" in banner and "总值" not in banner
+    else:
+        assert "总值 10万" in banner and "时间不足" not in banner and "数量待核" not in banner
+    out.circuit_breakers = {cut: 0}
+    assert "总值 10万" in scan_complete_status(out, "F8", "F9")
+
+
+@pytest.mark.parametrize("cuts,timed_out", [
+    ({"w1_ocr_cut": 1}, True), ({"post_deep_cut": 1}, True),
+    ({"w2_budget_cut": 1}, True), ({"w3_budget_cut": 1}, True),
+    ({"w1_inv_cut": 1}, False), ({"w2_budget_cut": 0}, False), ({}, False),
+])
+def test_empty_scan_distinguishes_timeout_from_no_items(monkeypatch, cuts, timed_out):
+    frame, out = _scene()
+    out.tags.clear()
+    out.results[0] = replace(out.results[0], item=None, is_low_confidence=True, matched_via="unknown")
+    out.circuit_breakers = cuts
+    worker, _, _, _, banners, history = _worker(monkeypatch, _Capture(frame), out, stop_after=2)
+    worker.cfg.vision.scan_hotkey = "f8"
+    worker.run_loop()
+    assert not history
+    assert any("时间不足" in t and "F8重扫" in t for t in banners) == timed_out
+    assert any("未检测到可标价物品" in t for t in banners) != timed_out
 
 
 def test_pause_during_inference_discards_frame_and_history(monkeypatch):
@@ -317,6 +367,44 @@ def _ui(worker):
         _banner_clear_deadline=0.0,
     )
     return app, overlay
+
+
+def test_partial_scan_warning_survives_a_quote_refresh_and_delayed_banner(monkeypatch):
+    frame, out = _scene()
+    out.results.append(RecognitionResult(GridCellBox(8, 8, 63, 63, 1, 1), None, 0, True, "unknown"))
+    out.circuit_breakers = {"w1_ocr_cut": 2, "stack_budget_cut": 1}
+    worker, _, _, frames, banners, _ = _worker(monkeypatch, _Capture(frame), out, stop_after=2)
+    worker.cfg.vision.scan_hotkey, worker.cfg.vision.clear_hotkey = "f8", "f9"
+    app, overlay = _ui(worker)
+    app.cfg = worker.cfg
+    app.market = SimpleNamespace(request=Mock())
+    fresh = replace(out.results[0].item, best_price=200_000, best_source=PriceSource.TRADER)
+    app.db = SimpleNamespace(read_snapshot=nullcontext, get=lambda uid: fresh)
+    worker.run_loop()
+    first = next(t for t in banners if t.startswith("扫描完成 ·"))
+    assert "已标合计 10万" in first
+    result, generation = next((r, g) for r, g in frames if r is not None)
+    rect = _grab(frame).window_rect
+    TarkovPriceApp._on_frame_ready(app, rect, result, generation)
+    TarkovPriceApp._on_status_banner(app, rect, first, 2600, generation)
+    assert "已标合计 20万" in overlay.banner and "10万" not in overlay.banner
+    for text in (first, overlay.banner):
+        assert "时间不足" in text and "数量待核" in text
+        assert "F8重扫 / F9隐藏" in text and "1/2格" in text
+
+    # 报价回调也会写横幅。有效期内保留风险提示，过期后仅更新格子。
+    app.assistant_window = SimpleNamespace(quote_result=Mock())
+    fresh = replace(fresh, best_price=300_000)
+    TarkovPriceApp._on_quote_finished(app, fresh.uid, "")
+    assert overlay._tags[0].price == 300_000
+    assert "挂单已更新" in overlay.banner and "已标合计 30万" in overlay.banner
+    assert "时间不足" in overlay.banner and "数量待核" in overlay.banner
+    assert "F8重扫 / F9隐藏" in overlay.banner and "20万" not in overlay.banner
+    app._banner_clear_deadline = 0
+    overlay.set_status_banner("")
+    fresh = replace(fresh, best_price=400_000)
+    TarkovPriceApp._on_quote_finished(app, fresh.uid, "")
+    assert overlay._tags[0].price == 400_000 and not overlay.banner
 
 
 @pytest.mark.parametrize("action", ["pause", "background", "hide"])

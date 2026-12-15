@@ -51,6 +51,7 @@ from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.pricing import (
     build_scan_history_entry,
     compute_price_breakdown,
+    estimate_flea_fee,
     format_price_zh,
     format_scan_history_clipboard,
     item_tier,
@@ -858,7 +859,9 @@ class BattleAssistantWindow(QWidget):
             return
         if history.samples_30d and self.isVisible():
             self._history_timer.start()
+        reference = 0
         if history.reference:
+            reference = history.reference
             text = (
                 f"历 · 本机 5%–10% 税前 {history.reference:,} ₽   ·   {format_local_time(history.observed)}\n"
                 f"近 7 天有 {history.samples_7d} 次可靠记录，取最近一次。"
@@ -866,12 +869,23 @@ class BattleAssistantWindow(QWidget):
         elif history.volatile:
             text = "历史挂牌波动较大，暂不提供参考价。"
         elif supply.estimate:
+            reference = supply.estimate
             text = (
                 f"估 · 公开历史税前 {supply.estimate:,} ₽   ·   最近 {format_local_time(supply.estimate_as_of)}\n"
                 f"本机记录不足，取此前 48 小时内 {supply.estimate_samples} 次足量挂单的均价。"
             )
         else:
             text = "可靠历史记录不足，暂不估算。"
+        if reference and self._cfg.data.flea_deduct_fee:
+            if item.base_price > 0:
+                fee = estimate_flea_fee(
+                    reference, item.base_price,
+                    intel_center_level=self._cfg.data.intel_center_level,
+                    hideout_management_level=self._cfg.data.hideout_management_level,
+                )
+                text += f"\n预估手续费 {fee:,} ₽（{fee / reference:.1%}） · 预计到手 {max(0, reference - fee):,} ₽"
+            else:
+                text += "\n缺少计费基准，无法估算手续费与到手金额。"
         if item.best_source == PriceSource.TRADER and (history.reference or supply.estimate) and not history.volatile:
             text += " 商人回收更划算。"
         self._historical_price.setText(text)
@@ -1314,7 +1328,10 @@ class BattleAssistantWindow(QWidget):
         stack_tip = f" · 单组上限 {item.stack_max_size}" if item.stack_max_size > 1 else ""
         self._detail_meta.setText(f"占格：{dims} ({max(1, item.slots)}格){stack_tip}")
 
-        bd = compute_price_breakdown(item, intel_center_level=self._cfg.data.intel_center_level)
+        bd = compute_price_breakdown(
+            item, intel_center_level=self._cfg.data.intel_center_level,
+            hideout_management_level=self._cfg.data.hideout_management_level,
+        )
         goal = self._cfg.display.goals.get(item.uid)
         self._goal_btn.setEnabled(True)
         self._goal_btn.setText("编辑目标" if goal else "设为目标")
@@ -1375,7 +1392,9 @@ class BattleAssistantWindow(QWidget):
         if bd.flea_gross:
             lines.append(f"挂单 5%–10% 均价   <b>{bd.flea_gross:,} ₽</b>　·　{item.last_offer_count} 单")
             if item.base_price > 0:
-                lines.append(f"预计手续费 {bd.flea_fee:,} ₽　·　净额 {bd.flea_net:,} ₽")
+                lines.append(
+                    f"预计手续费 {bd.flea_fee:,} ₽（{bd.flea_fee / bd.flea_gross:.1%}）　·　净额 {bd.flea_net:,} ₽"
+                )
             else:
                 lines.append("缺少计费基准，未扣手续费")
         trader = f"{escape(bd.trader_name)}　{bd.trader_price:,} ₽" if bd.trader_price else "暂无收购价"

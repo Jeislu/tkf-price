@@ -59,10 +59,11 @@ def estimate_flea_fee(
     base_price: int,
     *,
     intel_center_level: int = 0,
-    tax_ti: float = 0.03,
-    tax_tr: float = 0.03,
+    hideout_management_level: int = 0,
+    tax_ti: float = 0.05,
+    tax_tr: float = 0.05,
 ) -> int:
-    """按塔科夫官方跳蚤税率公式估算单件挂单手续费（含情报中心 3 级 -30% 减免）。"""
+    """估算单件挂单费。情报中心 3 级减免受手填藏身处管理等级影响，减免后取整。"""
     vr = float(flea_price)
     vo = float(base_price)
     if vr <= 0.0 or vo <= 0.0:
@@ -77,7 +78,9 @@ def estimate_flea_fee(
     po = max(-10.0, min(10.0, po))
     pr = max(-10.0, min(10.0, pr))
     raw_fee = vo * tax_ti * (4.0**po) + vr * tax_tr * (4.0**pr)
-    discount = 0.70 if int(intel_center_level) >= 3 else 1.0
+    management = max(0, min(50, int(hideout_management_level)))
+    discount = 1.0 - 0.30 * (1.0 + management / 100.0) if int(intel_center_level) >= 3 else 1.0
+    # 本项目估算在减免后取最接近整数；恰好 0.5 时沿用 Python round 的取偶数规则。
     return max(0, int(round(raw_fee * discount)))
 
 
@@ -89,19 +92,29 @@ def compute_best_price(
     base_price: int = 0,
     deduct_fee: bool = False,
     intel_center_level: int = 0,
+    hideout_management_level: int = 0,
     history_price: int = 0,
     history_source: PriceSource = PriceSource.NONE,
 ) -> tuple[int, int, PriceSource]:
-    """返回当前市场毛价、选定金额和来源。历史只参与少单估值，绝不写成当前市价。"""
+    """返回当前市场毛价、选定金额和来源。扣费模式与商人择高，历史仅参与少单估值。"""
     trader = max(0, int(trader_price_rub or 0))
     gross = band_price if last_offer_count >= MIN_OFFERS and band_price > 0 else 0
     if gross:
-        fee = estimate_flea_fee(gross, base_price, intel_center_level=intel_center_level)
+        fee = estimate_flea_fee(
+            gross, base_price, intel_center_level=intel_center_level,
+            hideout_management_level=hideout_management_level,
+        )
         # 已知手续费吃掉全部报价时，不把虚高挂单标成可实现价值。
         if fee < gross:
-            return gross, gross - fee if deduct_fee else gross, PriceSource.FLEA
+            value = gross - fee if deduct_fee else gross
+            if deduct_fee and trader > value:
+                return gross, trader, PriceSource.TRADER
+            return gross, value, PriceSource.FLEA
     if 0 <= last_offer_count < MIN_OFFERS and history_price > 0 and history_source.historical_badge:
-        fee = estimate_flea_fee(history_price, base_price, intel_center_level=intel_center_level)
+        fee = estimate_flea_fee(
+            history_price, base_price, intel_center_level=intel_center_level,
+            hideout_management_level=hideout_management_level,
+        )
         value = history_price - fee if deduct_fee else history_price
         if fee < history_price and value >= trader:
             return 0, value, history_source
@@ -435,23 +448,35 @@ def compute_price_breakdown(
     item: ItemRecord,
     *,
     intel_center_level: int = 0,
+    hideout_management_level: int = 0,
 ) -> PriceBreakdown:
-    """计算单件物品的跳蚤毛价、精确挂单手续费、跳蚤扣税实得与商人直售对比结论。"""
+    """计算单件挂单毛价、预估手续费、到手净额与商人回收价。"""
+    market_available = "noFlea" not in item.tags and item.market_state not in (
+        "unavailable", "expired", "pending", "cost", "incomplete", "thin", "empty",
+    )
     flea_gross, best_net, rec_src = compute_best_price(
-        item.flea_price if "noFlea" not in item.tags else 0,
+        item.flea_price if market_available else 0,
         item.trader_price_rub,
         base_price=item.base_price,
         last_offer_count=item.last_offer_count,
         deduct_fee=item.fee_deducted,
         intel_center_level=intel_center_level,
+        hideout_management_level=hideout_management_level,
     )
-    if item.best_source.historical_badge:
+    # 商人胜出时没有「净」角标，不能据此把主价重新切回市场毛价。
+    if (flea_gross and item.best_source == PriceSource.TRADER
+            and item.best_price == max(0, int(item.trader_price_rub or 0))):
+        best_net, rec_src = item.best_price, item.best_source
+    if (item.best_source.historical_badge and item.best_price > 0
+            and "noFlea" not in item.tags and item.market_state in ("", "thin", "empty")
+            and 0 <= item.last_offer_count < MIN_OFFERS):
         best_net, rec_src = item.best_price, item.best_source
     flea_fee = (
         estimate_flea_fee(
             flea_gross,
             item.base_price,
             intel_center_level=intel_center_level,
+            hideout_management_level=hideout_management_level,
         )
         if (flea_gross > 0 and item.base_price > 0)
         else 0

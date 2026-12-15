@@ -60,11 +60,13 @@ def scene(monkeypatch, tmp_path):
     monkeypatch.setattr(QMessageBox, "warning", lambda *a: errors.append(a[-1]))
     monkeypatch.setattr(QMessageBox, "critical", lambda *a: errors.append(a[-1]))
     cfg = AppConfig()
+    # 此套既有交互用例显式覆盖手动关闭扣费的毛价口径。
+    cfg.data.flea_deduct_fee = False
     cfg.data.data_dir = str(tmp_path)
     cfg.display.wishlist_items = []
     cfg.display.tier_by_per_slot = False
     path = save_config(cfg, tmp_path / "config.yaml")
-    db = PriceDatabase(tmp_path / "db")
+    db = PriceDatabase(tmp_path / "db", flea_deduct_fee=cfg.data.flea_deduct_fee)
     now = datetime.now(UTC)
     items = [
         ItemRecord(A, "冷却风扇", "风扇", en_name="Cooling Fan", slots=4, width=2, height=2,
@@ -163,8 +165,21 @@ def test_supply_card_matches_f2_and_clears_with_selection(scene, monkeypatch):
     assert not w._historical_price.text() and not w._history_timer.isActive()
 
 
-def test_f2_refresh_f5_and_copy_use_the_same_single_public_estimate_on_cold_start(scene):
+@pytest.mark.parametrize("deduct,amount,short,badge,slot,summary,updated_unit", [
+    (False, 67_772, "6.8万", "估", 16_943, "13.6万", 96_000),
+    (True, 57_667, "5.8万", "估净", 14_417, "11.5万", 78_273),
+])
+def test_f2_refresh_f5_and_copy_use_the_same_single_public_estimate_on_cold_start(
+    scene, deduct, amount, short, badge, slot, summary, updated_unit,
+):
     s, w = scene, scene.win
+    # 本例按 11,000 ₽ 基准复算，公共场景中的 600,000 ₽ 会使费用超过本例的候选报价。
+    s.cfg.data.flea_deduct_fee = deduct
+    s.db.configure_pricing(flea_deduct_fee=deduct)
+    s.db.save_sync_payload(SyncPayload(
+        [replace(s.items[0], base_price=11_000), s.items[1]], "fixture", 150, 160, s.now.isoformat(),
+    ))
+    w.apply_config(s.cfg)
     old_item = s.db.get(A)
     results = [
         RecognitionResult(GridCellBox(x, 0, 120, 120, 2, 2), old_item, .99, False, "icon")
@@ -186,24 +201,26 @@ def test_f2_refresh_f5_and_copy_use_the_same_single_public_estimate_on_cold_star
     assert s.db.save_market_quotes([parse_depth(raw, A, s.now)]) == 1
     shown = refresh_frame_prices(original, s.db, s.cfg)
     assert [t.price for t in original.tags] == [32_000, 32_000]
-    assert all((t.price, t.price_text, t.badge_text, t.per_slot_price) == (67_772, "6.8万", "估", 16_943)
+    assert all((t.price, t.price_text, t.badge_text, t.per_slot_price) == (amount, short, badge, slot)
                and t.attention for t in shown.tags)
-    assert len(shown.tags) == 2 and shown.region_summaries[0].total_price == 135_544
-    assert "13.6万" in scan_complete_status(shown, "F2", "F3")
+    assert len(shown.tags) == 2 and shown.region_summaries[0].total_price == 2 * amount
+    assert summary in scan_complete_status(shown, "F2", "F3")
     entry = build_scan_history_entry(shown.tags, shown.region_summaries, elapsed_ms=200)
     copied = format_scan_history_clipboard(entry)
-    assert entry.total_price == 135_544 and copied.count("6.8万 [估]") == 2 and "[商]" not in copied
+    assert entry.total_price == 2 * amount and copied.count(f"{short} [{badge}]") == 2 and "[商]" not in copied
     w.quote_result(A, "")
-    assert "公开历史估算" in w._detail_recommend.text() and "67,772" in w._detail_recommend.text()
-    assert "9 次" in w._historical_price.text() and "16,943" in w._detail_prices.text()
+    assert "公开历史估算" in w._detail_recommend.text() and f"{amount:,}" in w._detail_recommend.text()
+    assert "9 次" in w._historical_price.text() and f"{slot:,}" in w._detail_prices.text()
+    assert ("10,105 ₽（14.9%）" in w._historical_price.text()) == deduct
     assert "32,000" not in w._detail_recommend.text() + w._detail_prices.text()
-    assert "估" in w._item_list.item(0).text() and "6.8万" in w._item_list.item(0).text()
+    assert "估" in w._item_list.item(0).text() and short in w._item_list.item(0).text()
     add_quote(s, amount=96_000, offset=1)
     w.quote_result(A, "")
     updated = refresh_frame_prices(shown, s.db, s.cfg)
-    assert [t.badge_text for t in updated.tags] == ["市", "市"]
-    assert updated.region_summaries[0].total_price == 192_000
-    assert "96,000" in w._detail_recommend.text() and not w._historical_price.text()
+    assert [t.badge_text for t in updated.tags] == (["净", "净"] if deduct else ["市", "市"])
+    assert updated.region_summaries[0].total_price == 2 * updated_unit
+    assert f"{updated_unit:,}" in w._detail_recommend.text() and not w._historical_price.text()
+    assert "17,727 ₽（18.5%）" in w._detail_prices.text()
     assert format_scan_history_clipboard(entry) == copied
 
 

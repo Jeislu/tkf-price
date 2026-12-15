@@ -61,6 +61,47 @@ def test_complete_real_shortname_uses_original_fusion_and_corresponding_probs():
     pipe._guard_key_price_ambiguity.assert_called_once()
 
 
+@pytest.mark.parametrize("with_candidate", [False, True])
+def test_low_confidence_icon_still_needs_complete_text_and_fusion(with_candidate):
+    pipe, index, current, vc, crop, probs = _fixture()
+    tentative = pipe.db.get(vc.uid) if with_candidate else None
+    current = replace(current, item=tentative, matched_via="icon", ocr_text="黄卡", ocr_conf=.50)
+    result, attempted = _recover(pipe, index, current, vc, crop)
+    assert attempted and result is pipe._fuse_visual_and_shortname.return_value
+    assert result.item.uid == vc.uid and not result.is_low_confidence
+    assert pipe._fuse_visual_and_shortname.call_args.kwargs["rec_probs"] is probs
+    pipe._guard_key_price_ambiguity.assert_called_once()
+
+
+@pytest.mark.parametrize("state", ["accepted", "conflict", "override", "stack", "searching", "partial", "disagree"])
+def test_low_confidence_reread_cannot_bypass_other_decisions(state):
+    pipe, index, current, vc, crop, probs = _fixture()
+    item = pipe.db.get(vc.uid)
+    current = replace(current, item=item, matched_via="icon")
+    if state == "accepted":
+        current.is_low_confidence = False
+    elif state == "conflict":
+        current.item = replace(item, uid="other")
+    elif state == "override":
+        current.override_price = 8500
+    elif state == "stack":
+        current.stack_count = 2
+    elif state == "searching":
+        current.cell.is_searching = True
+    elif state in ("partial", "disagree"):
+        text = "黄卡" if state == "disagree" else "卡"
+        pipe.ocr.read_short_name_from_box_with_probs.return_value = (text, .98, probs)
+    result, attempted = _recover(pipe, index, current, vc, crop)
+    assert attempted == (state in ("partial", "disagree"))
+    if state == "disagree":
+        assert result.matched_via == "price_ambiguous" and result.item is None
+    else:
+        assert result is current
+    if not attempted:
+        pipe.ocr.read_short_name_from_box_with_probs.assert_not_called()
+    pipe._fuse_visual_and_shortname.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", ["slot_blocked", "ambiguous_twin", "ctc_ambiguous", "price_ambiguous", "ambiguous_clipped"])
 def test_protected_rejections_never_trigger_reread(mode):
     pipe, index, current, vc, crop, _ = _fixture()
@@ -143,14 +184,16 @@ def test_color_suppression_preserves_gray_strokes_and_passes_real_confidence():
 
 
 @pytest.mark.parametrize("mode", ["ctc_ambiguous", "price_ambiguous"])
-def test_f2_budget_cut_cannot_restore_visual_tag_after_reread_veto(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("initial", ["unknown", "icon"])
+def test_f2_budget_cut_cannot_restore_visual_tag_after_reread_veto(tmp_path, monkeypatch, mode, initial):
     fixture, index, current, vc, _, _ = _fixture()
     item = replace(fixture.db.get(vc.uid), best_price=20_000)
     fixture.cfg.data.data_dir = str(tmp_path)
     index.match_batch = Mock(return_value=[[vc]])
     index.get_identical_icon_uids = Mock(return_value=[])
     pipe = HybridVisionPipeline(
-        cfg=fixture.cfg, db=SimpleNamespace(get=lambda uid: item), icon_index=index, ocr=fixture.ocr,
+        cfg=fixture.cfg, db=SimpleNamespace(get=lambda uid: item, dim_candidate_uids=lambda *_: [item.uid]),
+        icon_index=index, ocr=fixture.ocr,
         skip_state_gate=True, enable_ctc=False, enable_lab_reranker=False,
     )
     pipe.grid_detector.detect = Mock(return_value=GridDetectionOutput(63.0, [], [current.cell]))
@@ -165,7 +208,8 @@ def test_f2_budget_cut_cannot_restore_visual_tag_after_reread_veto(tmp_path, mon
     def first_read(**kwargs):
         nonlocal now
         now += 0.4
-        return current, None, None, False
+        unconfirmed = replace(current, matched_via=initial, item=item if initial == "icon" else None)
+        return unconfirmed, None, None, False
 
     pipe._finalize_cell_recognition = first_read
     pipe._fuse_visual_and_shortname = Mock(side_effect=[None, replace(current, matched_via=mode)])

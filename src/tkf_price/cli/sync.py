@@ -122,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         db_path=db_path,
         flea_deduct_fee=cfg.data.flea_deduct_fee,
         intel_center_level=cfg.data.intel_center_level,
+        hideout_management_level=cfg.data.hideout_management_level,
     )
 
     needs_meta_backfill = db.item_count > 0 and (

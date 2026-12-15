@@ -220,14 +220,16 @@ class PriceDatabase:
         self,
         db_path: Path,
         *,
-        flea_deduct_fee: bool = False,
+        flea_deduct_fee: bool = True,
         intel_center_level: int = 0,
+        hideout_management_level: int = 0,
     ) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._publish_lock = threading.RLock()
         self.flea_deduct_fee = bool(flea_deduct_fee)
         self.intel_center_level = int(intel_center_level)
+        self.hideout_management_level = max(0, min(50, int(hideout_management_level)))
 
         self._read_view: ContextVar[_DbSnapshot | None] = ContextVar("price_view", default=None)
         self._published = _DbSnapshot(
@@ -757,8 +759,12 @@ class PriceDatabase:
             band, item.trader_price_rub, last_offer_count=item.last_offer_count,
             base_price=item.base_price, deduct_fee=self.flea_deduct_fee,
             intel_center_level=self.intel_center_level,
+            hideout_management_level=self.hideout_management_level,
         )
-        item.fee_deducted = bool(item.flea_price and item.best_price < item.flea_price)
+        item.fee_deducted = bool(
+            item.best_source == PriceSource.FLEA and item.flea_price
+            and item.best_price < item.flea_price
+        )
         if band and not item.flea_price:
             item.market_state = "cost"
         return self._age_quote(item, now)
@@ -772,6 +778,7 @@ class PriceDatabase:
             0, item.trader_price_rub, last_offer_count=item.last_offer_count,
             base_price=item.base_price, deduct_fee=self.flea_deduct_fee,
             intel_center_level=self.intel_center_level, history_price=amount, history_source=source,
+            hideout_management_level=self.hideout_management_level,
         )
         item.fee_deducted = item.best_source == source and item.best_price < amount
 
@@ -989,19 +996,23 @@ class PriceDatabase:
         *,
         flea_deduct_fee: bool | None = None,
         intel_center_level: int | None = None,
+        hideout_management_level: int | None = None,
     ) -> bool:
         """在线更新比价/手续费配置，若发生变化则原子重载内存索引立刻生效。"""
         with self._publish_lock:
             fee = self.flea_deduct_fee if flea_deduct_fee is None else bool(flea_deduct_fee)
             level = self.intel_center_level if intel_center_level is None else int(intel_center_level)
-            if (fee, level) == (self.flea_deduct_fee, self.intel_center_level):
+            management = self.hideout_management_level if hideout_management_level is None else max(
+                0, min(50, int(hideout_management_level)),
+            )
+            if (fee, level, management) == (self.flea_deduct_fee, self.intel_center_level, self.hideout_management_level):
                 return False
-            previous = self.flea_deduct_fee, self.intel_center_level
-            self.flea_deduct_fee, self.intel_center_level = fee, level
+            previous = self.flea_deduct_fee, self.intel_center_level, self.hideout_management_level
+            self.flea_deduct_fee, self.intel_center_level, self.hideout_management_level = fee, level, management
             try:
                 self._reload_locked()
             except Exception:
-                self.flea_deduct_fee, self.intel_center_level = previous
+                self.flea_deduct_fee, self.intel_center_level, self.hideout_management_level = previous
                 raise
             return True
 

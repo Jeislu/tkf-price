@@ -753,7 +753,9 @@ class VisionWorker(QObject):
                             self._publish_frame(grab.window_rect, None)
                             self._publish_banner(
                                 grab.window_rect,
-                                f"未检测到可标价物品（请打开背包/仓库后按 {scan_hk}）",
+                                f"识别时间不足，请保持画面静止，按 {scan_hk}重扫"
+                                if _scan_time_limited(out)
+                                else f"未检测到可标价物品（请打开背包/仓库后按 {scan_hk}）",
                                 2200,
                             )
                             logger.info(
@@ -1010,15 +1012,35 @@ class VisionWorker(QObject):
             logger.info("视觉识别后台线程已安全退出")
 
 
-def scan_complete_status(out: FrameOutput, scan_hotkey: str, clear_hotkey: str) -> str:
+def _scan_time_limited(out: FrameOutput) -> bool:
+    # 省略反色或达到固定候选数上限，并不代表没来得及读完。
+    return any(
+        out.circuit_breakers.get(stage, 0) > 0
+        for stage in ("w1_ocr_cut", "post_deep_cut", "w2_budget_cut", "w3_budget_cut")
+    )
+
+
+def scan_complete_status(
+    out: FrameOutput, scan_hotkey: str, clear_hotkey: str, *, quote_update: bool = False,
+) -> str:
     """由实际展示的结果生成扫描横幅，避免报价刷新后继续展示旧总值。"""
     missed_n = max(0, len(out.results) - len(out.tags))
     miss_tip = f"，{missed_n}格可悬停精查" if missed_n > 0 else ""
+    partial = missed_n > 0 and _scan_time_limited(out)
+    check_count = out.circuit_breakers.get("stack_budget_cut", 0) > 0
+    if partial:
+        miss_tip = "，识别时间不足"
+    if check_count:
+        miss_tip += "，部分数量待核"
     countable = countable_scan_tags(out.tags)
     grid_total = sum(t.price for t in countable)
+    if quote_update and not (partial or check_count):
+        return f"挂单已更新 · 当前合计 {format_price_zh(grid_total)}" if grid_total else "挂单已更新"
+    heading = "挂单已更新" if quote_update else "扫描完成"
     wl_hits = sum(1 for t in countable if t.is_wishlist)
     wl_tip = f" · ★愿望单{wl_hits}" if wl_hits > 0 else ""
-    total_tip = f" · 总值 {format_price_zh(grid_total)}" if grid_total > 0 else ""
+    label = "已标合计" if partial or check_count else "总值"
+    total_tip = f" · {label} {format_price_zh(grid_total)}" if grid_total > 0 else ""
     if not countable:
         detail_prices = [
             t.price for t in out.tags
@@ -1028,7 +1050,7 @@ def scan_complete_status(out: FrameOutput, scan_hotkey: str, clear_hotkey: str) 
         if len(detail_prices) == 1:
             total_tip = f" · 单品估值 {format_price_zh(detail_prices[0])}"
     return (
-        f"扫描完成 · {len(out.tags)}/{len(out.results)}格{total_tip}{wl_tip} · "
+        f"{heading} · {len(out.tags)}/{len(out.results)}格{total_tip}{wl_tip} · "
         f"{out.elapsed_ms / 1000.0:.1f}s{miss_tip}（{scan_hotkey}重扫 / {clear_hotkey}隐藏）"
     )
 
@@ -1088,6 +1110,7 @@ class TarkovPriceApp(QObject):
             data_dir / "tarkov_prices.db",
             flea_deduct_fee=cfg.data.flea_deduct_fee,
             intel_center_level=cfg.data.intel_center_level,
+            hideout_management_level=cfg.data.hideout_management_level,
         )
         self.api = TarkovApiClient(cfg.data)
         self.market = MarketFeed(self.db, self.quote_finished.emit, enabled=cfg.data.market_depth_enabled)
@@ -1472,10 +1495,9 @@ class TarkovPriceApp(QObject):
             self._visible_scan = rect, fresh, generation
             self.overlay.set_tags(fresh.tags, cell_px=fresh.cell_px, region_summaries=fresh.region_summaries)
             if self._banner_clear_deadline > time.monotonic():
-                total = sum(t.price for t in countable_scan_tags(fresh.tags))
-                self.overlay.set_status_banner(
-                    f"挂单已更新 · 当前合计 {format_price_zh(total)}" if total else "挂单已更新"
-                )
+                self.overlay.set_status_banner(scan_complete_status(
+                    fresh, self.cfg.vision.scan_hotkey.upper(), self.cfg.vision.clear_hotkey.upper(), quote_update=True,
+                ))
 
     def _update_targets(self) -> None:
         cfg = self.cfg.display
@@ -1907,6 +1929,7 @@ class TarkovPriceApp(QObject):
         self.db.configure_pricing(
             flea_deduct_fee=new_cfg.data.flea_deduct_fee,
             intel_center_level=new_cfg.data.intel_center_level,
+            hideout_management_level=new_cfg.data.hideout_management_level,
         )
         if getattr(self, "market", None) is not None:
             self.market.configure(new_cfg.data.market_depth_enabled)

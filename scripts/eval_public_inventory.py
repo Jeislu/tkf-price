@@ -2,7 +2,8 @@
 
 Sparse, automatically agreed labels measure displayed UID matching only. These
 public diagnostics are not a price benchmark, a blind test, or a release gate.
-Only --fetch permits downloading missing frames from the pinned public source.
+Only --fetch permits downloading missing frames from the pinned public sources.
+--community explicitly adds the optional Steam community JPEG manifest.
 """
 
 from __future__ import annotations
@@ -17,10 +18,11 @@ import sqlite3
 import subprocess
 import sys
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from urllib.parse import quote
 
 import cv2
@@ -30,8 +32,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 BENCHMARK = ROOT / "benchmarks" / "public_inventory"
 SOURCE = "https://raw.githubusercontent.com/OatmeaILL/tarkov-mcp"
+# Resized Steam previews can be recompressed between requests. Only pin original files.
+COMMUNITY_SOURCE = r"https://images\.steamusercontent\.com/ugc/[0-9]+/[0-9A-F]{40}/"
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 IMAGE_IDENTITY_VERSION = "shape-dtype-pixels-v1"
+INVENTORY_SCENES = ("stash", "character", "in_raid", "container", "inspection")
+SCREEN_SCENES = (*INVENTORY_SCENES, "trader_buy", "trader_sell")
 
 
 def sha(raw: bytes) -> str:
@@ -56,29 +62,52 @@ def integers(value, count: int) -> bool:
     return isinstance(value, list) and len(value) == count and all(type(n) is int for n in value)
 
 
-def validate_header(image: dict, *, frame: bool) -> None:
+def validate_header(image: dict, *, frame: bool, community: bool = False, screen: bool = False) -> None:
     check(isinstance(image, dict), "Invalid image metadata")
-    check(matches(r"[a-z0-9-]+\.png", image.get("name")), "Unsafe filename")
+    pattern = r"screen-[0-9]{3,}\.jpg" if screen else (
+        r"community-[0-9]{3,}\.jpg" if community else r"[a-z0-9-]+\.png")
+    check(matches(pattern, image.get("name")), "Unsafe filename")
     check(matches(r"[a-f0-9]{64}", image.get("sha256")), "Invalid source digest")
     check(integers(image.get("size"), 2) and min(image["size"]) > 0, "Invalid image dimensions")
-    check(isinstance(image.get("items"), list) and image["items"], "Empty labels")
-    if frame:
+    if screen:
+        check(isinstance(image.get("items"), list) and image["items"] == [], "Screen labels must be empty")
+    else:
+        check(isinstance(image.get("items"), list) and image["items"], "Empty labels")
+    if community or screen:
+        check(image.get("kind") == ("screen" if screen else "community"), "Invalid frame kind")
+        check(matches(COMMUNITY_SOURCE, image.get("source")), "Bad community source URL")
+        check(matches(r"https://steamcommunity\.com/sharedfiles/filedetails/\?id=[0-9]+", image.get("post")),
+              "Bad community post URL")
+        if screen:
+            check(image.get("scene") in SCREEN_SCENES, "Invalid screen scene")
+        elif "scene" in image:
+            check(image["scene"] in (*INVENTORY_SCENES, "unknown"), "Invalid community scene")
+    elif frame:
         source = image.get("source")
         check(isinstance(source, str) and source.endswith(".png")
               and not any(c in source for c in "/\\\0\r\n") and source != ".png", "Bad source name")
         check(image.get("kind") in ("full", "crop"), "Invalid frame kind")
 
 
-def validate_manifest(spec: dict) -> None:
+def validate_manifest(spec: dict, community: dict | None = None) -> None:
     check(isinstance(spec, dict) and type(spec.get("version")) is int
           and spec["version"] == 1, "Unsupported dataset")
     check(matches(r"[0-9a-f]{40}", spec.get("revision")), "Unpinned source")
     check(isinstance(spec.get("sheet"), dict), "Missing sheet")
     check(isinstance(spec.get("frames"), list) and spec["frames"], "Empty frames")
+    if community is not None:
+        check(isinstance(community, dict) and type(community.get("version")) is int
+              and community["version"] == 1, "Unsupported community dataset")
+        check(isinstance(community.get("frames"), list) and community["frames"], "Empty community frames")
+        check(isinstance(community.get("screens", []), list), "Invalid screens")
     seen_pixels, files, sources, image_hashes = set(), set(), set(), set()
-    for image in [spec["sheet"], *spec["frames"]]:
+    community_frames = community["frames"] if community is not None else []
+    screens = community.get("screens", []) if community is not None else []
+    images = [(spec["sheet"], False, False), *((image, False, False) for image in spec["frames"]),
+              *((image, True, False) for image in community_frames), *((image, False, True) for image in screens)]
+    for image, is_community, is_screen in images:
         frame = image is not spec["sheet"]
-        validate_header(image, frame=frame)
+        validate_header(image, frame=frame, community=is_community, screen=is_screen)
         check(image["name"] not in files and image["sha256"] not in image_hashes,
               "Duplicate case or source image")
         files.add(image["name"])
@@ -86,6 +115,9 @@ def validate_manifest(spec: dict) -> None:
         if frame:
             check(image["source"] not in sources, "Duplicate source path")
             sources.add(image["source"])
+            if is_community or is_screen:
+                check(image["post"] not in sources, "Duplicate community post")
+                sources.add(image["post"])
         else:
             check(image["name"] == "cells.png", "Unexpected sheet")
         width, height = image["size"]
@@ -114,6 +146,7 @@ def validate_manifest(spec: dict) -> None:
                 check(matches(r"(?:train|valid)/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.jpg", source),
                       "Bad crop source path")
                 check(matches(r"[a-f0-9]{64}", row.get("source_sha256")), "Invalid crop source digest")
+                image_hashes.add(row["source_sha256"])
                 check(integers(row.get("source_bbox"), 4)
                       and min(row["source_bbox"][:2]) >= 0
                       and min(row["source_bbox"][2:]) > 0, "Invalid source box")
@@ -127,6 +160,8 @@ def validate_manifest(spec: dict) -> None:
 
 def decode(raw: bytes, spec: dict) -> np.ndarray:
     check(len(raw) <= MAX_IMAGE_BYTES and sha(raw) == spec["sha256"], "Source file hash mismatch")
+    if spec.get("kind") in ("community", "screen"):
+        check(raw.startswith(b"\xff\xd8\xff"), "Community source is not a JPEG")
     try:
         image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
     except cv2.error as exc:
@@ -144,14 +179,40 @@ def cut(image: np.ndarray, item: dict) -> np.ndarray:
     return piece
 
 
-def verify(spec: dict, raw: bytes) -> list[np.ndarray]:
-    validate_manifest(spec)
+def verify(spec: dict, raw: bytes, community: dict | None = None) -> list[np.ndarray]:
+    validate_manifest(spec, community)
     atlas = decode(raw, spec["sheet"])
     return [cut(atlas, row) for row in spec["sheet"]["items"]]
 
 
-def read_frame(frame: dict, revision: str, directory: Path, *, fetch: bool) -> np.ndarray:
-    validate_header(frame, frame=True)
+def download_frame(url: str, client: httpx.Client | None) -> bytes:
+    """Restart an interrupted transfer once. Never retry a rejected response or digest."""
+    stream = client.stream if client is not None else httpx.stream
+    for attempt in range(2):
+        content = bytearray()
+        started = monotonic()
+        try:
+            with stream("GET", url, timeout=20.0, follow_redirects=False) as response:
+                response.raise_for_status()
+                check(response.status_code == 200, "Public source did not return an image")
+                for block in response.iter_bytes():
+                    if monotonic() - started > 60:
+                        raise httpx.ReadTimeout("Slow public image transfer")
+                    check(len(content) + len(block) <= MAX_IMAGE_BYTES, "Image too large")
+                    content.extend(block)
+            return bytes(content)
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+            if attempt:
+                raise
+            print("Interrupted transfer, retrying once", file=sys.stderr)
+    raise AssertionError("Unreachable")
+
+
+def read_frame(frame: dict, revision: str, directory: Path, *, fetch: bool,
+               client: httpx.Client | None = None) -> np.ndarray:
+    community = isinstance(frame, dict) and frame.get("kind") == "community"
+    screen = isinstance(frame, dict) and frame.get("kind") == "screen"
+    validate_header(frame, frame=True, community=community, screen=screen)
     check(matches(r"[0-9a-f]{40}", revision), "Unpinned source")
     path = directory / frame["name"]
     check(not path.is_symlink(), "Symlinked source image")
@@ -161,15 +222,9 @@ def read_frame(frame: dict, revision: str, directory: Path, *, fetch: bool) -> n
     else:
         if not fetch:
             raise FileNotFoundError(f"Missing {path.name}. Run with --fetch first.")
-        url = f"{SOURCE}/{revision}/tests/samples/{quote(frame['source'], safe='')}"
-        content = bytearray()
-        with httpx.stream("GET", url, timeout=30.0, follow_redirects=False) as response:
-            response.raise_for_status()
-            check(response.status_code == 200, "Public source did not return an image")
-            for block in response.iter_bytes(chunk_size=65536):
-                check(len(content) + len(block) <= MAX_IMAGE_BYTES, "Image too large")
-                content.extend(block)
-        raw = bytes(content)
+        url = frame["source"] if community or screen else f"{SOURCE}/{revision}/tests/samples/{quote(frame['source'], safe='')}"
+        print(f"Fetching {frame['name']}", file=sys.stderr)
+        raw = download_frame(url, client)
     image = decode(raw, frame)
     for item in frame["items"]:
         cut(image, item)
@@ -222,7 +277,7 @@ def partial_score(frames: list[dict], report: dict, identities: dict) -> dict:
         case = cases[name]
         check(case.get("shape") == frame["size"] and case.get("tier") == frame["kind"], "Wrong report frame metadata")
         group = groups.setdefault(frame["kind"], {})
-        detail = details.setdefault(name, {})
+        detail = details.setdefault(name, {"kind": frame["kind"], "label_status": "partial"})
         for label, field, count in (("f2", "items_e2e", "e2e_tagged_count"), ("ungated", "items", "tagged_count")):
             predictions = case.get(field)
             check(isinstance(predictions, list) and all(isinstance(p, dict) and type(p.get("tagged")) is bool
@@ -241,6 +296,65 @@ def partial_score(frames: list[dict], report: dict, identities: dict) -> dict:
             group.setdefault(label, Counter()).update(counts)
             detail[label] = counts
     return {"by_kind": groups, "by_frame": details, "iou_threshold": 0.45}
+
+
+def scene_score(frames: list[dict], report: dict, identities: dict, partial: dict) -> dict:
+    """Check gated scene behavior independently of sparse UID correctness."""
+    names = {f["name"] for f in frames}
+    check(names and len(names) == len(frames), "Empty or duplicate scene cases")
+    check(isinstance(report, dict) and isinstance(report.get("cases"), dict)
+          and set(report["cases"]) == names, "Missing or unexpected scene frame")
+    check(set(identities) == names and len(set(identities.values())) == len(frames)
+          and all(matches(r"[a-f0-9]{64}", v) for v in identities.values()), "Invalid scene image identities")
+    check(report.get("dataset_image_sha256") == identities, "Scene report used different images")
+    check(report.get("image_identity_version") == IMAGE_IDENTITY_VERSION, "Unsupported scene image identity")
+    check(type(report.get("total_cases")) is int and report["total_cases"] == len(frames), "Wrong scene case count")
+    check(report.get("run_kind") == "local_trial" and report.get("state_gate_mode") == "both",
+          "Scene diagnostics require gated local trials")
+    labeled, screens, details = {}, {}, {}
+    for frame in frames:
+        name, kind = frame["name"], frame["kind"]
+        case = report["cases"][name]
+        check(isinstance(case, dict) and case.get("shape") == frame["size"] and case.get("tier") == kind,
+              "Wrong scene frame metadata")
+        if kind not in ("community", "screen"):
+            continue
+        scene = frame.get("scene", "unknown")
+        check(scene in (SCREEN_SCENES if kind == "screen" else (*INVENTORY_SCENES, "unknown")), "Invalid scene")
+        check(type(case.get("e2e_inventory_open")) is bool, "Missing gated inventory state")
+        predictions = case.get("items_e2e")
+        check(isinstance(predictions, list) and all(isinstance(p, dict) and type(p.get("tagged")) is bool
+              and isinstance(p.get("via"), str) for p in predictions), "Invalid gated scene predictions")
+        tagged = [p for p in predictions if p["tagged"]]
+        check(type(case.get("e2e_tagged_count")) is int and case["e2e_tagged_count"] == len(tagged),
+              "Dropped or duplicated gated scene tags")
+        for p in tagged:
+            box = [p.get(k) for k in ("x", "y", "w", "h")]
+            check(integers(box, 4) and min(box[:2]) >= 0 and min(box[2:]) > 0
+                  and isinstance(p.get("uid"), str), "Invalid gated scene tag")
+        opened = case["e2e_inventory_open"]
+        trader = scene in ("trader_buy", "trader_sell")
+        expected = None if scene == "unknown" else not trader
+        gate_correct = opened == expected if expected is not None else None
+        inspect_results = sum(p["via"] == "inspect_item" for p in predictions)
+        inspect_tags = sum(p["via"] == "inspect_item" for p in tagged)
+        details[name] = dict(kind=kind, scene=scene, expected_open=expected, inventory_open=opened,
+                             gate_correct=gate_correct, tagged=len(tagged), inspect_item_results=inspect_results,
+                             inspect_item_tags=inspect_tags, trader_zero_tags=not tagged if trader else None)
+        group = (screens if kind == "screen" else labeled).setdefault(scene, {})
+        counts = dict(frames=1, opened=int(opened), rejected=int(not opened), tagged=len(tagged),
+                      gate_checked=int(expected is not None), gate_correct=int(gate_correct is True),
+                      gate_wrong=int(gate_correct is False), inspect_item_results=inspect_results,
+                      inspect_item_tags=inspect_tags, trader_frames=int(trader),
+                      trader_nonzero_tag_frames=int(trader and bool(tagged)))
+        for key, value in counts.items():
+            group[key] = group.get(key, 0) + value
+        if kind == "community":
+            group.setdefault("f2", Counter()).update(partial["by_frame"][name]["f2"])
+    checked = [d for d in details.values() if d["expected_open"] is not None]
+    return dict(labeled_by_scene=labeled, screens_by_scene=screens, by_frame=details,
+                expectations_checked=len(checked), expectations_met=all(
+                    d["gate_correct"] and d["trader_zero_tags"] is not False for d in checked) if checked else None)
 
 
 @contextmanager
@@ -289,7 +403,8 @@ def replay(frames, identities, cache, data, out):
     out.mkdir(parents=True, exist_ok=False)
     manifest = out / "inputs.json"
     manifest.write_text(json.dumps([
-        dict(name=f["name"], tier=f["kind"], path=str((cache / f["name"]).resolve()), is_negative=False)
+        dict(name=f["name"], tier=f["kind"], path=str((cache / f["name"]).resolve()),
+             is_negative=f["kind"] == "screen" and f["scene"] in ("trader_buy", "trader_sell"))
         for f in frames
     ]), encoding="utf-8")
     # No gt_path: partial UID labels cannot activate the formal price release gate.
@@ -310,12 +425,24 @@ def replay(frames, identities, cache, data, out):
     check(all(type(meta.get(k)) is int and meta[k] > 0 for k in ("icon_indexed", "deep_indexed"))
           and meta.get("deep_enabled") is True, "Missing or disabled visual index")
     check(meta.get("db_mode") == "pve", "Unexpected database mode")
-    return {**partial_score(frames, report, identities), "data_sha256": inputs}
+    labeled_frames = [f for f in frames if f["kind"] != "screen"]
+    if len(labeled_frames) != len(frames):
+        # Keep the raw all-cases evidence intact; screens have no item ground truth.
+        label_ids = {f["name"]: identities[f["name"]] for f in labeled_frames}
+        label_report = {**report, "cases": {f["name"]: report["cases"][f["name"]] for f in labeled_frames},
+                        "dataset_image_sha256": label_ids, "total_cases": len(labeled_frames)}
+    else:
+        label_report, label_ids = report, identities
+    scored = partial_score(labeled_frames, label_report, label_ids)
+    if len(labeled_frames) != len(frames) or any(f["kind"] == "community" and "scene" in f for f in frames):
+        scored["scene_diagnostics"] = scene_score(frames, report, identities, scored)
+    return {**scored, "data_sha256": inputs}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fetch", action="store_true", help="Download and verify missing pinned public frames")
+    parser.add_argument("--community", action="store_true", help="Also load the optional Steam community JPEG manifest")
     parser.add_argument("--run", action="store_true", help="Run local icon retrieval and F2 diagnostics; never a release gate")
     parser.add_argument("--icons", action="store_true", help="Run only the bundled known-box retrieval benchmark")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
@@ -324,27 +451,49 @@ def main() -> int:
     args = parser.parse_args()
     raw = (BENCHMARK / "manifest.json").read_bytes()
     spec = json.loads(raw)
-    crops = verify(spec, (BENCHMARK / "cells.png").read_bytes())
-    sheet, frames = spec["sheet"], spec["frames"]
+    community_raw = (BENCHMARK / "community.json").read_bytes() if args.community else None
+    community = json.loads(community_raw) if community_raw is not None else None
+    if args.community:
+        check(isinstance(community, dict), "Invalid community manifest")
+    crops = verify(spec, (BENCHMARK / "cells.png").read_bytes(), community)
+    sheet = spec["sheet"]
+    screens = community.get("screens", []) if community is not None else []
+    frames = [*spec["frames"], *(community["frames"] if community is not None else []), *screens]
+    kinds = ("full", "crop", "community") if args.community else ("full", "crop")
     summary = {
         "run_kind": "public_inventory_diagnostic", "release_gate": False,
         "manifest_sha256": manifest_identity(raw),
         "bundled_cells": len(crops),
         "frame_labels": sum(len(f["items"]) for f in frames),
         "labels_by_kind": {kind: sum(len(f["items"]) for f in frames if f["kind"] == kind)
-                           for kind in ("full", "crop")},
+                           for kind in kinds},
         "frames_verified": 0, "missing_frames": [],
     }
+    if community_raw is not None:
+        summary["community_manifest_sha256"] = manifest_identity(community_raw)
     identities = {}
-    for frame in frames:
-        path = args.cache_dir / frame["name"]
-        if args.fetch or args.run or path.exists() or path.is_symlink():
-            image = read_frame(frame, spec["revision"], args.cache_dir, fetch=args.fetch)
-            identities[frame["name"]] = image_identity(image)
-        else:
-            summary["missing_frames"].append(frame["name"])
+    with httpx.Client() if args.fetch else nullcontext() as client:
+        for frame in frames:
+            path = args.cache_dir / frame["name"]
+            if args.fetch or args.run or path.exists() or path.is_symlink():
+                image = read_frame(frame, spec["revision"], args.cache_dir, fetch=args.fetch, client=client)
+                identities[frame["name"]] = image_identity(image)
+            else:
+                summary["missing_frames"].append(frame["name"])
     check(len(set(identities.values())) == len(identities), "Duplicate source image")
     summary["frames_verified"] = len(identities)
+    summary["frames_complete"] = not summary["missing_frames"]
+    summary["frames_by_kind"] = {
+        kind: dict(total=sum(f["kind"] == kind for f in frames),
+                   verified=sum(f["kind"] == kind and f["name"] in identities for f in frames),
+                   missing=sum(f["kind"] == kind and f["name"] in summary["missing_frames"] for f in frames))
+        for kind in ((*kinds, "screen") if screens else kinds)
+    }
+    if screens or any(f["kind"] == "community" and "scene" in f for f in frames):
+        summary["scene_frames"] = {
+            kind: dict(Counter(f.get("scene", "unknown") for f in frames if f["kind"] == kind))
+            for kind in ("community", "screen")
+        }
     if args.run or args.icons:
         from tkf_price.data.icon_index import IconIndex
 
@@ -355,6 +504,8 @@ def main() -> int:
     if args.run:
         out = args.out_dir or args.cache_dir / "runs" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         summary["partial_uid"] = replay(frames, identities, args.cache_dir, args.data_dir, out)
+        if "scene_diagnostics" in summary["partial_uid"]:
+            summary["scene_diagnostics"] = summary["partial_uid"].pop("scene_diagnostics")
         (out / "public_score.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(f"Saved evidence in {out}")
     print(json.dumps(summary, indent=2))

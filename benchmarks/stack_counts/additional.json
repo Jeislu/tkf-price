@@ -1,0 +1,320 @@
+{
+  "schema": 1,
+  "scope": "Separate neutral numeric typography validation, unseen at design time, no game imagery.",
+  "scales": {
+    "s1": 1.125,
+    "s2": 1.5,
+    "s3": 1.75,
+    "s4": 2.25
+  },
+  "styles": [
+    "clean",
+    "dim_blur"
+  ],
+  "fonts": [
+    "sans",
+    "mono"
+  ],
+  "cases": [
+    {
+      "id": "count1",
+      "text": "3",
+      "quantity": 3,
+      "maximum": 20,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 3000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count2",
+      "text": "6",
+      "quantity": 6,
+      "maximum": 20,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 6000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count3",
+      "text": "8",
+      "quantity": 8,
+      "maximum": 20,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 8000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count4",
+      "text": "12",
+      "quantity": 12,
+      "maximum": 20,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 12000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count5",
+      "text": "14",
+      "quantity": 14,
+      "maximum": 20,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 14000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count6",
+      "text": "22",
+      "quantity": 22,
+      "maximum": 100,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 22000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count7",
+      "text": "38",
+      "quantity": 38,
+      "maximum": 100,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 38000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count8",
+      "text": "41",
+      "quantity": 41,
+      "maximum": 100,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 41000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count9",
+      "text": "56",
+      "quantity": 56,
+      "maximum": 100,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 56000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count10",
+      "text": "76",
+      "quantity": 76,
+      "maximum": 100,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 76000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count11",
+      "text": "110",
+      "quantity": 110,
+      "maximum": 999,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 110000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count12",
+      "text": "157",
+      "quantity": 157,
+      "maximum": 999,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 157000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count13",
+      "text": "222",
+      "quantity": 222,
+      "maximum": 999,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 222000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count14",
+      "text": "407",
+      "quantity": 407,
+      "maximum": 999,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 407000,
+      "price_text": "1000"
+    },
+    {
+      "id": "count15",
+      "text": "864",
+      "quantity": 864,
+      "maximum": 999,
+      "condition": "quantity",
+      "unit_price": 1000,
+      "total_price": 864000,
+      "price_text": "1000"
+    },
+    {
+      "id": "single",
+      "text": "1",
+      "quantity": 1,
+      "maximum": 20,
+      "condition": "single",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "empty",
+      "text": "",
+      "quantity": 1,
+      "maximum": 20,
+      "condition": "no_number",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "check",
+      "text": "",
+      "quantity": 1,
+      "maximum": 50,
+      "condition": "non_text_mark",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "capacity",
+      "text": "8/12",
+      "quantity": 1,
+      "maximum": 50,
+      "condition": "ratio",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "ratio",
+      "text": "15/16",
+      "quantity": 1,
+      "maximum": 50,
+      "condition": "ratio",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "negative",
+      "text": "-6",
+      "quantity": 1,
+      "maximum": 20,
+      "condition": "signed",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "plus",
+      "text": "+7",
+      "quantity": 1,
+      "maximum": 50,
+      "condition": "signed",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "fraction",
+      "text": "1.2",
+      "quantity": 1,
+      "maximum": 50,
+      "condition": "decimal",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "out",
+      "text": "42",
+      "quantity": 1,
+      "maximum": 20,
+      "condition": "over_limit",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "letter",
+      "text": "A6",
+      "quantity": 1,
+      "maximum": 50,
+      "condition": "mixed_label",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "symbol",
+      "text": "9x",
+      "quantity": 1,
+      "maximum": 50,
+      "condition": "mixed_label",
+      "unit_price": 1000,
+      "total_price": 1000,
+      "price_text": "1000"
+    },
+    {
+      "id": "money-1",
+      "text": "14275",
+      "quantity": 14275,
+      "maximum": 500000,
+      "condition": "quantity",
+      "unit_price": 1,
+      "total_price": 14275,
+      "price_text": "1"
+    },
+    {
+      "id": "money-2",
+      "text": "27 560",
+      "quantity": 27560,
+      "maximum": 500000,
+      "condition": "grouped",
+      "unit_price": 1,
+      "total_price": 27560,
+      "price_text": "1"
+    },
+    {
+      "id": "money-3",
+      "text": "-66",
+      "quantity": 1,
+      "maximum": 500000,
+      "condition": "signed",
+      "unit_price": 1,
+      "total_price": 1,
+      "price_text": "1"
+    },
+    {
+      "id": "money-4",
+      "text": "",
+      "quantity": 1,
+      "maximum": 500000,
+      "condition": "no_number",
+      "unit_price": 1,
+      "total_price": 1,
+      "price_text": "1"
+    }
+  ]
+}

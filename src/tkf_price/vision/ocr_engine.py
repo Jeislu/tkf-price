@@ -771,6 +771,9 @@ class OcrEngine:
                             if preds is not None and j < len(preds)
                             else None
                         )
+                        if probs_j is not None:
+                            # 这批推理的输出只供解码与本帧复核使用，各格共享同一批底层数组。
+                            probs_j.setflags(write=False)
                         if line_results and j < len(line_results):
                             txt_j, sc_j = line_results[j]
                             res_map[k] = (
@@ -1143,6 +1146,9 @@ class OcrEngine:
             # 若已明确包含背包主栏关键字（总览/装备/健康/技能/地图），绝不因主播顶栏滚动文字误杀真实背包！
             if any(k in left_text for k in ("总览", "装备", "装各", "健康", "技能", "character", "gear", "health")):
                 return None
+            # 中文商人页的购买、出售按钮在面板内部。只认同一条左上导航中的连续页签。
+            if "交易任务服务" in re.sub(r"[\W_]+", "", left_text):
+                return "trader_screen"
         mid_x0 = ui_x0 + int(round(ui_w * 0.28))
         mid_x1 = min(w, max(mid_x0 + 120, ui_x0 + int(round(ui_w * 0.72))))
         mid_text, mid_conf = _scan_strip(mid_x0, mid_x1)
@@ -1257,12 +1263,123 @@ class OcrEngine:
         ) or any(k in low for k in ("overall", "health", "skills", "tasks"))
         return bool(has_gear and has_sibling)
 
-    def read_stack_count(self, bgr_crop: np.ndarray, max_stack: int = 1000) -> int:
-        """精准读取可堆叠物品（子弹/现金/硬币）右下角的堆叠数量，用于计算总价档位与弹药口径消歧。
+    @staticmethod
+    def _repeated_digit_span(ink: np.ndarray, cell_h: int, digits: str) -> tuple[int, int, int] | None:
+        """窄字体相邻数字粘连时，通过最右两字的笔画相似度寻找字距。"""
+        cols = np.flatnonzero(ink.sum(axis=0) >= 80)
+        if not cols.size or cols[-1] < .87 * ink.shape[1]:
+            return None
+        end = int(cols[-1]) + 1
+        best, pitch = 0.0, 0
+        for step in range(max(3, round(.055 * cell_h)), round(.132 * cell_h) + 1):
+            if 2 * step > end:
+                break
+            last = ink[:, end - step:end]
+            if np.count_nonzero(last > 30) < 4:
+                continue
+            prior = ink[:, end - 2 * step:end - step]
+            score = float(cv2.matchTemplate(last, prior, cv2.TM_CCORR_NORMED)[0, 0])
+            if score > best:
+                best, pitch = score, step
+        if best < .85:
+            return None
+        last = ink[:, end - pitch:end]
+        left = end - 2 * pitch
+        while left >= pitch:
+            other = ink[:, left - pitch:left]
+            if cv2.matchTemplate(last, other, cv2.TM_CCORR_NORMED)[0, 0] < .82:
+                break
+            left -= pitch
+        prefix = digits.rstrip(digits[-1])
+        count = len(prefix) + (end - left) // pitch
+        return count, left - len(prefix) * pitch, end
 
-        针对 500000₽/236164₽/1037€ 现金堆叠采用“全宽底行 + 暗边填充 + INTER_CUBIC 三次插值”，
-        彻底避免连通域误截 5~6 位数字（cn_07 500000₽ / 236164₽ / cn_01 97517₽ 100% 精准读出！）。
-        """
+    def _check_currency_digits(self, crop: np.ndarray, raw: str, qty: int, limit: int) -> int:
+        """仅在数字轮廓与整行读数的位数冲突时，复核连续相同的数字。"""
+        digits = str(qty)
+        if len(digits) < 2 or raw.strip() != digits:
+            return qty
+
+        h, w = crop.shape[:2]
+        strip = crop[round(h * .74):-1, 1:-1]
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        value = hsv[:, :, 2]
+        dark = cv2.erode(value, np.ones((4, 4), np.uint8), anchor=(1, 1))
+        strokes = (hsv[:, :, 1] < 90) & (value >= 87)
+        contrast = value - dark
+        # 字体粗细和抗锯齿会让相邻字相连，或让较暗的笔画消失。保留最完整的对齐行。
+        tight = None
+        count = 0
+        for level in (115, 95, 135, 155, 175, 75):
+            mask = (strokes & (contrast >= level)).astype(np.uint8)
+            _, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            row = sorted(
+                (x, y, x + a, y + b) for x, y, a, b, area in stats[1:].tolist()
+                if area >= 4 and h * .06 <= b <= h * .18 and a <= h * .14
+                and y + b >= len(strip) - h * .12
+            )
+            if not max(2, count + 1) <= len(row) <= len(str(limit)):
+                continue
+            left, right = row[0][0], row[-1][2]
+            top, bottom = min(g[1] for g in row), max(g[3] for g in row)
+            if left == 0 or not .88 * w <= right < w - 2 or top == 0:
+                continue
+            if not .085 * h <= bottom - top <= .18 * h:
+                continue
+            centers = [(x0 + x1) / 2 for x0, _, x1, _ in row]
+            gaps = [b - a for a, b in zip(centers, centers[1:], strict=False)]
+            if min(gaps) < .05 * h or max(gaps) > min(.14 * h, 1.55 * min(gaps)):
+                continue
+            if any(b - t < .65 * (bottom - top) for _, t, _, b in row):
+                continue
+            count = len(row)
+            tight = strip[top - 1:bottom + 1, max(0, left - 2):right + 2]
+        if count == len(digits):
+            return qty
+        # 字距只能为连续的尾数提供证据，不能据此补其他位置，或缩短已有的金额。
+        tail_only = False
+        if count < len(digits):
+            ink = np.maximum(contrast.astype(np.float32) - 50, 0) * (hsv[:, :, 1] < 95)
+            ink[:round(h * .78) - round(h * .74)] = 0
+            span = self._repeated_digit_span(ink, h, digits)
+            if span is not None:
+                length, x0, x1 = span
+                if len(digits) < length <= len(str(limit)) and x0 > 0:
+                    ys = np.flatnonzero(ink[:, x0:x1].sum(axis=1) >= 80)
+                    if ys.size and .08 * h <= ys[-1] - ys[0] + 1 <= .19 * h:
+                        count = length
+                        tight = strip[max(0, ys[0] - 1):ys[-1] + 2, x0 - 1:x1 + 2]
+                        tail_only = True
+        if tight is None:
+            return qty
+
+        scale = 38.0 / len(tight)
+        up = cv2.resize(tight, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        padded = cv2.copyMakeBorder(up, 6, 6, 12, 12, cv2.BORDER_CONSTANT, value=(20, 20, 20))
+        text, conf = self._run_rec_only(padded)
+        text = text.strip()
+        if not .95 <= conf <= 1.0 or len(text) != count or not text.isascii() or not text.isdigit():
+            return qty
+        # 缩短金额只允许减少末位的重复次数。紧裁若只保留了后缀，可能丢了暗淡的首位。
+        if tail_only:
+            if text != digits + digits[-1] * (count - len(digits)):
+                return qty
+        elif count < len(digits):
+            if (
+                digits.endswith(text) or text[-1] != digits[-1]
+                or digits.rstrip(digits[-1]) != text.rstrip(text[-1])
+            ):
+                return qty
+        # 数字增加时，新增的每一位必须是同一段重复数字。
+        elif not any(
+            text == digits[:i] + digit * (count - len(digits)) + digits[i:]
+            for i, digit in enumerate(digits)
+        ):
+            return qty
+        return self._parse_stack_qty(text, limit) or qty
+
+    def read_stack_count(self, bgr_crop: np.ndarray, max_stack: int = 1000) -> int:
+        """从右下角读取堆叠数。游戏币保留完整底行，避免截掉长金额的首位。"""
         if not self.enabled or max_stack <= 1:
             return 1
         h, w = bgr_crop.shape[:2]
@@ -1291,7 +1408,7 @@ class OcrEngine:
             q1 = self._parse_stack_qty(t1, max_stack)
             # 若读出前导 '0'（如 '037' 实为被裁掉首位 '1' 的 '1037'），绝不提前返回！
             if q1 is not None and c1 >= 0.86 and not _has_leading_zero(t1):
-                return q1
+                return self._check_currency_digits(bgr_crop, t1, q1, max_stack)
 
             up_bgr = cv2.resize(roi_c, None, fx=scale_c, fy=scale_c, interpolation=cv2.INTER_CUBIC)
             pad_bgr = cv2.copyMakeBorder(
@@ -1391,7 +1508,8 @@ class OcrEngine:
                 for q_v, c_v in use_cands:
                     counts[q_v] = counts.get(q_v, 0.0) + c_v
                 best_q = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
-                return best_q
+                best_text = max((c, rt) for rt, q, c, _ in cands if q == best_q)[1]
+                return self._check_currency_digits(bgr_crop, best_text, best_q, max_stack)
             return 1
 
         # 1080p+ 可堆叠弹药底行取底 28%
@@ -1402,18 +1520,33 @@ class OcrEngine:
             return 1
 
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        bright = ((hsv[:, :, 2] > 122) & (hsv[:, :, 1] < 115)).astype(np.uint8)
+        value = hsv[:, :, 2]
+        neutral = hsv[:, :, 1] < 115
+        bright = ((value > 122) & neutral).astype(np.uint8)
+        # 暗底上的模糊数字有时只剩几处笔尖超过亮度门槛。保留原有的亮笔画
+        # 作为锚点，只用较暗的中性笔画扩展定位框；OCR 继续读取未改色的原图。
+        if cv2.countNonZero(bright) >= 4 and int(value[bright != 0].max()) < 180:
+            background = float(np.median(value))
+            if background < 65:
+                expanded = ((value > max(65.0, background + 35.0)) & neutral).astype(np.uint8)
+                if cv2.countNonZero(expanded) <= 0.30 * expanded.size:
+                    count, labels = cv2.connectedComponents(expanded, connectivity=8)
+                    anchored = np.zeros(count, dtype=np.uint8)
+                    anchored[labels[bright != 0]] = 1
+                    bright = anchored[labels]
 
         n_cc, _, stats, _ = cv2.connectedComponentsWithStats(bright, connectivity=8)
         rh, rw = roi.shape[:2]
 
         glyphs: list[tuple[int, int, int, int]] = []
+        components: list[tuple[int, int, int, int]] = []
         for i in range(1, n_cc):
             gx = int(stats[i, cv2.CC_STAT_LEFT])
             gy = int(stats[i, cv2.CC_STAT_TOP])
             gw = int(stats[i, cv2.CC_STAT_WIDTH])
             gh = int(stats[i, cv2.CC_STAT_HEIGHT])
             area = int(stats[i, cv2.CC_STAT_AREA])
+            components.append((gx, gy, gx + gw, gy + gh))
             if gh < max(4, int(rh * 0.28)) or gh > int(rh * 0.98):
                 continue
             if gw < 1 or gw > int(rw * 0.72) or area < 4:
@@ -1461,6 +1594,54 @@ class OcrEngine:
         if tight.shape[0] < 5 or tight.shape[1] < 3:
             return 1
 
+        # 小标点或暗笔画若被紧裁排除，单独数字的高置信不能证实整行是数量。
+        context_risk = False
+        if glyphs:
+            kept_set = set(kept)
+            text_left = min(g[0] for g in kept)
+            text_right = max(g[2] for g in kept)
+            text_top = min(g[1] for g in kept)
+            text_bottom = max(g[3] for g in kept)
+            reach = max(10, int(ref_h * 1.8))
+            nearby_left = max(0, text_left - reach)
+            nearby_right = min(rw, text_right + reach)
+            context_risk = any(
+                g not in kept_set and g[0] < nearby_right and g[2] > nearby_left
+                and g[1] < text_bottom and g[3] > text_top
+                for g in components
+            )
+            # 只把高于局部背景的中性笔画作为暗部证据，均匀灰底不触发补读。
+            nearby_v = hsv[ty0:ty1, nearby_left:nearby_right, 2]
+            outside = np.ones(nearby_v.shape, dtype=bool)
+            outside[:, max(0, tx0 - nearby_left):max(0, tx1 - nearby_left)] = False
+            if np.any(outside):
+                background_v = float(np.median(nearby_v[outside]))
+                soft = outside & (nearby_v > max(55.0, background_v)) & (
+                    hsv[ty0:ty1, nearby_left:nearby_right, 1] < 115
+                )
+                context_risk = context_risk or bool(np.any(soft))
+
+        context_trial: tuple[str, float] | None = None
+
+        def finish_count(quantity: int) -> int:
+            if quantity <= 1 or not context_risk:
+                return quantity
+            # 只对可疑紧裁的多件结果补读已取出的宽底行，不改写合法数字候选。
+            if context_trial is not None:
+                context_text, context_conf = context_trial
+            else:
+                context_up = cv2.resize(roi, None, fx=3.5, fy=3.5, interpolation=cv2.INTER_CUBIC)
+                context_pad = cv2.copyMakeBorder(
+                    context_up, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=(18, 18, 18)
+                )
+                context_text, context_conf = self._run_rec_only(context_pad)
+            invalid_number = re.fullmatch(
+                r"(?:[+\-−]\s*\d+|\d+\s*[./]\s*\d+)", context_text.strip()
+            )
+            if context_conf >= 0.55 and invalid_number is not None:
+                return 1
+            return quantity
+
         target_sh = 36
         scale = float(target_sh) / float(tight.shape[0])
         new_w = max(18, int(round(tight.shape[1] * scale)))
@@ -1471,7 +1652,7 @@ class OcrEngine:
         text, conf = self._run_rec_only(padded)
         qty = self._parse_stack_qty(text, max_stack)
         if qty is not None and conf >= 0.55:
-            return qty
+            return finish_count(qty)
 
         up_v = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)[:, :, 2]
         v_max = max(140.0, float(np.percentile(up_v, 98)))
@@ -1491,11 +1672,12 @@ class OcrEngine:
                 up_fb = cv2.resize(roi_fb, None, fx=3.5, fy=3.5, interpolation=cv2.INTER_CUBIC)
                 pad_fb = cv2.copyMakeBorder(up_fb, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=(18, 18, 18))
                 tfb, cfb = self._run_rec_only(pad_fb)
+                context_trial = (tfb, cfb)
                 qfb = self._parse_stack_qty(tfb, max_stack)
                 if qfb is not None and cfb >= 0.55 and (best_qty is None or cfb > best_conf):
-                    return qfb
+                    return finish_count(qfb)
         if best_qty is not None and best_conf >= 0.50:
-            return best_qty
+            return finish_count(best_qty)
         return 1
 
     @staticmethod

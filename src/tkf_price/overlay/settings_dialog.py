@@ -492,16 +492,24 @@ class SettingsDialog(QDialog):
             "商人价更高或缺少可靠历史时标「商」。仅向 Tarkovstammtisch 发送公开物品 ID 和 PvE 模式，关闭后使用有效缓存。",
             price_box,
         ))
-        self._deduct_fee_cb = _SettingCheckBox("市价显示扣除预估手续费后的金额", price_box)
+        self._deduct_fee_cb = _SettingCheckBox("扣除预估手续费后与商人取高（缺计费基准时不扣）", price_box)
         self._deduct_fee_cb.toggled.connect(
             lambda checked: self._intel_spin.setEnabled(bool(checked))
+        )
+        self._deduct_fee_cb.toggled.connect(
+            lambda checked: self._hideout_management_spin.setEnabled(bool(checked))
         )
         price_form.addRow("", self._deduct_fee_cb)
 
         self._intel_spin = QSpinBox(price_box)
         self._intel_spin.setRange(0, 3)
-        self._intel_spin.setSuffix(" 级（3 级手续费 -30%）")
+        self._intel_spin.setSuffix(" 级（3 级基础减免 30%）")
         price_form.addRow("藏身处情报中心：", self._intel_spin)
+
+        self._hideout_management_spin = QSpinBox(price_box)
+        self._hideout_management_spin.setRange(0, 50)
+        self._hideout_management_spin.setSuffix(" 级（手填，仅情报中心 3 级生效）")
+        price_form.addRow("藏身处管理技能：", self._hideout_management_spin)
 
         self._price_mode_combo = QComboBox(price_box)
         self._price_mode_combo.addItem("显示物品总价（默认，如 12.5万）", "total")
@@ -938,6 +946,8 @@ class SettingsDialog(QDialog):
         self._deduct_fee_cb.setChecked(bool(cfg.data.flea_deduct_fee))
         self._intel_spin.setValue(max(0, min(3, int(cfg.data.intel_center_level))))
         self._intel_spin.setEnabled(bool(cfg.data.flea_deduct_fee))
+        self._hideout_management_spin.setValue(cfg.data.hideout_management_level)
+        self._hideout_management_spin.setEnabled(bool(cfg.data.flea_deduct_fee))
 
         _select_combo_data(self._price_mode_combo, cfg.display.price_display_mode or "total")
         self._tier_per_slot_cb.setChecked(bool(cfg.display.tier_by_per_slot))
@@ -1011,6 +1021,7 @@ class SettingsDialog(QDialog):
         cfg.data.market_depth_enabled = self._depth_cb.isChecked()
         cfg.data.flea_deduct_fee = bool(self._deduct_fee_cb.isChecked())
         cfg.data.intel_center_level = int(self._intel_spin.value())
+        cfg.data.hideout_management_level = int(self._hideout_management_spin.value())
 
         cfg.display.price_display_mode = str(self._price_mode_combo.currentData() or "total")
         cfg.display.tier_by_per_slot = bool(self._tier_per_slot_cb.isChecked())

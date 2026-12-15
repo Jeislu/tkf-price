@@ -11,10 +11,17 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from rapidfuzz import fuzz
 
 from tkf_price.config import AppConfig
 from tkf_price.data.deep_embedder import DeepVisualIndex
-from tkf_price.data.icon_index import IconIndex, VisualCandidate, extract_fg_color_stats
+from tkf_price.data.icon_index import (
+    VISIBLE_MIN_MARGIN,
+    VISIBLE_MIN_SCORE,
+    IconIndex,
+    VisualCandidate,
+    extract_fg_color_stats,
+)
 from tkf_price.data.price_db import PriceDatabase, normalize_text
 from tkf_price.data.pricing import build_overlay_tag, compute_region_summaries
 from tkf_price.models import (
@@ -45,7 +52,9 @@ from tkf_price.vision.precision_guards import (
     is_dogtag_item,
     is_pure_visual_high_value_blocked,
     is_top_edge_short_english_clipped,
+    key_number_evidence,
     normalize_legacy_shortname,
+    partial_key_prefix,
 )
 from tkf_price.vision.rtmdet_detector import (
     RTMDET_MODEL_FILENAME,
@@ -53,6 +62,7 @@ from tkf_price.vision.rtmdet_detector import (
     RtmDetGridDetector,
     match_shortnames_to_cells,
 )
+from tkf_price.vision.scroll_edges import visible_edges
 from tkf_price.vision.state_detector import InventoryStateDetector
 from tkf_price.vision.weapon_inspector import WeaponInspector
 from tkf_price.vision.yolo_detector import (
@@ -98,6 +108,11 @@ class FrameOutput:
     circuit_breakers: dict[str, int] = field(default_factory=dict)
     source_frame_id: int = 0
     grid_regions: list[tuple[int, int, int, int, int, int]] = field(default_factory=list)
+
+
+def _large_price_gap(left: ItemRecord, right: ItemRecord) -> bool:
+    low, high = sorted((left.best_price, right.best_price))
+    return 0 < low and high >= 5 * low
 
 
 class HybridVisionPipeline:
@@ -202,6 +217,10 @@ class HybridVisionPipeline:
         self._same_sn_dim_db_token: object | None = None
         self._cache_pricing_token: object = getattr(db, "pricing_token", getattr(db, "_snap", db))
         self._active_ctc_ms: float = 0.0
+        self._active_ctc_scores: dict[
+            tuple[int, int, int, tuple[str, ...], str, str],
+            tuple[np.ndarray, HybridCtcScorer, CtcScoreResult | None],
+        ] | None = None
         self._active_lab_ms: float = 0.0
         self._active_budget_deadline_ts: float = 0.0
         self._icon_fg_cache: dict[tuple[str, bool], tuple[float, float, float, float, float, float] | None] = {}
@@ -368,6 +387,7 @@ class HybridVisionPipeline:
 
     def _clear_active_frame_state(self) -> None:
         """清理全部单帧临时缓存，杜绝跨帧坐标串味与内存滞留。"""
+        self._active_ctc_scores = None
         self._active_frame = None
         self._active_cell_px = 0.0
         self._active_grid_regions = []
@@ -1119,11 +1139,18 @@ class HybridVisionPipeline:
             if valid_cells
             else []
         )
+        # 复核只用原始图标得分，不混用后续模型分数。拆框后不能按旧的列表下标复用。
+        single_visual = {
+            (cell.x, cell.y, cell.w, cell.h): candidates
+            for (cell, _), candidates in zip(valid_cells, batch_visual, strict=True)
+            if cell.cols == cell.rows == 1
+        }
         stage_ms["icon_match"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
         # 2) Wave 1（像素 + 极速 rec-only 先行）：若四类检测器已直接给出 `shortname_text` 紧框，
         #    先对需要 OCR 的格子做单次批量 rec-only（batch=8，~180ms 扫完满仓且零文本漂移），再把 DINOv2 与拼图 DBNet 集中到真正疑难格！
         t_stage = time.perf_counter()
+        allow_inv_batch = True
         if (
             self._active_sn_box_map
             and self.ocr.enabled
@@ -1140,8 +1167,10 @@ class HybridVisionPipeline:
                     batch_sn_keys.append(ck)
                     batch_sn_boxes.append(snb)
             if batch_sn_boxes:
-                allow_inv_batch = (not (len(valid_cells) > 75)) or (
-                    ((time.perf_counter() - t0) * 1000.0) < budget_ms * 0.45
+                # 密集画面还要给普通读数、视觉复核和拼图精读留时间。
+                # 按每条约 4 ms 估算首轮开销，与逐格反色读数使用相同的 45% 限额。
+                allow_inv_batch = len(valid_cells) <= 75 or (
+                    (time.perf_counter() - t0) * 1000.0 + 4.0 * len(batch_sn_boxes) < budget_ms * 0.45
                 )
                 sn_deadline_ts = t0 + (budget_ms * 0.65) / 1000.0
                 try:
@@ -1175,6 +1204,7 @@ class HybridVisionPipeline:
         need_deep_indices: list[int] = []
 
         dense_frame = len(valid_cells) > 75
+        self._active_ctc_scores = {}
         w1_ocr_cut = 0
         w1_inv_cut = 0
         # Wave 1 期间禁止同步单格 batch=1 DINOv2，统一交由后续 Step 3 单次批量 DINOv2 处理
@@ -1185,7 +1215,9 @@ class HybridVisionPipeline:
                 is_char_2x2 = cell.cols == 2 and cell.rows == 2 and cell.x < equip_x_limit
                 # 极端慢机/满负载 CPU 争用下 Wave 1 硬预算保护（78% 预算后余格直接走零延迟视觉决策，严守 < 3s 硬上限）
                 allow_ocr_w1 = elapsed_w1_ms < budget_ms * 0.78
-                allow_inv_w1 = allow_ocr_w1 and ((not dense_frame) or (elapsed_w1_ms < budget_ms * 0.45))
+                allow_inv_w1 = allow_ocr_w1 and allow_inv_batch and (
+                    not dense_frame or elapsed_w1_ms < budget_ms * 0.45
+                )
                 if not allow_ocr_w1:
                     w1_ocr_cut += 1
                 elif dense_frame and not allow_inv_w1:
@@ -1384,8 +1416,11 @@ class HybridVisionPipeline:
             int(round(fh * 0.095)),
         )
         need_wave2: list[int] = []
+        # 重用已算好的候选和文本只需轻量融合。即使来不及追加整批 OCR，也先完成这一轮核验。
+        # 后续拼图、数量和收尾仍分别检查自己的截止时间。
+        post_reserve_ms = min(520.0, max(200.0, 0.18 * budget_ms))
         for idx_pos_pd, idx_i in enumerate(need_deep_indices):
-            if (time.perf_counter() - t0) * 1000.0 >= budget_ms - 520.0:
+            if (time.perf_counter() - t0) * 1000.0 >= budget_ms - post_reserve_ms:
                 circuit_breakers["post_deep_cut"] = len(need_deep_indices) - idx_pos_pd
                 break
             cell, crop = valid_cells[idx_i]
@@ -1532,6 +1567,7 @@ class HybridVisionPipeline:
                     results[idx_i] = fb_deep
                     continue
             need_wave2.append(idx_i)
+        self._active_ctc_scores = None
         stage_ms["post_deep"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
         # 优先在 Wave 2 之前为 Wave 1/Post-Deep 已确认的可堆叠物品（现金/弹药）读取堆叠数（~35-55ms），
@@ -1593,7 +1629,11 @@ class HybridVisionPipeline:
             c_start = 0
             while c_start < len(need_wave2):
                 rem_ms = budget_ms - (time.perf_counter() - t0) * 1000.0
-                if rem_ms <= w2_reserve_ms:
+                # 每多积压一批优先级更高的疑难格，给增强精读再留一批时间，上限两批。
+                # 两轮拼图均保持原有分组，时间充裕时仍会处理整列。
+                backlog = max(0, (len(need_wave3) - 1) // w2_chunk_sz)
+                extra_ms = 140.0 * min(2, backlog) if batch_reader is not None else 0.0
+                if rem_ms <= w2_reserve_ms + extra_ms:
                     circuit_breakers["w2_budget_cut"] = len(need_wave2) - c_start
                     break
                 chunk_idxs = need_wave2[c_start : c_start + w2_chunk_sz]
@@ -1813,18 +1853,21 @@ class HybridVisionPipeline:
                         results[idx_i] = enh_fused
         stage_ms["wave3"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
 
-        # 完整彩色钥匙格：仅补读短顶栏，仍须真实读出完整简称并通过原融合护栏。
+        # 限次重读：丢失编号、整格与裁边冲突，以及尚未识别的彩色钥匙格。
         t_stage = time.perf_counter()
         key_title_attempts = 0
-        for idx_i, current in enumerate(results):
+        # 保留原有未识别格的补读机会，剩余预算再用于已出结果的二次确认。
+        for idx_i, current in sorted(enumerate(results), key=lambda pair: pair[1].matched_via != "unknown"):
             if key_title_attempts >= 4 or (
                 self._active_budget_deadline_ts > 0
                 and time.perf_counter() >= self._active_budget_deadline_ts - 0.20
             ):
                 break
-            if current.matched_via != "unknown":
-                continue
-            recovered, attempted = self._try_recover_key_title(
+            unconfirmed = current.matched_via == "unknown" or (
+                current.matched_via == "icon" and current.is_low_confidence
+            )
+            confirm = self._try_recover_key_title if unconfirmed else self._confirm_key_evidence
+            recovered, attempted = confirm(
                 current, valid_cells[idx_i][1], merged_cands[idx_i],
                 icon_index=icon_index, deep_index=deep_index, q_embs=q_embs_list[idx_i],
             )
@@ -2109,6 +2152,18 @@ class HybridVisionPipeline:
                 self._active_stack_cache[s_key] = stk_val
                 rec.stack_count = stk_val
 
+        # 先读完数量，再复核同图或简称截断的钥匙。纯视觉兜底不能覆盖这里的拒识。
+        t_keys = time.perf_counter()
+        self._review_key_titles(results, valid_cells, icon_index, deep_index, single_visual)
+        stage_ms["key_title"] += round((time.perf_counter() - t_keys) * 1000.0, 2)
+
+        # 在数量和已有价签确定后复核滚动残格，避免挤占正常格与数量识别的预算。
+        t_edges = time.perf_counter()
+        if not confirmed_inspect_boxes and t_edges < self._active_budget_deadline_ts - 0.12:
+            self._recover_visible_edges(
+                bgr_frame, results, icon_index, min(t_edges + 0.055, self._active_budget_deadline_ts - 0.10),
+            )
+        stage_ms["visible_edges"] = round((time.perf_counter() - t_edges) * 1000.0, 2)
         results.extend(inspect_results)
         final_results = [self._guard_key_price_ambiguity(rec, icon_index) for rec in results]
 
@@ -2123,7 +2178,7 @@ class HybridVisionPipeline:
                 now=time.monotonic(),
             )
 
-        stage_ms["post_split"] = round((time.perf_counter() - t_stage) * 1000.0, 2)
+        stage_ms["post_split"] = round((time.perf_counter() - t_stage) * 1000.0 - stage_ms["visible_edges"], 2)
         stage_ms["ctc"] = round(self._active_ctc_ms, 2)
         stage_ms["lab"] = round(self._active_lab_ms, 2)
 
@@ -2185,6 +2240,277 @@ class HybridVisionPipeline:
         )
         return True
 
+    def _key_background_conflict(
+        self,
+        target: RecognitionResult,
+        crop: np.ndarray,
+        family: tuple[str, ...],
+        colors: set[str],
+        results: list[RecognitionResult],
+        cells: list[tuple[GridCellBox, np.ndarray]],
+    ) -> bool:
+        """从同帧其他已认准的钥匙估计底色。明显冲突时拒绝原价，不能凭底色换价。"""
+        observed = self._extract_cell_bg_lab(target.cell, crop)
+        if target.item is None or observed is None:
+            return False
+        groups: dict[str, list[tuple[float, float]]] = {color: [] for color in colors}
+        sources: dict[str, set[str]] = {color: set() for color in colors}
+        for rec, (_, sample) in zip(results, cells, strict=True):
+            item = rec.item
+            if (
+                item is None or item.uid in family or rec.is_low_confidence or rec.matched_via != "icon+ocr"
+                or not {"keys", "key"}.intersection(item.tags) or (rec.cell.cols, rec.cell.rows) != (1, 1)
+                or rec.cell.is_searching or not 0.80 <= rec.confidence <= 1.0 or not 0.90 <= rec.ocr_conf <= 1.0
+            ):
+                continue
+            name, color = self._visible_key_label(item)
+            if color not in colors or not name or name != normalize_text(rec.ocr_text):
+                continue
+            lab = self._extract_cell_bg_lab(rec.cell, sample)
+            if lab is not None:
+                groups[color].append((lab[1], lab[2]))
+                sources[color].add(item.uid)
+        distances = {}
+        for color, samples in groups.items():
+            if len(samples) < 3 or len(sources[color]) < 2:
+                continue
+            center = np.median(samples, axis=0)
+            if np.median(np.linalg.norm(samples - center, axis=1)) <= 3.0:
+                distances[color] = float(np.linalg.norm(observed[1:] - center))
+        own = distances.get(self._visible_key_label(target.item)[1], 0.0)
+        return own >= 8.0 and min(distances.values()) <= min(6.0, own / 2)
+
+    def _review_key_titles(
+        self,
+        results: list[RecognitionResult],
+        cells: list[tuple[GridCellBox, np.ndarray]],
+        index: IconIndex,
+        deep_index: DeepVisualIndex | None,
+        visual: dict[tuple[int, int, int, int], list[VisualCandidate]],
+    ) -> None:
+        """高置信短词也可能只是另一把钥匙的前缀。仅在图文冲突时要求完整标题。"""
+        keys: dict[str, tuple[ItemRecord, str]] | None = None
+        reads = 0
+        original = results.copy()
+        for i, rec in enumerate(original):
+            item = rec.item
+            if (
+                item is None or rec.matched_via != "icon+ocr" or rec.is_low_confidence
+                or not {"key", "keys"}.intersection(item.tags) or item.best_price <= 0
+                or (rec.cell.cols, rec.cell.rows) != (1, 1) or rec.cell.is_searching
+                or rec.stack_count != 1 or rec.override_price or item.stack_max_size != 1
+            ):
+                continue
+            title = self._visible_key_label(item)[0]
+            text = normalize_text(rec.ocr_text)
+            if not title:
+                continue
+            if keys is None:
+                keys = {
+                    uid: (other, self._visible_key_label(other)[0])
+                    for uid in self.db.dim_candidate_uids(1, 1)
+                    if (other := self.db.get(uid)) is not None and other.best_price > 0
+                    and {"keys", "key"}.intersection(other.tags) and other.stack_max_size == 1
+                    and (other.width, other.height) == (1, 1)
+                }
+            crop = cells[i][1]
+            family = index.get_identical_icon_uids(item.uid, 1, 1)
+            box = rec.cell
+            candidates = visual.get((box.x, box.y, box.w, box.h))
+            choices = []
+            if text == title and len(title) >= 2:
+                twins = [keys[u][0] for u in family if u in keys and keys[u][1] == title]
+                if len(twins) > 1 and not self.fusion_matcher.is_price_consistent_set(twins):
+                    colors = {self._visible_key_label(t)[1] for t in twins}
+                    if len(colors) > 1 and self._key_background_conflict(rec, crop, family, colors, original, cells):
+                        results[i] = replace(
+                            rec, item=None, is_low_confidence=True, confidence=0.0,
+                            matched_via="price_ambiguous", detail_text="",
+                        )
+                        continue
+                # 完整短词与较长名称同时存在时，要求后者的图标也有独立优势。
+                longer = [uid for uid, (_, name) in keys.items() if name != title and name.startswith(title)]
+                if longer:
+                    scores = index.score_specific_uids_detailed(crop, 1, 1, [item.uid, *longer])
+                    if item.uid in scores and np.isfinite(scores[item.uid][0]):
+                        for uid in longer:
+                            margin = 0.03 if _large_price_gap(item, keys[uid][0]) else 0.08
+                            minimum = max(0.80, scores[item.uid][0] + margin)
+                            if uid in scores and minimum <= scores[uid][0] <= 1.0:
+                                choices.append(keys[uid])
+            elif text != title and len(family) > 1:
+                siblings = [keys[u] for u in family if u in keys]
+                # 中文短词可能只读出开头。若它仅支持另一件同图物品，融合分再高也要复核。
+                word = len(text) >= 2 and all("\u4e00" <= c <= "\u9fff" for c in text)
+                conflict = word and text not in title and any(name.startswith(text) for _, name in siblings)
+                strong_ocr = 0.90 <= rec.ocr_conf <= 1.0
+                # 清楚的英文字母不能只凭近似英文别名指向一个中文标题。
+                unrelated_latin = (
+                    strong_ocr and len(text) >= 2 and text.isascii() and text.isalpha()
+                    and all("\u4e00" <= c <= "\u9fff" for c in title)
+                    and text != normalize_text(item.en_short_name)
+                )
+                unique_prefix = (
+                    word and strong_ocr and title.startswith(text)
+                    and all(other.uid == item.uid or text not in name for other, name in siblings)
+                )
+                unreadable = (
+                    len(text) < 2
+                    or (rec.ocr_conf < 0.60 and (set(text).isdisjoint(title) or (text.isascii() and not title.isascii())))
+                    or (not unique_prefix and not any(c.isdigit() for c in title) and fuzz.ratio(text, title) < 60)
+                )
+                prefix = partial_key_prefix(title, text)
+                missing_number = prefix and any(
+                    name.startswith(prefix) and _large_price_gap(item, other) for other, name in siblings
+                )
+                # 末位竖笔容易与数字 1 混淆。它只能触发复核，不能据此选中另一个编号。
+                digit_conflict = (
+                    len(text) == len(title) >= 3 and text[:-1] == title[:-1]
+                    and text[-1] in "ilt" and title[-1].isdigit() and title[-1] != "1"
+                    and not any(c.isdigit() for c in title[:-1])
+                    and any(name == title[:-1] + "1" for _, name in siblings)
+                )
+                if conflict or unrelated_latin or digit_conflict or (
+                    rec.confidence < 0.85 and (unreadable or missing_number)
+                ):
+                    choices = siblings
+            # 模糊标题与明显异价的图标冲突时，不让很高的文字分掩盖原始图标的优势。
+            # 完整词也可能读错。文字或融合分偏低时，仍须有明显的图标冲突才复核。
+            weak_match = rec.confidence < 0.75 or (text == title and rec.ocr_conf < 0.75)
+            if not choices and (text != title or weak_match):
+                if candidates is None:
+                    candidates = index.match(crop, 1, 1)
+                if candidates and candidates[0].uid not in family and 0.80 <= candidates[0].score <= 1.0:
+                    top = candidates[0]
+                    peers = index.get_identical_icon_uids(top.uid, 1, 1)
+                    rivals = [keys[u] for u in peers if u in keys]
+                    far_price = any(_large_price_gap(item, alt) for alt, _ in rivals)
+                    risky = text != title and far_price
+                    if rivals and (risky or weak_match):
+                        own = index.score_specific_uids_detailed(crop, 1, 1, [item.uid]).get(item.uid)
+                        margin = 0.03 if risky else VISIBLE_MIN_MARGIN
+                        if own and np.isfinite(own[0]) and top.score - own[0] >= margin:
+                            # 同色近似图标可能轮廓更像另一件。仅保留已有完整图文匹配，
+                            # 任何一个备选价差过大时仍需复读，不根据颜色另选物品。
+                            if not (text == title and not far_price and own[0] >= 0.72 and 0.88 <= own[1] <= 1.0):
+                                choices = rivals
+            others = [candidate for candidate, _ in choices if candidate.uid != item.uid]
+            if not others or self.fusion_matcher.is_price_consistent_set([item, *others]):
+                continue
+            results[i] = replace(
+                rec, item=None, is_low_confidence=True, confidence=0.0, matched_via="price_ambiguous",
+                detail_text="", override_price=0,
+            )
+            if (
+                reads >= 4 or not self.ocr.enabled or not hasattr(self.ocr, "read_short_name_from_box_with_probs")
+                or (self._active_budget_deadline_ts > 0 and time.perf_counter() >= self._active_budget_deadline_ts - 0.12)
+                or crop.ndim != 3 or min(crop.shape[:2]) < 20
+            ):
+                continue
+            reads += 1
+            strip = self._key_title_strip(crop, 0.04, 0.21)
+            full, conf, probs = self.ocr.read_short_name_from_box_with_probs(
+                strip, (0, 0, strip.shape[1], strip.shape[0]), allow_inv_pass=False,
+            )
+            name = normalize_text(full)
+            if not 0.85 <= conf <= 1.0 or len(name) < 2 or probs is None:
+                continue
+            exact = [candidate for candidate, label in choices if label == name]
+            if len(exact) != 1:
+                continue
+            check = self._fuse_visual_and_shortname(
+                cell=rec.cell, bgr_crop=crop, visual_cands=candidates or index.match(crop, 1, 1),
+                ocr_text=full, ocr_conf=conf, rec_probs=probs, icon_index=index, deep_index=deep_index,
+            )
+            if (
+                check is not None and check.matched_via == "icon+ocr" and not check.is_low_confidence
+                and check.item is not None and check.item.uid == exact[0].uid
+            ):
+                results[i] = self._guard_key_price_ambiguity(check, index)
+
+    @staticmethod
+    def _key_title_strip(crop: np.ndarray, left: float, bottom: float) -> np.ndarray:
+        """压暗彩色底纹，保留右上角的浅灰字。"""
+        h, w = crop.shape[:2]
+        roi = crop[1:max(7, round(h * bottom)), round(w * left):w - 1]
+        low = roi.min(axis=2)
+        gray = cv2.subtract(low, roi.max(axis=2) - low)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    def _confirm_key_evidence(
+        self,
+        current: RecognitionResult,
+        crop: np.ndarray,
+        candidates: list[VisualCandidate],
+        *,
+        icon_index: IconIndex,
+        deep_index: DeepVisualIndex | None,
+        q_embs: tuple[np.ndarray, np.ndarray | None, np.ndarray | None] | None,
+    ) -> tuple[RecognitionResult, bool]:
+        """编号缺失或整格与裁边结果矛盾时，仅重读一次原物品格。"""
+        it, cell = current.item, current.cell
+        if (
+            it is None or current.is_low_confidence or not self.ocr.enabled
+            or not hasattr(self.ocr, "read_short_name_with_probs") or not candidates
+            or current.override_price or current.stack_count > 1 or cell.is_searching
+        ):
+            return current, False
+
+        unshifted = None
+        if current.matched_via == "icon+ocr" and (cell.cols, cell.rows) == (1, 1):
+            if key_number_evidence(it, current.ocr_text) != 0:
+                return current, False
+        elif current.matched_via == "icon" and cell.cols * cell.rows == 2:
+            # 相似长条物资经局部位移裁剪后可能只剩相同的主体。两个候选必须都有
+            # 充分的视觉证据，且原框与标题独立指向同一个备选。
+            allowed = {"barter", "keys", "key"}
+            if (
+                not allowed.intersection(it.tags) or len(candidates) < 2 or candidates[0].uid != it.uid
+                or candidates[0].has_visual_twin or candidates[1].has_visual_twin or candidates[1].score < 0.72
+            ):
+                return current, False
+            other = self.db.get(candidates[1].uid)
+            if other is None or not allowed.intersection(other.tags) or other.stack_max_size != 1:
+                return current, False
+            original = icon_index.match_batch([(crop, cell.cols, cell.rows)], top_k=2, multi_shift=False)[0]
+            if len(original) < 2 or original[0].uid != other.uid or original[0].score < 0.72:
+                return current, False
+            unshifted = original[0].uid
+            if original[0].score - original[1].score < 0.08 or original[0].has_visual_twin:
+                return current, False
+        else:
+            return current, False
+
+        text, conf, probs = self.ocr.read_short_name_with_probs(
+            crop, cols=cell.cols, rows=cell.rows, allow_det_fallback=False, allow_inv_pass=False,
+        )
+        if not text or not 0.85 <= conf <= 1.0 or probs is None:
+            return current, True
+        check = self._fuse_visual_and_shortname(
+            cell=cell, bgr_crop=crop, visual_cands=candidates,
+            ocr_text=text, ocr_conf=conf, rec_probs=probs, q_embs=q_embs,
+            icon_index=icon_index, deep_index=deep_index,
+        )
+        if check is None or check.item is None or check.is_low_confidence or check.matched_via != "icon+ocr":
+            return current, True
+        alt = check.item
+        if alt.best_price <= 0 or alt.stack_max_size != 1:
+            return current, True
+        if unshifted is not None:
+            if alt.uid != unshifted or normalize_text(text) not in (
+                normalize_text(alt.short_name), normalize_text(alt.en_short_name),
+            ):
+                return current, True
+        elif (
+            key_number_evidence(alt, current.ocr_text) != 0
+            or not key_number_evidence(alt, text)
+            # 两个编号只在形近字符处不同，重读的数字仍支持原物品，不能据此换价。
+            or (alt.uid != it.uid and key_number_evidence(it, text))
+            or check.confidence < current.confidence
+        ):
+            return current, True
+        return self._guard_key_price_ambiguity(check, icon_index), True
+
     def _try_recover_key_title(
         self,
         current: RecognitionResult,
@@ -2198,7 +2524,9 @@ class HybridVisionPipeline:
         """颜色/轮廓只触发重读；完整文本和原融合共同决定是否展示，不凭颜色选价。"""
         cell = current.cell
         if (
-            current.matched_via != "unknown" or current.item is not None
+            not current.is_low_confidence or current.matched_via not in ("unknown", "icon")
+            or (current.matched_via == "unknown" and current.item is not None)
+            or current.override_price or current.stack_count > 1 or cell.is_searching
             or not self.ocr.enabled or not visual_cands
             or (cell.cols, cell.rows) != (1, 1)
             or bgr_crop is None or bgr_crop.ndim != 3 or min(bgr_crop.shape[:2]) < 20
@@ -2212,6 +2540,7 @@ class HybridVisionPipeline:
         item = self.db.get(top.uid)
         if (
             item is None or not any(t in ("keys", "key") for t in item.tags)
+            or (current.item is not None and current.item.uid != top.uid)
             or item.best_price <= 0 or (item.width, item.height) != (1, 1)
             or not np.isfinite(top.score)
             or top.score < max(0.80, self.cfg.vision.fused_confidence) or top.has_visual_twin
@@ -2234,17 +2563,12 @@ class HybridVisionPipeline:
         combined, color, edge = details.get(item.uid, (0.0, 0.0, 0.0))
         if not np.all(np.isfinite((combined, color, edge))) or combined < 0.93 or color < 0.88 or edge < 0.88:
             return current, False
-        h, w = bgr_crop.shape[:2]
         attempted = False
-        # 右上角的浅灰字三个通道接近，扣除通道极差可压暗彩色底纹。
         # 先读较宽的顶栏，再用稍高的窄框保留汉字底部笔画。
         for left, bottom in ((0.50, 0.18), (0.58, 0.20)):
             if self._active_budget_deadline_ts > 0 and time.perf_counter() >= self._active_budget_deadline_ts - 0.12:
                 break
-            roi = bgr_crop[1:max(7, round(h * bottom)), round(w * left):w - 1]
-            low = roi.min(axis=2)
-            gray = cv2.subtract(low, roi.max(axis=2) - low)
-            strip = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            strip = self._key_title_strip(bgr_crop, left, bottom)
             attempted = True
             text, conf, probs = self.ocr.read_short_name_from_box_with_probs(
                 strip, (0, 0, strip.shape[1], strip.shape[0]), allow_inv_pass=False,
@@ -2253,7 +2577,9 @@ class HybridVisionPipeline:
             if not np.isfinite(conf) or conf < 0.85 or len(norm) < 2:
                 continue
             if norm not in names:
-                return replace(current, matched_via="price_ambiguous", ocr_text=text, ocr_conf=conf), attempted
+                return replace(
+                    current, item=None, matched_via="price_ambiguous", ocr_text=text, ocr_conf=conf,
+                ), attempted
             fused = self._fuse_visual_and_shortname(
                 cell=cell, bgr_crop=bgr_crop, visual_cands=visual_cands,
                 ocr_text=text, ocr_conf=conf, rec_probs=probs, q_embs=q_embs,
@@ -3041,6 +3367,70 @@ class HybridVisionPipeline:
         dist = float(np.sqrt(1.6 * (da * da + db * db) + 0.12 * dl * dl))
         return float(np.exp(-dist / 12.0))
 
+    def _recover_visible_edges(
+        self,
+        frame: np.ndarray,
+        results: list[RecognitionResult],
+        index: IconIndex,
+        deadline: float,
+    ) -> None:
+        """仅在滚动边缘以局部相关复核不可堆叠的普通物资；保护已有拒识和文本结论。"""
+        pitch = round(self._active_cell_px)
+        if not self._active_grid_regions or not hasattr(index, "match_visible"):
+            return
+        cells = [r.cell for r in results]
+        min_score = max(self.cfg.vision.icon_high_confidence, self.cfg.vision.fused_confidence, VISIBLE_MIN_SCORE)
+        for i, box, top in visible_edges(frame, cells, self._active_grid_regions, pitch):
+            if time.perf_counter() >= deadline:
+                return
+            prev = results[i] if i is not None else None
+            rows = 2 if box.h > pitch else 1
+            if prev is not None:
+                if prev.matched_via in _PROTECTED_REJECT_MODES or prev.override_price or prev.stack_count > 1:
+                    continue
+                if prev.cell.y != box.y and prev.matched_via != "unknown":
+                    continue
+                if prev.item is not None and not prev.is_low_confidence and (
+                    prev.matched_via != "icon" or not top or prev.item.slots >= rows
+                ):
+                    continue
+            x, y, h, w = box.x, box.y, box.h, box.cols * pitch
+            if x < 0 or y < 0 or x + w >= frame.shape[1] or y + h > frame.shape[0]:
+                continue
+            # 对齐未截断那一侧的边框，保留物品原长宽比。
+            crop = frame[y:y + h, x:x + w + 1]
+            cands = index.match_visible(crop, box.cols, rows, pitch * rows + 1, clipped_top=top)
+            if len(cands) < 2:
+                continue
+            first, second = cands[:2]
+            margin = first.score - second.score
+            if (
+                first.has_visual_twin or not (min_score <= first.score <= 1.0 and margin >= VISIBLE_MIN_MARGIN)
+                or first.edge_score < 0.64 or first.color_score < 0.78
+            ):
+                continue
+            item = self.db.get(first.uid)
+            if (
+                item is None or item.best_price <= 0 or item.stack_max_size != 1
+                or sorted((item.width, item.height)) != [box.cols, rows]
+                or not {"barter", "provisions", "meds", "injectors"}.intersection(item.tags)
+                or is_dogtag_item(item)
+                or is_pure_visual_high_value_blocked(item, first, margin, "")
+            ):
+                continue
+            if prev is not None and prev.ocr_conf >= 0.85:
+                text = normalize_text(prev.ocr_text)
+                if len(text) >= 2 and text not in (normalize_text(item.short_name), normalize_text(item.en_short_name)):
+                    continue
+            cell = replace(box, rows=rows)
+            hit = RecognitionResult(cell, item, first.score, False, "icon_visible")
+            if i is None:
+                cells.append(cell)
+                results.append(hit)
+            else:
+                cells[i] = cell
+                results[i] = hit
+
     def _is_scroll_clipped_bottom(self, cell: GridCellBox) -> bool:
         """判断当前格是否贴近可滚动容器/视口下边界（或高度被物理截短），用于滚动截半格受控恢复。"""
         if cell.cols == 1 and cell.rows == 1 and cell.h < int(round(cell.w * 0.82)):
@@ -3361,6 +3751,26 @@ class HybridVisionPipeline:
                 self._ctc_scorer = None
                 logger.warning("混合闭集 CTC 打分器初始化失败，跳过闭集打分: %s", exc)
             return self._ctc_scorer
+
+    def _score_title_ctc(
+        self, scorer: HybridCtcScorer, probs: np.ndarray, cell: GridCellBox,
+        candidates: list[VisualCandidate], cleaned: str, raw: str,
+    ) -> CtcScoreResult | None:
+        """复核时仅复用同一只读推理输出、相同候选和词库的 CTC 打分。融合和价格保护照常执行。"""
+        uids = [c.uid for c in candidates[:10]]
+        scores = self._active_ctc_scores if not probs.flags.writeable else None
+        if scores is not None:
+            key = (id(probs), cell.cols, cell.rows, tuple(uids), cleaned, raw)
+            entry = scores.get(key)
+            if entry is not None and entry[0] is probs and entry[1] is scorer:
+                return entry[2]
+        result = scorer.score_cell(
+            probs, cell.cols, cell.rows, extra_candidate_uids=uids,
+            extra_shortnames=[cleaned, raw], beam_width=10, trie_top_k=10,
+        )
+        if scores is not None:
+            scores[key] = (probs, scorer, result)
+        return result
 
     def _should_run_ctc_scoring(
         self,
@@ -4028,14 +4438,8 @@ class HybridVisionPipeline:
             ctc_scorer = self._get_ctc_scorer()
             if ctc_scorer is not None:
                 t_ctc = time.perf_counter()
-                ctc_res = ctc_scorer.score_cell(
-                    rec_probs,
-                    cell.cols,
-                    cell.rows,
-                    extra_candidate_uids=[c.uid for c in visual_cands[:10]],
-                    extra_shortnames=[clean_ocr, raw_stripped],
-                    beam_width=10,
-                    trie_top_k=10,
+                ctc_res = self._score_title_ctc(
+                    ctc_scorer, rec_probs, cell, visual_cands, clean_ocr, raw_stripped
                 )
                 self._active_ctc_ms += (time.perf_counter() - t_ctc) * 1000.0
                 # 当 CTC 闭集前向似然以绝对优势（has_runner_up 且 margin >= 2.2）指向与贪心解码不同的词库简称，

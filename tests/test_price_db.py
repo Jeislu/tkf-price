@@ -564,7 +564,7 @@ def test_noflea_ammobox_unpacked_valuation_and_net_fee_reload(tmp_path: Path) ->
     assert by_id["borderline_item"].best_price == 9_500
     assert by_id["borderline_item"].best_source == PriceSource.TRADER
 
-    db = PriceDatabase(tmp_path / "ammobox.db")
+    db = PriceDatabase(tmp_path / "ammobox.db", flea_deduct_fee=False)
     assert db.has_unpacked_ammo_boxes() is False
     db.save_sync_payload(
         SyncPayload(
@@ -583,11 +583,11 @@ def test_noflea_ammobox_unpacked_valuation_and_net_fee_reload(tmp_path: Path) ->
     db.save_market_quotes([MarketQuote("borderline_item", 40, 10_000, "band", now, now)])
     assert db.get("borderline_item").best_price == 10_000
     assert db.configure_pricing(flea_deduct_fee=True, intel_center_level=0) is True
-    assert db.get("borderline_item").best_price == 9_400
-    assert db.get("borderline_item").best_source == PriceSource.FLEA
+    assert db.get("borderline_item").best_price == 9_500
+    assert db.get("borderline_item").best_source == PriceSource.TRADER
     assert db.configure_pricing(intel_center_level=3) is True
-    assert db.get("borderline_item").best_price == 9_580
-    assert db.get("borderline_item").best_source == PriceSource.FLEA
+    assert db.get("borderline_item").best_price == 9_500
+    assert db.get("borderline_item").best_source == PriceSource.TRADER
 
 
 def test_match_short_name_bucket_and_dynamic_pool_cache_equivalence(tmp_path: Path) -> None:

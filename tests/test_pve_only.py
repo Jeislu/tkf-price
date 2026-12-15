@@ -145,7 +145,8 @@ def test_pve_widgets_and_pricing_refresh(tmp_path: Path, monkeypatch: pytest.Mon
 
     app = QApplication.instance() or QApplication([])
     cfg = AppConfig()
-    db = PriceDatabase(tmp_path / "prices.db")
+    cfg.data.flea_deduct_fee = False  # 验证用户从旧毛价口径切到默认净价口径。
+    db = PriceDatabase(tmp_path / "prices.db", flea_deduct_fee=False)
     db.save_sync_payload(SyncPayload(
         [ItemRecord("a", "样品", "样品", flea_avg24h=90_000, flea_last_low=60_000, base_price=90_000, trader_price_rub=1500)],
         "fixture", 150, 160, "2026-01-01T00:00:00Z",
@@ -171,10 +172,13 @@ def test_pve_widgets_and_pricing_refresh(tmp_path: Path, monkeypatch: pytest.Mon
         )
         draft = dialog.build_config()
         draft.data.flea_deduct_fee = True
+        draft.data.intel_center_level = 3
+        draft.data.hideout_management_level = 50
         TarkovPriceApp._apply_config(runtime, draft, notify_body="")
         app.processEvents()
-        assert assistant._current_item.best_price == db.get("a").best_price == 84_600
-        assert assistant._search_results[0].best_price == 84_600
+        assert db.hideout_management_level == 50
+        assert assistant._current_item.best_price == db.get("a").best_price == 85_050
+        assert assistant._search_results[0].best_price == 85_050
         assert "8.5万" in assistant._item_list.item(0).text()
     finally:
         assistant.hide()

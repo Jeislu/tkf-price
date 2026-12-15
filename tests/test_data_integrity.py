@@ -108,7 +108,8 @@ def test_bad_or_interrupted_catalog_cannot_advance_etag_or_drop_old_rows(tmp_pat
 
 @pytest.mark.parametrize("fee_first", [False, True])
 def test_pricing_switch_during_publication_cannot_revive_an_older_policy(tmp_path, monkeypatch, fee_first):
-    db = PriceDatabase(tmp_path / "db")
+    # 从明确关闭扣费切换至开启，验证并发发布无法覆盖新口径。
+    db = PriceDatabase(tmp_path / "db", flea_deduct_fee=False)
     db.save_sync_payload(snapshot())
     stamp = datetime.now(UTC).isoformat()
     db.save_market_quotes([MarketQuote("a", 20, 10_000, "band", stamp, stamp)])
@@ -145,8 +146,8 @@ def test_pricing_switch_during_publication_cannot_revive_an_older_policy(tmp_pat
         old.result(timeout=5)
         new.result(timeout=5)
     assert db.flea_deduct_fee and db.get("a").fee_deducted
-    assert (db.get("a").best_price, db.get("a").best_source) == (9_400, PriceSource.FLEA)
-    assert db.match_short_name("样本")[0][0].best_price == 9_400
+    assert (db.get("a").best_price, db.get("a").best_source) == (9_000, PriceSource.FLEA)
+    assert db.match_short_name("样本")[0][0].best_price == 9_000
     assert db.configure_pricing(flea_deduct_fee=False)
     assert db.get("a").best_price == 10_000
 

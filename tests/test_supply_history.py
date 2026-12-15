@@ -154,7 +154,8 @@ def market(tmp_path, monkeypatch):
             return cls.current.astimezone(tz)
 
     monkeypatch.setattr(price_db, "datetime", Clock)
-    db = PriceDatabase(tmp_path / "prices.db")
+    # 历史证据测试使用手动关闭扣费的毛价口径；净额择高另由参数用例覆盖。
+    db = PriceDatabase(tmp_path / "prices.db", flea_deduct_fee=False)
     first = ItemRecord(ID, "门卡", "卡", width=1, height=1, last_offer_count=60,
                        trader_price_rub=1_234, base_price=75_000)
     second = replace(first, uid=OTHER, name="工具", short_name="工具", trader_price_rub=0)
@@ -181,8 +182,8 @@ def tag_for(item, x=0, cfg=None, *, qty=1, cols=1, low=False, override=0):
     (74_999, False, 75_000, False),
     (75_000, False, 75_000, False),
     (75_001, False, 75_001, True),
-    (70_500, True, 70_500, False),  # 基价相同，手续费为 2 × 3%
-    (70_501, True, 70_501, True),
+    (67_500, True, 67_500, False),  # 基价相同，手续费为 2 × 5%
+    (67_501, True, 67_501, True),
 ])
 def test_one_f2_amount_trader_must_strictly_beat_the_selected_history(market, local, trader, net, expected, use_trader):
     db, clock = market
@@ -225,7 +226,7 @@ def test_public_estimate_does_not_seed_local_history_and_expires_with_the_curren
         assert conn.execute("SELECT count(*) FROM pve_band_history").fetchone()[0] == 0
     clock.current = T + timedelta(hours=24)
     assert db.refresh_market_age() == 1
-    for reader in (db, PriceDatabase(db.db_path)):
+    for reader in (db, PriceDatabase(db.db_path, flea_deduct_fee=False)):
         tag = tag_for(reader.get(ID))
         assert (tag.price, tag.badge_text, tag.attention) == (1234, "商", "少单过期")
 
@@ -293,7 +294,7 @@ def test_catalog_sparse_can_use_prior_verified_bands_but_never_catalog_aggregate
     # 上游撤销了先前那条完整分布，即使目录时间更晚也要撤下其历史记录。
     correction = replace(last, checked_at=T.isoformat(), history_ok=False, warning="来源标记低置信")
     assert db.save_market_quotes([correction]) == 1
-    for reader in (db, PriceDatabase(db.db_path)):
+    for reader in (db, PriceDatabase(db.db_path, flea_deduct_fee=False)):
         assert reader.band_history(reader.get(ID)).samples_7d == 1
         assert tag_for(reader.get(ID)).price == 1234
 
@@ -324,7 +325,7 @@ def test_verified_local_price_beats_public_estimate_and_is_counted_once_even_aft
     record(db, clock, T, count=0, uid=OTHER)
     assert db.save_market_quotes([first]) == 0
     assert old_item.flea_price == last.band
-    for reader in (db, PriceDatabase(db.db_path)):
+    for reader in (db, PriceDatabase(db.db_path, flea_deduct_fee=False)):
         item = reader.get(ID)
         assert item.supply == SupplyHistory(8, 8, 8, 8, "短时少单", estimate=120_000,
                                            estimate_samples=7, estimate_as_of=(T - timedelta(hours=1)).isoformat())
@@ -453,7 +454,7 @@ def test_aging_out_of_7d_30d_and_live_quote_lifetime(market):
     assert db.refresh_market_age() == 1
     assert db.band_history(db.get(ID)) == BandHistory(1, 2)
     assert tag_for(db.get(ID)).price == 1234
-    db = PriceDatabase(db.db_path)
+    db = PriceDatabase(db.db_path, flea_deduct_fee=False)
     with sqlite3.connect(db.db_path) as conn:
         assert conn.execute("SELECT count(*) FROM pve_band_history").fetchone()[0] == 2
     clock.current = T + timedelta(days=1)
@@ -470,7 +471,7 @@ def test_legacy_schema_works_without_inventing_history_and_bad_summary_degrades(
         conn.execute("DROP TABLE pve_market_supply")
         conn.execute("DROP TABLE pve_band_history")
         assert len(conn.execute("PRAGMA table_info(pve_market_depth)").fetchall()) == 7
-    db = PriceDatabase(db.db_path)
+    db = PriceDatabase(db.db_path, flea_deduct_fee=False)
     assert db.get(ID).best_price == 75_000
     record(db, clock, T, count=2, history=[point(1, 8)])
     assert db.band_history(db.get(ID)) == BandHistory()

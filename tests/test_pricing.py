@@ -370,8 +370,8 @@ def test_estimate_flea_fee_and_optional_net_price_deduction() -> None:
 
     fee_lv0 = estimate_flea_fee(10_000, 10_000, intel_center_level=0)
     fee_lv3 = estimate_flea_fee(10_000, 10_000, intel_center_level=3)
-    assert fee_lv0 == 600
-    assert fee_lv3 == 420
+    assert fee_lv0 == 1000
+    assert fee_lv3 == 700
 
     # 1) 默认 deduct_fee=False 维持毛价：跳蚤 10,000 > 商人 9,500 -> 市
     flea_g, best_g, src_g = compute_best_price(
@@ -379,17 +379,17 @@ def test_estimate_flea_fee_and_optional_net_price_deduction() -> None:
     )
     assert (flea_g, best_g, src_g) == (10_000, 10_000, PriceSource.FLEA)
 
-    # 2) 开启 deduct_fee=True（无情报中心 3 级）：展示净价 9,400，同时在详情保留回收价
+    # 2) 开启扣费：市场净额 9,000 < 商人 9,500，主价取商人，保留市场毛价
     flea_n0, best_n0, src_n0 = compute_best_price(
         10_000, 9_500, last_offer_count=20, base_price=10_000, deduct_fee=True, intel_center_level=0
     )
-    assert (flea_n0, best_n0, src_n0) == (10_000, 9_400, PriceSource.FLEA)
+    assert (flea_n0, best_n0, src_n0) == (10_000, 9_500, PriceSource.TRADER)
 
-    # 3) 情报中心 3 级减免 30% 手续费：净价 9,580 > 商人 9,500 -> 保持市并输出净价 9,580
+    # 3) 情报中心 3 级减免后市场净额 9,300，仍低于商人 9,500
     flea_n3, best_n3, src_n3 = compute_best_price(
         10_000, 9_500, last_offer_count=20, base_price=10_000, deduct_fee=True, intel_center_level=3
     )
-    assert (flea_n3, best_n3, src_n3) == (10_000, 9_580, PriceSource.FLEA)
+    assert (flea_n3, best_n3, src_n3) == (10_000, 9_500, PriceSource.TRADER)
 
 
 

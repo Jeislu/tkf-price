@@ -100,10 +100,17 @@ class DataConfig:
     icon_download_concurrency: int = 12
     request_timeout_sec: int = 25
     market_depth_enabled: bool = True
-    flea_deduct_fee: bool = False
+    flea_deduct_fee: bool = True
     intel_center_level: int = 0
+    hideout_management_level: int = 0
     fallback_usd_to_rub: float = 150.0
     fallback_eur_to_rub: float = 165.0
+
+    def __post_init__(self) -> None:
+        try:
+            self.hideout_management_level = max(0, min(50, int(self.hideout_management_level)))
+        except (TypeError, ValueError, OverflowError):
+            self.hideout_management_level = 0
 
     def resolved_data_dir(self, base_dir: Path | None = None) -> Path:
         p = Path(self.data_dir)
