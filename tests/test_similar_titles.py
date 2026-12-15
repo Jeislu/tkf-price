@@ -1,7 +1,7 @@
 """Ordinary key/title confirmation with real guards, CTC, fusion and icon matching.
 
-Only OCR, the snapshot detector and the clock are external substitutes. These
-tests do not load OCR models, use screenshots or require a network connection.
+One index test simulates floating-point drift after real template extraction.
+These tests do not load OCR models, use screenshots or require a network connection.
 """
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ from PIL import Image, ImageDraw
 from priced_catalog import save_priced_catalog
 
 from tkf_price.config import AppConfig
-from tkf_price.data.icon_index import IconIndexBuilder, VisualCandidate
+from tkf_price.data import icon_index
+from tkf_price.data.icon_index import IconIndex, IconIndexBuilder, VisualCandidate
 from tkf_price.data.price_db import PriceDatabase
 from tkf_price.data.pricing import build_overlay_tag
 from tkf_price.data.tarkov_api import SyncPayload
@@ -212,6 +213,57 @@ def _review(rig, count=1):
     rows = [replace(rig.current, cell=replace(rig.current.cell, x=64 * i)) for i in range(count)]
     rig.pipe._review_key_titles(rows, [(row.cell, rig.crop) for row in rows], rig.index, None, {})
     return rows
+
+
+@pytest.mark.parametrize("channel", ["gradient", "foreground"])
+def test_duplicate_key_icons_survive_float_roundoff_and_still_suppress_unconfirmed_price(tmp_path, monkeypatch, channel):
+    method = "_extract_template_from_rgba" if channel == "gradient" else "_extract_icon_fg_stats_pair"
+    extract = getattr(icon_index, method)
+    calls = 0
+
+    def with_roundoff(*args):
+        nonlocal calls
+        result = extract(*args)
+        calls += 1
+        if calls % 2 == 0:
+            values = result[3] if channel == "gradient" else result
+            values.flat[0] = np.nextafter(values.flat[0], np.float32(-1.0))
+        return result
+
+    monkeypatch.setattr(icon_index, method, with_roundoff)
+    rig = _rig(tmp_path, risk="letters")
+    rig.current = replace(rig.current, ocr_text="Xy", ocr_conf=.94, confidence=.82)
+    rig.ocr.read_short_name_from_box_with_probs.return_value = "", 0.0, None
+    for index in (rig.index, IconIndex.load(tmp_path / "index.npz")):
+        assert set(index.get_identical_icon_uids("room_a", 1, 1)) == {"room_a", "room_b"}
+        rig.index = rig.pipe.icon_index = index
+        result, = _review(rig)
+        assert result.item is None and result.matched_via == "price_ambiguous"
+        assert build_overlay_tag(result, rig.pipe.cfg.display) is None
+
+
+def test_template_reuse_distinguishes_pixels_shape_grid_and_later_rebuild(tmp_path):
+    key = _sprite(1, 1)
+    changed = key.copy()
+    changed.putpixel((32, 30), (20, 40, 210, 255))
+    reshaped = Image.frombytes("RGBA", (32, 128), key.tobytes())
+    sprites = {"first": key, "pixel": changed, "shape": reshaped, "wide": key, "last": key}
+    items = [replace(_key(uid, str(i)), width=2 if uid == "wide" else 1) for i, uid in enumerate(sprites)]
+    for uid, sprite in sprites.items():
+        sprite.save(tmp_path / f"{uid}.webp", format="WEBP", lossless=True)
+    path = tmp_path / "index.npz"
+    builder = IconIndexBuilder(icons_dir=tmp_path, index_path=path)
+    built, _ = builder.build_index(items)
+    for index in (built, IconIndex.load(path)):
+        assert set(index.get_identical_icon_uids("first", 1, 1)) == {"first", "last"}
+        for uid in ("pixel", "shape"):
+            assert index.get_identical_icon_uids(uid, 1, 1) == (uid,)
+        wide = index.buckets[(2, 1)]
+        assert wide.uids == ["wide"] and wide.a_l.shape == (1, wide.tw * wide.th)
+    changed.save(tmp_path / "last.webp", format="WEBP", lossless=True)
+    rebuilt, _ = builder.build_index(items)
+    assert rebuilt.get_identical_icon_uids("first", 1, 1) == ("first",)
+    assert set(rebuilt.get_identical_icon_uids("last", 1, 1)) == {"last", "pixel"}
 
 
 @pytest.mark.parametrize("risk", ["prefix", "twins"])

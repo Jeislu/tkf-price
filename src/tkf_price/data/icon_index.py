@@ -895,6 +895,7 @@ class IconIndexBuilder:
         """从本地 icons_dir 构建三通道向量化视觉索引 v2，并输出每个物品精确 (width, height)。"""
         grouped: dict[tuple[int, int], list[tuple]] = defaultdict(list)
         dims_map: dict[str, tuple[int, int]] = {}
+        templates: dict[tuple[int, int, tuple[int, ...], bytes], tuple] = {}
 
         # 标准可交易物品排前，且对完全同名的 0₽ 禁售克隆体（如 50+ 个"已密封的武器箱"）每组最多保留 1 个代表，
         # 彻底杜绝 0₽ 活动克隆体挤爆 Top-8 与 twin_uids[:40] 导致真实 300万 武器箱被淹没！
@@ -933,14 +934,18 @@ class IconIndexBuilder:
                     continue
                 seen_zero_clones.add(clone_key)
 
-            tw, th = normalized_size_for_grid(cols, rows)
-            a_l, p_l, w_ab, a_g, p_g, ab_n2, raw_l, raw_ab, raw_g = _extract_template_from_rgba(
-                rgba, tw, th
-            )
-            fg_st_pair = _extract_icon_fg_stats_pair(rgba)
-            grouped[(cols, rows)].append(
-                (it.uid, a_l, p_l, w_ab, ab_n2, a_g, p_g, raw_l, raw_ab, raw_g, fg_st_pair)
-            )
+            # 同图异价的物品必须有逐字节一致的特征，避免重复浮点计算的末位差异拆散同图分组。
+            key = (cols, rows, rgba.shape, hashlib.sha256(rgba).digest())
+            template = templates.get(key)
+            if template is None:
+                tw, th = normalized_size_for_grid(cols, rows)
+                a_l, p_l, w_ab, a_g, p_g, ab_n2, raw_l, raw_ab, raw_g = _extract_template_from_rgba(
+                    rgba, tw, th
+                )
+                fg_st_pair = _extract_icon_fg_stats_pair(rgba)
+                template = (a_l, p_l, w_ab, ab_n2, a_g, p_g, raw_l, raw_ab, raw_g, fg_st_pair)
+                templates[key] = template
+            grouped[(cols, rows)].append((it.uid, *template))
 
         if not grouped:
             logger.warning("没有有效图标，保留已有索引")
