@@ -15,7 +15,6 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from time import monotonic
 
 from tkf_price.overlay.tactical_maps import TacticalMapSpec, get_tactical_map_by_log_name
 
@@ -156,13 +155,13 @@ def _find_latest_application_log(logs_root: Path) -> Path | None:
     best_path: Path | None = None
     best_order: tuple[int, int, int, int, str] | None = None
     try:
-        subdirs: list[tuple[int, Path]] = []
+        subdirs: list[tuple[int, str]] = []
         for entry in os.scandir(logs_root):
             try:
                 if entry.is_dir():
                     stamp = _LOG_TIMESTAMP_PATTERN.search(entry.name)
                     order = int("".join(stamp.groups())) if stamp else int(datetime.fromtimestamp(entry.stat().st_mtime).strftime("%Y%m%d%H%M%S"))
-                    subdirs.append((order, Path(entry.path)))
+                    subdirs.append((order, entry.path))
                 elif _is_application_log(entry):
                     path = Path(entry.path)
                     order = _application_log_order(path)
@@ -209,8 +208,6 @@ class EftLogMapWatcher:
         self._raid_map_key = ""
         self._last_map: TacticalMapSpec | None = None
         self._pending_event: RaidMapEvent | None = None
-        self._directory_signature: tuple[int, frozenset[str]] | None = None
-        self._next_discovery = 0.0
         self._aux_directory: Path | None = None
         self._aux_tails: dict[Path, tuple[tuple[int, int], int, bytes]] = {}
         self._ignore_live_until = 0
@@ -260,8 +257,6 @@ class EftLogMapWatcher:
             self._primed = False
             self._caught_up = True
             self._last_map = None
-            self._directory_signature = None
-            self._next_discovery = 0.0
             self._aux_directory = None
             self._aux_tails.clear()
             self._ignore_live_until = 0
@@ -274,25 +269,6 @@ class EftLogMapWatcher:
             return self._logs_root
         self._logs_root = discover_eft_logs_dir(self._custom_logs_dir)
         return self._logs_root
-
-    def _latest_log(self, root: Path) -> Path | None:
-        # 短时间内轮转时，目录时间可能不变。每次只核对当前目录的日志名，
-        # 目录变动或兜底时间到达时再搜索其他会话，避免沿用旧卷的局内状态。
-        directory = self._current_file.parent if self._current_file is not None else root
-        try:
-            with os.scandir(directory) as entries:
-                names = frozenset(entry.name for entry in entries if _is_application_log(entry))
-        except FileNotFoundError:
-            self._directory_signature = None
-            return _find_latest_application_log(root)
-        signature = root.stat().st_mtime_ns, names
-        now = monotonic()
-        if self._current_file is None or signature != self._directory_signature or now >= self._next_discovery:
-            latest = _find_latest_application_log(root)
-            self._directory_signature = signature
-            self._next_discovery = now + 5.0
-            return latest
-        return self._current_file
 
     def _prime_aux(self, directory: Path, *, historical: bool) -> None:
         self._aux_directory = directory
@@ -349,7 +325,7 @@ class EftLogMapWatcher:
         if root is None:
             return None
         try:
-            latest = self._latest_log(root)
+            latest = _find_latest_application_log(root)
         except OSError:
             self._end_raid()
             return None
@@ -464,7 +440,9 @@ class EftLogMapWatcher:
             self._end_raid()
             return None
         try:
-            latest = self._latest_log(root)
+            # 同一时间刻度内轮转或向预建目录写入时，根目录时间可能不变。
+            # 每轮重新选出最新日志，内容仍按上次的字节偏移增量读取。
+            latest = _find_latest_application_log(root)
         except OSError:
             self._end_raid()
             return None

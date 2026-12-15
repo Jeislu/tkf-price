@@ -465,10 +465,7 @@ def test_unidentified_root_rotation_does_not_preserve_live_or_replay_prefix(tmp_
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_rotation_when_directory_timestamps_are_unchanged(tmp_path, monkeypatch, nested):
-    from tkf_price.overlay import eft_log_watcher
-
-    monkeypatch.setattr(eft_log_watcher, "monotonic", lambda: 100.0)
+def test_rotation_when_directory_timestamps_are_unchanged(tmp_path, nested):
     folder = tmp_path / "log_2026.12.14_11-00-00" if nested else tmp_path
     folder.mkdir(exist_ok=True)
     first = folder / "application_000.log"

@@ -190,6 +190,28 @@ def test_new_log_file_starts_a_new_raid_even_on_the_same_map(tmp_path: Path) -> 
     assert watcher.poll() is None
 
 
+@pytest.mark.parametrize("precreated", [False, True])
+def test_new_session_with_unchanged_root_timestamp(tmp_path: Path, precreated: bool) -> None:
+    first = _log(tmp_path)
+    session = "log_2026.12.14_12-00-00"
+    if precreated:
+        (tmp_path / session).mkdir()
+    watcher = EftLogMapWatcher(str(tmp_path))
+    watcher.poll()
+    start = "info|Location: bigmap\napplication|GameStarted\n"
+    _append(first, start)
+    assert watcher.poll() and watcher.live_raid and watcher.raid_serial == 1
+    before = tmp_path.stat()
+    newer = _log(tmp_path, start, session=session)
+    os.utime(tmp_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert tmp_path.stat().st_mtime_ns == before.st_mtime_ns
+    event = watcher.poll()
+    assert event and event.spec.key == "customs" and watcher.raid_serial == 2 and watcher.live_raid
+    assert watcher.poll() is None
+    _append(newer, "application|GameStopped\n")
+    assert watcher.poll() is None and not watcher.live_raid and not watcher.in_raid
+
+
 def test_old_touched_sessions_and_rotation_files_do_not_replay(tmp_path: Path) -> None:
     old = _log(tmp_path, "info|Location: Woods\n", session="log_2026.12.13_11-00-00")
     current = _log(tmp_path, "info|Location: bigmap\n")
