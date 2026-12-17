@@ -348,6 +348,8 @@ def build_overlay_tag(
     )
     if is_weapon_base_estimate:
         price_text = f">{price_text}"
+    elif result.variant_uncertain and total_price > 0:
+        price_text = f"≈{price_text}"
 
     if result.is_low_confidence and display_cfg.show_low_confidence_hint:
         price_text = f"?{price_text}"
@@ -374,7 +376,7 @@ def build_overlay_tag(
         fee_deducted=item.fee_deducted,
         is_low_confidence=result.is_low_confidence,
         confidence=result.confidence,
-        item_name=item.name,
+        item_name=f"{item.short_name}（款式待核）" if result.variant_uncertain else item.name,
         matched_via=result.matched_via,
         stack_count=qty,
         unit_price=unit_price,
@@ -585,7 +587,7 @@ def build_scan_history_entry(
 def format_scan_history_clipboard(entry: ScanHistoryEntry, *, top_n: int = 12) -> str:
     """将单次扫描快照格式化为简洁中文清单，便于一键复制分享到群聊。"""
     avg_slot = int(round(entry.total_price / float(max(1, entry.total_slots))))
-    kind = "单品估值" if entry.detail_only else "单次扫描 · 估价总计"
+    kind = "单品估值" if entry.detail_only else "单次扫描 · 全屏估值"
     header = (
         f"[tkf-price PvE] {entry.timestamp} · {entry.scope} {kind} {format_price_zh(entry.total_price) or '暂无报价'}"
         f"（{entry.item_count}件 / {entry.total_slots}格 · 均{format_price_zh(avg_slot)}/格）"
@@ -676,9 +678,9 @@ def compute_region_summaries(
         tier = classify_tier(avg_slot if display_cfg.tier_by_per_slot else total, display_cfg.tiers)
         total_txt = format_price_zh(total)
         if is_per_slot:
-            label = f"总计 {total_txt} · {cnt}件 · 均{format_price_zh(avg_slot)}/格"
+            label = f"小计 {total_txt} · {cnt}件 · 均{format_price_zh(avg_slot)}/格"
         else:
-            label = f"总计 {total_txt} · {cnt}件"
+            label = f"小计 {total_txt} · {cnt}件"
         summaries.append(
             RegionValueSummary(
                 x=rx,

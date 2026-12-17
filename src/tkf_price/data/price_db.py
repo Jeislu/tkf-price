@@ -1117,6 +1117,24 @@ class PriceDatabase:
         is_flea_allowed = 0 if "noFlea" in item.tags else 1
         return (has_price, is_flea_allowed, item.best_price)
 
+    def default_weapon_preset(self, weapon: ItemRecord) -> ItemRecord | None:
+        """按目录全名精确关联默认整枪。简称可能跨口径重名，模糊匹配也可能串型号。"""
+        if "gun" not in weapon.tags:
+            return None
+        snap = self._snap
+        for name, suffix in ((weapon.name, "默认"), (weapon.en_name, "Default")):
+            if not name:
+                continue
+            key = normalize_text(f"{name} {suffix}")
+            presets = [
+                snap.by_uid[uid]
+                for uid in snap.norm_name_to_uids.get(key, ())
+                if "preset" in snap.by_uid[uid].tags
+            ]
+            if len(presets) == 1:
+                return presets[0]
+        return None
+
     def match_full_name(
         self,
         ocr_text: str,

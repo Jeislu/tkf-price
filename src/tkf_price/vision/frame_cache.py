@@ -2,12 +2,57 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
+from hashlib import blake2b
 
 import cv2
 import numpy as np
 
 from tkf_price.models import GridCellBox, RecognitionResult
+
+_OcrRead = tuple[str, float, np.ndarray | None]
+
+
+class LiveOcrCache:
+    """连续模式仅复用完全相同输入的 OCR 原始读数。限额包含 CTC 矩阵，不保存截图或价格。"""
+
+    def __init__(self, max_bytes: int = 96 * 1024 * 1024) -> None:
+        self._limit = max_bytes
+        self._size = 0
+        self._reads: OrderedDict[bytes, tuple[_OcrRead, int]] = OrderedDict()
+
+    @staticmethod
+    def key(image: np.ndarray, *params: int) -> bytes:
+        digest = blake2b(digest_size=16)
+        digest.update(str((image.shape, image.dtype.str, params)).encode())
+        digest.update(np.ascontiguousarray(image))
+        return digest.digest()
+
+    def get(self, key: bytes) -> _OcrRead | None:
+        if key not in self._reads:
+            return None
+        self._reads.move_to_end(key)
+        return self._reads[key][0]
+
+    def store(self, key: bytes, read: _OcrRead) -> None:
+        text, conf, probs = read
+        size = 512 + len(text) * 4 + (probs.nbytes if probs is not None else 0)
+        if size > self._limit or key in self._reads:
+            return
+        while self._size + size > self._limit:
+            _, (_, evicted) = self._reads.popitem(last=False)
+            self._size -= evicted
+        if probs is not None:
+            # 不保留推理批次的底层大数组。
+            probs = probs.copy()
+            probs.setflags(write=False)
+        self._reads[key] = ((text, conf, probs), size)
+        self._size += size
+
+    def clear(self) -> None:
+        self._reads.clear()
+        self._size = 0
 
 
 def compute_crop_fingerprint(bgr_crop: np.ndarray) -> np.ndarray:
@@ -87,6 +132,7 @@ class CellFrameCache:
         self.diff_threshold = diff_threshold
         self.ttl_frames = ttl_frames
         self._entries: dict[tuple[int, int, int, int], _CacheEntry] = {}
+        self.ocr_reads = LiveOcrCache()
         self._frame_seq = 0
 
     @staticmethod
@@ -121,8 +167,14 @@ class CellFrameCache:
         self._frame_seq += 1
         return self._frame_seq
 
-    def clear(self) -> None:
-        self._entries.clear()
+    def clear(self, *, keep_stability: bool = False) -> None:
+        if not keep_stability:
+            self._entries.clear()
+            self.ocr_reads.clear()
+            return
+        for entry in self._entries.values():
+            entry.result = None
+            entry.pending_visual = None
 
     @staticmethod
     def _cached_result(result: RecognitionResult, cell: GridCellBox) -> RecognitionResult:

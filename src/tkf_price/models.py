@@ -118,6 +118,7 @@ class RecognitionResult:
     ocr_conf: float = 0.0
     override_price: int = 0  # >0 时覆盖单品价（用于武器检视窗完整改配总价）
     detail_text: str = ""  # 可选紧凑明细副标题（如 "含12配件: TANGO6T 3.3万 · SLX68 2.3万"）
+    variant_uncertain: bool = False
 
 
 @dataclass(slots=True)

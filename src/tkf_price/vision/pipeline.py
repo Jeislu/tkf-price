@@ -33,7 +33,7 @@ from tkf_price.models import (
     RegionValueSummary,
 )
 from tkf_price.vision.ctc_scorer import CtcScoreResult, HybridCtcScorer
-from tkf_price.vision.frame_cache import CellFrameCache
+from tkf_price.vision.frame_cache import CellFrameCache, LiveOcrCache
 from tkf_price.vision.fusion_matcher import FusionMatcher
 from tkf_price.vision.grid_detector import (
     GridDetectionOutput,
@@ -375,7 +375,8 @@ class HybridVisionPipeline:
         if token is None:
             return None
         if self._cache_pricing_token is not token:
-            self.cache.clear()
+            # 改价使识别和拒识结论失效，但没有改变画面。保留指纹，下一帧仍需逐格核对。
+            self.cache.clear(keep_stability=True)
             self._last_frame_thumb = None
             self._last_grid_out = None
             self._last_output = None
@@ -794,6 +795,7 @@ class HybridVisionPipeline:
                     visual_cands=visual_cands,
                     allow_ocr=allow_ocr,
                     allow_det_ocr=allow_det,
+                    live_reads=self.cache.ocr_reads,
                     q_embs=qemb,
                     icon_index=icon_index,
                     deep_index=deep_index,
@@ -2893,6 +2895,7 @@ class HybridVisionPipeline:
         icon_index: IconIndex | None = None,
         deep_index: DeepVisualIndex | None = None,
         allow_inv_ocr: bool = True,
+        live_reads: LiveOcrCache | None = None,
     ) -> tuple[RecognitionResult, bool, bool, bool]:
         """三路融合决策（DINOv2 + 像素 ZNCC + 双语 DBNet OCR），返回 (result, did_ocr, did_det, defer_cache)。"""
         vcfg = self.cfg.vision
@@ -2922,10 +2925,16 @@ class HybridVisionPipeline:
         did_det = False
         cell_key = (cell.x, cell.y, cell.w, cell.h)
         cached_direct = self._active_direct_sn_ocr_cache.get(cell_key)
+        sn_box = self._active_sn_box_map.get(cell_key)
+        direct_key = None
+        if live_reads is not None and sn_box is not None and self._active_frame is not None:
+            tight = OcrEngine._crop_direct_shortname_tight(self._active_frame, sn_box, cell_box=cell_key)
+            if tight is not None:
+                direct_key = live_reads.key(tight, int(allow_inv_ocr))
+                cached_direct = live_reads.get(direct_key)
         if (allow_ocr or cached_direct is not None) and self.ocr.enabled:
             if hasattr(self.ocr, "pop_last_rec_probs"):
                 self.ocr.pop_last_rec_probs()
-            sn_box = self._active_sn_box_map.get(cell_key)
             used_direct_box = False
             if cached_direct is not None:
                 ocr_text, ocr_conf, rec_probs = cached_direct
@@ -2950,6 +2959,8 @@ class HybridVisionPipeline:
                         allow_inv_pass=allow_inv_ocr,
                     )
                 used_direct_box = bool(ocr_text and ocr_conf >= 0.50)
+                if used_direct_box and live_reads is not None and direct_key is not None:
+                    live_reads.store(direct_key, (ocr_text, ocr_conf, rec_probs))
             if (not used_direct_box) and allow_ocr:
                 try:
                     fb_text, fb_conf = self.ocr.read_short_name(
@@ -2972,7 +2983,7 @@ class HybridVisionPipeline:
                     ocr_text, ocr_conf, rec_probs = fb_text, fb_conf, fb_probs
             self._last_cell_rec_probs = rec_probs
             self._last_cell_used_direct_sn = used_direct_box
-            did_ocr = True
+            did_ocr = live_reads is None or cached_direct is None
             fused: RecognitionResult | None = None
             if ocr_text:
                 fused = self._fuse_visual_and_shortname(
@@ -2998,7 +3009,7 @@ class HybridVisionPipeline:
                     and (fused.item.best_price > 0 or "安全箱" in fused.item.name)
                 )
                 if is_valid_fast_hit:
-                    return fused, True, False, False
+                    return fused, did_ocr, False, False
 
             # 快速 rec-only 未达稳健直通标准 -> 按帧内 DBNet 预算升级精读（超预算则延后到下一静态帧，防卡顿！）
             top1_item_pre = self.db.get(top1.uid) if top1 is not None else None
@@ -3008,7 +3019,9 @@ class HybridVisionPipeline:
                 and self._is_dogtag_item(top1_item_pre)
             )
             if (not skip_det_for_dogtag) and hasattr(self.ocr, "read_short_name_precise"):
-                if not allow_det_ocr:
+                precise_key = live_reads.key(bgr_crop, cell.cols, cell.rows) if live_reads is not None else None
+                precise = live_reads.get(precise_key) if live_reads is not None and precise_key is not None else None
+                if not allow_det_ocr and precise is None:
                     # 已有低风险快速命中或明确拦截先保留，未锁死的延迟到下一帧再跑 DBNet 精读
                     provisional = (
                         fused
@@ -3030,12 +3043,17 @@ class HybridVisionPipeline:
                         )
                     )
                     provisional.ocr_conf = ocr_conf
-                    return provisional, True, False, True
+                    return provisional, did_ocr, False, True
 
-                det_text, det_conf = self.ocr.read_short_name_precise(
-                    bgr_crop, cols=cell.cols, rows=cell.rows
-                )
-                did_det = True
+                if precise is None:
+                    det_text, det_conf = self.ocr.read_short_name_precise(
+                        bgr_crop, cols=cell.cols, rows=cell.rows
+                    )
+                    did_det = True
+                    if live_reads is not None and precise_key is not None:
+                        live_reads.store(precise_key, (det_text, det_conf, None))
+                else:
+                    det_text, det_conf, _ = precise
                 if det_text and det_text != ocr_text:
                     has_v_twin_s2 = bool(visual_cands and visual_cands[0].has_visual_twin)
                     allow_reject_ovr = (
@@ -3103,7 +3121,7 @@ class HybridVisionPipeline:
                         ocr_text, ocr_conf = enh_text, enh_conf
 
             if fused is not None:
-                return fused, True, did_det, False
+                return fused, did_ocr, did_det, False
         elif not allow_ocr and self.ocr.enabled:
             # 本帧 OCR 预算已满：仅对非视觉孪生且非高价误报风险物品先给初估，留待下一帧渐进补跑 OCR
             cand_item = (
@@ -4757,6 +4775,7 @@ class HybridVisionPipeline:
                 confidence=decision.confidence,
                 is_low_confidence=decision.is_low_confidence,
                 matched_via=decision.matched_via,
+                variant_uncertain=decision.variant_uncertain,
                 ocr_text=ocr_text,
                 ocr_conf=ocr_conf,
                 stack_count=(
@@ -4794,18 +4813,8 @@ class HybridVisionPipeline:
             return item
         if cell.cols * cell.rows <= max(1, item.width * item.height):
             return item
-        for query_str in (f"{item.short_name} 默认",):
-            preset_hits = self.db.match_short_name(
-                query_str, candidate_uids=None, limit=3, min_score=96.0
-            )
-            for cand, _ in preset_hits:
-                if "preset" in cand.tags and cand.best_price > item.best_price:
-                    return cand
-        full_hits = self.db.match_full_name(f"{item.name} 默认", limit=3, min_score=92.0)
-        for cand, _ in full_hits:
-            if "preset" in cand.tags and cand.best_price > item.best_price:
-                return cand
-        return item
+        preset = self.db.default_weapon_preset(item)
+        return preset if preset is not None and preset.best_price > item.best_price else item
 
     def _maybe_refine_on_hover(
         self,

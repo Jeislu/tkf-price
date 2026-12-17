@@ -175,6 +175,7 @@ class FusionDecision:
     decision_features: tuple[float, ...] = ()
     top1_rank_score: float = 0.0
     runner_up_rank_score: float = 0.0
+    variant_uncertain: bool = False
 
 
 def _is_same_item_variant(a: ItemRecord, b: ItemRecord) -> bool:
@@ -719,6 +720,7 @@ class FusionMatcher:
             )
 
         close_rivals: list[ScoredCandidate] = []
+        variant_uncertain = False
         for cand in scored_cands[1:]:
             if cand.item.best_price <= 0 or best_item.best_price <= 0:
                 continue
@@ -728,6 +730,12 @@ class FusionMatcher:
                 continue
             if (top1.rank_score - cand.rank_score) >= 0.028:
                 continue
+            # 穿戴槽只有简称，外观变体排名接近时不把款式当成已确认的全名。
+            if (
+                "wearable" in best_item.tags and "wearable" in cand.item.tags
+                and best_norm_sn and normalize_text(cand.item.short_name) == best_norm_sn
+            ):
+                variant_uncertain = True
             if _pair_vis_gap(cand) >= 0.030:
                 continue
             c_lab = lab_res_map.get(cand.item.uid)
@@ -890,6 +898,7 @@ class FusionMatcher:
             is_low_confidence=force_low_conf or (calibrated_conf < self.vision_cfg.fused_confidence),
             matched_via="icon+ocr",
             price_consistent_safe=price_consistent_safe,
+            variant_uncertain=variant_uncertain,
             decision_features=dec_feats,
             top1_rank_score=top1.rank_score,
             runner_up_rank_score=runner_up.rank_score if runner_up else 0.0,

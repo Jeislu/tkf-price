@@ -290,12 +290,16 @@ class WeaponInspector:
                     continue
                 # 若已与经典红 [X] 检测出的同一检视窗高度重叠，校验经典框宽与置信度后再融合（防止过宽伪经典框覆盖紧凑 YOLO 框！）
                 matched_idx = -1
+                best_title_distance = float("inf")
                 for idx, cw in enumerate(merged):
                     inter = _inter_area(yb.x, yb.y, yb.w, yb.h, cw.x, cw.y, cw.w, cw.h)
                     min_a = max(1, min(yb.w * yb.h, cw.w * cw.h))
                     if inter / min_a >= 0.45:
-                        matched_idx = idx
-                        break
+                        # 容器和前景检视窗可能完全嵌套，靠标题栏右上角的关闭按钮区分。
+                        distance = abs(yb.y - cw.y) + abs((yb.x + yb.w) - (cw.x + cw.w))
+                        if distance < best_title_distance:
+                            matched_idx = idx
+                            best_title_distance = distance
                 if matched_idx >= 0:
                     cw = merged[matched_idx]
                     if cw.w > int(round(yb.w * 1.22)) or cw.conf < 0.50:
@@ -386,8 +390,8 @@ class WeaponInspector:
                 if self._has_dark_3d_preview(gray, cand, cpx):
                     merged.append(cand)
 
-        # 按从左到右排序，并剔除严重重叠的重复框
-        merged.sort(key=lambda w: (w.x, w.y))
+        # 先保留检测器与标题栏共同确认的窗口，避免左上方的背景容器挤掉前景窗口。
+        merged.sort(key=lambda w: (w.source != "fused", w.x, w.y))
         deduped: list[DetectedInspectWindow] = []
         for win in merged:
             if any(
@@ -398,7 +402,7 @@ class WeaponInspector:
             ):
                 continue
             deduped.append(win)
-        return deduped
+        return sorted(deduped, key=lambda w: (w.x, w.y))
 
     def _detect_classical_inspect_windows(
         self,
@@ -885,13 +889,10 @@ class WeaponInspector:
     def _weapon_base_floor(self, base_weapon: ItemRecord) -> int:
         """获取武器底价下限（对 noFlea 裸枪如 SPEAR 6.8，结合其标准“默认”预设保底）。"""
         floor_price = int(base_weapon.best_price)
-        if "noFlea" in base_weapon.tags and base_weapon.short_name:
-            for cand, sc in self.db.match_short_name(
-                f"{base_weapon.short_name} 默认", candidate_uids=None, limit=3, min_score=95.0
-            ):
-                if sc >= 95.0 and "preset" in cand.tags and cand.best_price > floor_price:
-                    floor_price = int(cand.best_price)
-                    break
+        if "noFlea" in base_weapon.tags:
+            preset = self.db.default_weapon_preset(base_weapon)
+            if preset is not None:
+                floor_price = max(floor_price, int(preset.best_price))
         return floor_price
 
     @staticmethod

@@ -8,6 +8,7 @@ import importlib.util
 import random
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -329,6 +330,15 @@ def test_fusion_matcher_calibration_probes_and_all_three_rejection_modes(tmp_pat
         ctc_res=None, dim_uids=["ba", "bb"], raw_stripped="RVG", ocr_conf=0.96, exact_tie_count=2,
     )
     assert dec_a is not None and dec_a.price_consistent_safe is True and dec_a.matched_via == "icon+ocr"
+    assert not dec_a.variant_uncertain
+    wearables = [replace(c, item=replace(c.item, tags=["wearable"])) for c in scored_a]
+    gear = matcher.evaluate_price_aware_decision(
+        cell=cell, scored_cands=wearables, matches=[(c.item, 100.0) for c in wearables], visual_cands=[],
+        visual_score_map={"ba": 0.84, "bb": 0.835}, det_vis_map={}, abs_col_map={}, lab_res_map={},
+        promoted_prefix_uids=set(), ctc_res=None, dim_uids=["ba", "bb"], raw_stripped="RVG",
+        ocr_conf=0.96, exact_tie_count=2,
+    )
+    assert gear is not None and gear.variant_uncertain and gear.item is not None
 
     # 2) 精确验证 ambiguous_twin（同简称视觉不可分，9× 价差）
     matches_t = [(twin_hi, 100.0), (twin_lo, 100.0)]

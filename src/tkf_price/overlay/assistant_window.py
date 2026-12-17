@@ -1813,10 +1813,12 @@ class BattleAssistantWindow(QWidget):
             return
         entry = self._visible_history[row]
         avg_slot = int(round(entry.total_price / float(max(1, entry.total_slots))))
-        reg_txt = " | ".join(entry.region_labels) or ("单品估值" if entry.detail_only else "全屏合计")
+        kind = "单品估值" if entry.detail_only else "全屏估值"
+        regions = " | ".join(entry.region_labels)
+        reg_txt = f"\n分区（从左到右） {regions}" if regions else ""
         self._hist_regions_lbl.setText(
             f"{entry.timestamp} ({entry.elapsed_ms / 1000.0:.2f}s) · "
-            f"估计 {format_price_zh(entry.total_price) or '待核'} · 均 {format_price_zh(avg_slot) or '—'}/格\n{reg_txt}"
+            f"{kind} {format_price_zh(entry.total_price) or '待核'} · 均 {format_price_zh(avg_slot) or '—'}/格{reg_txt}"
         )
         for it in entry.items:
             flags = "".join(

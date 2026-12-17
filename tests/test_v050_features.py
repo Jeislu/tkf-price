@@ -144,7 +144,7 @@ def test_compute_region_summaries_nested_and_filtering() -> None:
     assert by_x[1100].total_price == 300_000
     assert by_x[1100].item_count == 2
     assert by_x[1100].total_slots == 3
-    assert by_x[1100].label == "总计 30万 · 2件"
+    assert by_x[1100].label == "小计 30万 · 2件"
     assert by_x[1000].total_price == 600_000
     assert by_x[1000].item_count == 2
     assert by_x[1000].tier == ValueTier.RED

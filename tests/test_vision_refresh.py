@@ -23,9 +23,11 @@ from tkf_price.main import refresh_frame_prices
 from tkf_price.models import GridCellBox, ItemRecord, PriceSource, RecognitionResult
 from tkf_price.vision import pipeline as pipeline_module
 from tkf_price.vision.ctc_scorer import HybridCtcScorer
-from tkf_price.vision.frame_cache import CellFrameCache
+from tkf_price.vision.frame_cache import CellFrameCache, LiveOcrCache
 from tkf_price.vision.grid_detector import GridDetectionOutput
 from tkf_price.vision.pipeline import FrameOutput, HybridVisionPipeline
+from tkf_price.vision.weapon_inspector import DetectedInspectWindow
+from tkf_price.vision.yolo_detector import YoloBox
 
 A, B, C = "a" * 24, "b" * 24, "c" * 24
 VOCAB = ["blank", "甲", "乙", "丙", "丁"]
@@ -353,6 +355,106 @@ def test_live_cache_preserves_equal_amount_quotes_and_recomputes_for_every_real_
     assert matching.call_count == 4
     assert first.tags[0].price == history.items[0].price == history.total_price == 10_000
     assert first.results[0].item.best_price == 10_000
+
+
+def test_quote_updates_recheck_stable_cells_without_an_empty_frame(tmp_path, monkeypatch):
+    pipe = _pipe(tmp_path)
+    pipe.cache = CellFrameCache(stable_frames_required=2)
+    cell = GridCellBox(0, 0, 64, 64, 1, 1)
+    frame = np.random.default_rng(5).integers(20, 230, size=(64, 64, 3), dtype=np.uint8)
+    matching = Mock(return_value=[[VisualCandidate(A, 0.99, 0.99, 0.99, False, False, [])]])
+    monkeypatch.setattr(pipe.icon_index, "match_batch", matching)
+    monkeypatch.setattr(pipe.grid_detector, "detect", Mock(return_value=GridDetectionOutput(63.0, [], [cell])))
+    assert not pipe.process_frame(frame).tags
+    assert pipe.process_frame(frame).tags[0].price == 10_000
+    for amount in (17_000, 18_000, 24_000):
+        _quote(pipe.db, A, amount)
+        assert pipe.process_frame(frame).tags[0].price == amount
+    assert matching.call_count == 4
+    _quote(pipe.db, A, 25_000)
+    assert not pipe.process_frame(np.full_like(frame, 20)).tags
+
+
+def test_live_ocr_reuses_only_identical_pixels_and_reruns_fusion(tmp_path, monkeypatch):
+    pipe = _pipe(tmp_path)
+    frame = np.full((64, 64, 3), 20, dtype=np.uint8)
+    frame[4:16, 38:54] = 220
+    cell = GridCellBox(0, 0, 64, 64, 1, 1)
+    pipe._active_frame = frame
+    pipe._active_sn_box_map = {(0, 0, 64, 64): (35, 3, 20, 14)}
+    pipe.ocr.read_short_name_from_box_with_probs = Mock(return_value=("甲", 0.7, np.eye(2)))
+    pipe.ocr.read_short_name_precise = Mock(return_value=("乙", 0.99))
+
+    def fuse(**kwargs):
+        if kwargs["ocr_text"] == "甲":
+            return None
+        return RecognitionResult(cell, pipe.db.get(B), 0.99, False, "icon+ocr")
+
+    monkeypatch.setattr(pipe, "_fuse_visual_and_shortname", fuse)
+
+    def run(allow):
+        return pipe._finalize_cell_recognition(
+            cell, frame, [], allow_ocr=allow, allow_det_ocr=allow, live_reads=pipe.cache.ocr_reads,
+        )
+
+    first, *flags = run(True)
+    assert flags == [True, True, False] and first.item.best_price == 12_000
+    _quote(pipe.db, B, 45_000)
+    pipe._refresh_price_dependent_caches()
+    second, *flags = run(False)
+    assert flags == [False, False, False] and second.item.best_price == 45_000
+    assert pipe.ocr.read_short_name_from_box_with_probs.call_count == 1
+    assert pipe.ocr.read_short_name_precise.call_count == 1
+    frame[10, 40] = 0
+    assert run(False)[-1]  # 字形变化时按本帧预算重新排队。
+    frame[10, 40] = 220
+    pipe.cache.clear()
+    assert run(False)[-1]
+
+
+def test_live_ocr_cache_bounds_matrix_storage_and_owns_the_read():
+    cache = LiveOcrCache(max_bytes=1024)
+    probs = np.eye(3)
+    cache.store(b"a", ("甲", 0.9, probs))
+    probs.fill(0)
+    assert np.array_equal(cache.get(b"a")[2], np.eye(3))
+    cache.store(b"b", ("乙", 0.9, probs))
+    assert cache.get(b"a") is None
+    cache.store(b"large", ("丙", 0.9, np.eye(50)))
+    assert cache.get(b"large") is None and cache.get(b"b") is not None
+
+
+def test_preset_requires_exact_model_and_caliber_in_both_views(tmp_path):
+    pipe = _pipe(tmp_path)
+    gun = ItemRecord(A, "示例厂 Z10A1 5.56x45 突击步枪", "Z10A1", tags=["gun", "noFlea"], trader_price_rub=8000)
+    other = ItemRecord(B, "示例厂 Z10A2 5.56x45 突击步枪 默认", "Z10A2 默认", tags=["preset"], trader_price_rub=50_000)
+    shared = ItemRecord(C, "示例厂 Z10A1 7.62x51 突击步枪 默认", "Z10A1 默认", tags=["preset"], trader_price_rub=40_000)
+    correct = replace(shared, uid="d" * 24, name=gun.name + " 默认", trader_price_rub=30_000)
+    cell = GridCellBox(0, 0, 315, 126, 5, 2)
+    for items, expected, price in (
+        ([gun, other, shared], A, 8_000),
+        ([gun, other, shared, correct], correct.uid, 30_000),
+        ([gun, correct, replace(correct, uid=B)], A, 8_000),
+    ):
+        pipe.db.save_sync_payload(SyncPayload(items, "offline", 1, 1, datetime.now(UTC).isoformat()))
+        base = pipe.db.get(A)
+        assert pipe._prefer_weapon_preset(base, cell).uid == expected
+        assert pipe.weapon_inspector._weapon_base_floor(base) == price
+        assert pipe._prefer_weapon_preset(base, GridCellBox(0, 0, 63, 63, 1, 1)) is base
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_nested_inspect_matches_foreground_title_not_outer_container(tmp_path, monkeypatch, reverse):
+    inspector = _pipe(tmp_path).weapon_inspector
+    outer = DetectedInspectWindow(105, 50, 830, 900, 24, "classical", 0.95)
+    inner = DetectedInspectWindow(108, 95, 790, 820, 24, "classical", 0.85)
+    windows = [inner, outer] if reverse else [outer, inner]
+    monkeypatch.setattr(inspector, "_detect_classical_inspect_windows", Mock(return_value=windows))
+    found = inspector.detect_inspect_windows(
+        np.zeros((1080, 1920, 3), dtype=np.uint8), 63, [YoloBox(104, 92, 796, 820, 0.87, 2)]
+    )
+    assert len(found) == 1 and found[0].source == "fused"
+    assert (found[0].x, found[0].y, found[0].w) == (inner.x, inner.y, inner.w)
 
 
 @pytest.mark.parametrize("entrypoint", ["process_frame", "scan_snapshot_high_precision"])
