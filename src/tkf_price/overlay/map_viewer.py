@@ -1386,7 +1386,7 @@ class MapViewerWindow(QWidget):
         self._mode_local_btn.setProperty("seg", True)
         self._mode_local_btn.setFixedHeight(28)
         self._mode_local_btn.setCheckable(True)
-        self._mode_local_btn.setToolTip("切换到项目内置 44 张 takefu.cn 3D 写实图与全物资标注图")
+        self._mode_local_btn.setToolTip("查看自己添加的本地图片，可在面板中更换目录")
         self._mode_local_btn.clicked.connect(lambda: self.set_view_mode("local"))
         seg_lay.addWidget(self._mode_local_btn)
         tb.addWidget(seg_box)
@@ -1640,9 +1640,12 @@ class MapViewerWindow(QWidget):
         lp_lay.setContentsMargins(10, 9, 10, 10)
         lp_lay.setSpacing(7)
 
-        ver_hdr = QLabel("3D / 全物资中文图版本 (takefu.cn)", self._local_panel)
+        ver_hdr = QLabel("本地图片", self._local_panel)
         ver_hdr.setObjectName("SectionTitle")
         lp_lay.addWidget(ver_hdr)
+        source_link = QLabel('<a href="https://takefu.cn/html/sy/">在塔科夫百科查找地图</a>', self._local_panel)
+        source_link.setOpenExternalLinks(True)
+        lp_lay.addWidget(source_link)
 
         self._variant_combo = QComboBox(self._local_panel)
         self._variant_combo.currentIndexChanged.connect(self._on_variant_selected)
@@ -1791,7 +1794,7 @@ class MapViewerWindow(QWidget):
         else:
             self._canvas.set_tactical_pois([])
             self._canvas.set_north_arrow_deg(None)
-            self._canvas.set_source_credit("图源: takefu.cn（本地 3D / 全物资图）")
+            self._canvas.set_source_credit("本地图片")
             self._display_local_category(self._current_category)
         self._save_ui_state()
 
@@ -3147,7 +3150,7 @@ class MapViewerWindow(QWidget):
         entry = self._populate_local_variant_combo(category_name, entry_index=entry_index)
         if entry is None:
             self._canvas.set_empty_message(
-                f"当前本地目录中未找到「{category_name}」的图片。\n可点击顶部「2D 战术图」直接使用官方高清底图。"
+                f"当前本地目录中未找到「{category_name}」的图片。\n可在本地图面板查找图片并选择目录，或切换到「2D 战术图」。"
             )
             return
         self._display_entry(entry)
@@ -3165,7 +3168,7 @@ class MapViewerWindow(QWidget):
             self._cancel_calibration()
         self._canvas.set_tactical_pois([])
         self._canvas.set_north_arrow_deg(None)
-        self._canvas.set_source_credit("图源: takefu.cn（本地 3D / 全物资图）")
+        self._canvas.set_source_credit("本地图片")
         if self._canvas.load_image(entry.path, title=entry.title):
             self._last_map_path = str(entry.path)
             self._last_entry_by_cat[entry.category] = str(entry.path)

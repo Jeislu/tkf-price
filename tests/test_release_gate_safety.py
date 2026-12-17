@@ -293,15 +293,12 @@ def test_packager_keeps_svg_and_requires_configuration_and_notices(tmp_path: Pat
 def test_invalid_bundles_cannot_replace_previous_zip(tmp_path: Path, monkeypatch, problem: str) -> None:
     module = _build_module()
     source, bundle = tmp_path / "source", tmp_path / "dist"
-    source_maps = source / "maps" / "索引"
-    bundle_maps = bundle / "maps" / "索引"
-    source_maps.mkdir(parents=True)
-    bundle_maps.mkdir(parents=True)
-    index = "".join(f"- [图{i}](索引/图{i}.png)\n" for i in range(44))
+    source_maps = source / "maps"
+    bundle_maps = bundle / "maps"
     for maps in (source_maps, bundle_maps):
-        (maps.parent / "README.md").write_text(index, encoding="utf-8")
-        for i in range(44):
-            (maps / f"图{i}.png").write_bytes(bytes([i]))
+        maps.mkdir(parents=True)
+        (maps / "README.md").write_text("https://takefu.cn/html/sy/", encoding="utf-8")
+    (source_maps / "个人地图.jpg").write_bytes(b"private")
     for name in ("一键启动.bat", "一键更新物价与图标.bat", "tkf-price.exe", "tkf-sync.exe",
                  "LICENSE", "THIRD_PARTY_NOTICES.md", "config.default.yaml"):
         (bundle / name).write_bytes(b"fixture\r\n")
@@ -310,17 +307,17 @@ def test_invalid_bundles_cannot_replace_previous_zip(tmp_path: Path, monkeypatch
     module.package_utf8_zip(bundle, output)
     previous = output.read_bytes()
     if problem == "missing_source":
-        (source_maps / "图3.png").unlink()
+        (source_maps / "README.md").unlink()
     elif problem == "missing_entry":
-        (bundle_maps / "图3.png").unlink()
+        (bundle_maps / "README.md").unlink()
     elif problem == "corrupt_copy":
-        (bundle_maps / "图3.png").write_bytes(b"x")
+        (bundle_maps / "README.md").write_bytes(b"x")
     elif problem == "extra_entry":
         (bundle_maps / "个人截图.png").write_bytes(b"private")
     else:
         (bundle / "_internal").mkdir()
         (bundle / "_internal" / "example.ONNX").write_bytes(b"model fixture")
-    with pytest.raises(RuntimeError, match="ONNX" if problem == "model" else "随附地图"):
+    with pytest.raises(RuntimeError, match="ONNX" if problem == "model" else "地图说明"):
         module.package_utf8_zip(bundle, output)
     assert output.read_bytes() == previous
 
@@ -460,10 +457,8 @@ def test_build_orchestration_gates_release_and_marks_trial_artifact(tmp_path: Pa
     assert calls == (["build", "smoke"] if local_trial else ["gate", "build", "smoke"])
     with zipfile.ZipFile(output) as archive:
         info = json.loads(archive.read("build_info.json"))
-        images = {p for p in archive.namelist() if p.startswith("maps/") and p.endswith((".png", ".jpg"))}
-        assert len(images) == 44
-        for name in images | {"maps/README.md"}:
-            assert archive.read(name) == (SCRIPTS.parent / name).read_bytes()
+        assert [p for p in archive.namelist() if p.startswith("maps/")] == ["maps/README.md"]
+        assert archive.read("maps/README.md") == (SCRIPTS.parent / "maps/README.md").read_bytes()
     assert info["run_kind"] == ("local_trial" if local_trial else "verified_release")
     assert info["recognition_gate_passed"] is (not local_trial)
 

@@ -316,8 +316,8 @@ def test_annotator_renders_badges_and_region_summaries() -> None:
     assert int(rendered[50:74, 56:180].sum()) > 0
 
 
-def test_discover_map_catalog_ordering_and_bundled_maps(tmp_path: Path) -> None:
-    """地图目录扫描按塔科夫标准顺序排序、精简变体标题，并可识别随附 44 张中文地图。"""
+def test_discover_map_catalog_ordering_and_optional_images(tmp_path: Path) -> None:
+    """地图目录扫描按塔科夫标准顺序排序、精简变体标题，无图片时返回空目录。"""
     for folder, fname in [
         ("自定义图", "自定义-路线.png"),
         ("海关", "海关-3D中文地图.png"),
@@ -334,12 +334,11 @@ def test_discover_map_catalog_ordering_and_bundled_maps(tmp_path: Path) -> None:
     customs = next(c for c in cats if c.name == "海关")
     assert [e.title for e in customs.entries] == ["3D中文地图", "宿舍楼钥匙图"]
 
-    # 若仓库内存在随附 maps/ 目录，验证全部 11 分类 44 张地图均可发现
-    repo_maps = Path(__file__).resolve().parents[1] / "maps"
-    if repo_maps.exists():
-        bundled = discover_map_catalog(repo_maps)
-        assert len(bundled) == 11
-        assert sum(len(c.entries) for c in bundled) == 44
+    empty = tmp_path / "empty"
+    assert discover_map_catalog(empty) == []
+    empty.mkdir()
+    (empty / "README.md").write_text("https://takefu.cn/html/sy/", encoding="utf-8")
+    assert discover_map_catalog(empty) == []
 
 
 def test_map_viewer_window_offscreen_smoke_and_state(tmp_path: Path) -> None:

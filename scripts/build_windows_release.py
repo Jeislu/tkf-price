@@ -19,7 +19,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -389,25 +388,13 @@ def _compute_sha256(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def bundled_maps() -> dict[str, Path]:
-    """以随附的地图索引为白名单，避免打包用户放在 maps 下的其他文件。"""
+def map_guide() -> Path:
+    """只发布地图来源说明，用户本地的图片不进入安装包。"""
     root = ROOT_DIR / "maps"
-    index = root / "README.md"
-    if root.is_symlink() or index.is_symlink() or not index.is_file():
-        raise RuntimeError("缺少随附地图索引 maps/README.md")
-    names = re.findall(r"^- \[[^\n]+?\]\(([^()\n]+\.(?:jpg|png))\)$",
-                       index.read_text(encoding="utf-8"), re.MULTILINE)
-    if len(names) != 44 or len(set(names)) != 44:
-        raise RuntimeError("地图索引必须包含 44 张不同的随附地图")
-    assets = {"maps/README.md": index}
-    for name in names:
-        path = root / name
-        if (not re.fullmatch(r"[^./\\:][^/\\:]*/[^./\\:][^/\\:]*", name)
-                or path.parent.is_symlink() or path.is_symlink()
-                or not path.is_file() or not path.stat().st_size):
-            raise RuntimeError(f"随附地图缺失或路径无效: {name}")
-        assets[f"maps/{name}"] = path
-    return assets
+    guide = root / "README.md"
+    if root.is_symlink() or guide.is_symlink() or not guide.is_file() or not guide.stat().st_size:
+        raise RuntimeError("缺少地图说明 maps/README.md")
+    return guide
 
 
 def package_utf8_zip(src_dir: Path, zip_path: Path) -> str:
@@ -431,7 +418,7 @@ def _write_verified_zip(src_dir: Path, zip_path: Path) -> None:
             if rel.lower().endswith(".onnx"):
                 raise RuntimeError(f"安装包不应包含 ONNX 模型: {rel}")
             info = zipfile.ZipInfo(rel)
-            info.compress_type = zipfile.ZIP_STORED if rel.startswith("maps/") else zipfile.ZIP_DEFLATED
+            info.compress_type = zipfile.ZIP_DEFLATED
             # 若包含非 ASCII 字符则强制置 UTF-8 文件名标志 (bit 11 = 0x800)
             if not rel.isascii():
                 info.flag_bits |= 0x800
@@ -459,12 +446,10 @@ def _write_verified_zip(src_dir: Path, zip_path: Path) -> None:
             if required not in infos:
                 raise RuntimeError(f"ZIP 缺少必要资源: {required}")
 
-        assets = bundled_maps()
-        if {name for name in infos if name.startswith("maps/")} != set(assets):
-            raise RuntimeError("ZIP 随附地图清单与索引不一致")
-        for name, source in assets.items():
-            if hashlib.sha256(zf.read(name)).hexdigest() != _compute_sha256(source):
-                raise RuntimeError(f"ZIP 随附地图内容不一致: {name}")
+        guide = map_guide()
+        map_files = [name for name in infos if name.casefold().startswith("maps/")]
+        if map_files != ["maps/README.md"] or zf.read("maps/README.md") != guide.read_bytes():
+            raise RuntimeError("ZIP 的 maps/ 只能包含原始地图说明 maps/README.md")
 
 
 def run_smoke_test(dist_dir: Path) -> None:
@@ -636,10 +621,8 @@ def build_release(
         shutil.copy2(ROOT_DIR / "config.default.yaml", bundle_dir / "config.yaml")
         shutil.copy2(ROOT_DIR / "一键启动.bat", bundle_dir / "一键启动.bat")
         shutil.copy2(ROOT_DIR / "一键更新物价与图标.bat", bundle_dir / "一键更新物价与图标.bat")
-        for name, source in bundled_maps().items():
-            destination = bundle_dir / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
+        (bundle_dir / "maps").mkdir(exist_ok=True)
+        shutil.copy2(map_guide(), bundle_dir / "maps" / "README.md")
         build_info = {"run_kind": "local_trial" if local_trial else "verified_release",
                       "recognition_gate_passed": recognition_gate is not None}
         if recognition_gate is not None:

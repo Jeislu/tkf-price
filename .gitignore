@@ -43,10 +43,8 @@ config.local.yaml
 *.jpeg
 *.webp
 *.bmp
-!maps/
-!maps/**
-!maps/**/*.png
-!maps/**/*.jpg
+/maps/*
+!/maps/README.md
 !/benchmarks/public_inventory/cells.png
 *.zip
 *.exe

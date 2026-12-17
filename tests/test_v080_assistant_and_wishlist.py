@@ -615,7 +615,7 @@ def test_v081_non_square_map_calibration_and_no_screenshot_ping_pong(tmp_path: P
     assert app is not None
 
 
-def test_v081_weapon_tier_no_hijacks_and_real_assets_integrity() -> None:
+def test_v081_weapon_tier_no_hijacks_and_real_assets_integrity(tmp_path: Path) -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
@@ -672,20 +672,19 @@ def test_v081_weapon_tier_no_hijacks_and_real_assets_integrity() -> None:
                     if prof.key == "mk47_mutant":
                         assert all("转接器" not in m.display_name for m in res.mods)
 
-    # 3. 若本地存在真实 maps/ 目录，验证 44/44 张高清地图 100% 加载成功且内存受控
-    real_maps_dir = repo_root / "maps"
-    if real_maps_dir.is_dir():
-        app = QApplication.instance() or QApplication([])
-        canvas = _MapCanvas()
-        canvas.resize(960, 640)
-        imgs = [p for p in sorted(real_maps_dir.rglob("*")) if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}]
-        assert len(imgs) >= 40
-        for p in imgs:
-            assert canvas.load_image(p), f"地图加载失败: {p}"
-            assert canvas._pixmap is not None and not canvas._pixmap.isNull()
-            decoded_mb = canvas._pixmap.width() * canvas._pixmap.height() * 4 / (1024 * 1024)
-            assert decoded_mb <= 115.0, f"解码显存超标 ({decoded_mb:.1f}MB): {p}"
-        assert app is not None
+    # 使用临时图片检查解码，不读取用户自己的地图。
+    from PIL import Image
+
+    app = QApplication.instance() or QApplication([])
+    canvas = _MapCanvas()
+    canvas.resize(960, 640)
+    for suffix in ("png", "jpg"):
+        path = tmp_path / f"测试图.{suffix}"
+        Image.new("RGB", (6000, 5200), color=(50, 60, 70)).save(path)
+        assert canvas.load_image(path)
+        assert canvas._pixmap is not None and not canvas._pixmap.isNull()
+        assert canvas._pixmap.width() * canvas._pixmap.height() * 4 <= 115 * 1024 * 1024
+    assert app is not None
 
 
 def test_v081_assistant_btc_alias_broad_wishlist_and_empty_detail(tmp_path: Path) -> None:
